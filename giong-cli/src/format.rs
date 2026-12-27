@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use crate::buildbox::flags_of;
 use crate::code::Code;
 use crate::project::{cargo, Project};
 use crate::report::{Finding, Severity};
@@ -139,27 +140,23 @@ fn cargo_fmt(
 /// they choose the whole project, and `None` when they choose nothing of it:
 /// formatting everything then would write to files that nobody meant.
 fn packages(project: &Project, cargo_args: &[String]) -> Option<Vec<String>> {
-    let (mut chosen, mut excluded) = (Vec::new(), Vec::new());
-    let (mut all, mut manifest) = (false, None);
-    let mut args = cargo_args.iter().map(String::as_str);
-    while let Some(a) = args.next() {
-        let mut value = |flag: &str| match a.strip_prefix(flag)? {
-            "" => args.next(),
-            joined => joined
-                .strip_prefix('=')
-                .or((flag == "-p").then_some(joined)),
-        };
-        if a == "--" {
-            // What follows is for clippy or rustc.
-            break;
-        } else if a == "--workspace" || a == "--all" {
-            all = true;
-        } else if let Some(spec) = value("-p").or_else(|| value("--package")) {
-            chosen.push(spec);
-        } else if let Some(spec) = value("--exclude") {
-            excluded.push(spec);
-        } else if let Some(path) = value("--manifest-path") {
-            manifest = Some(path);
+    let (mut chosen, mut excluded, mut manifest) = (Vec::new(), Vec::new(), Vec::new());
+    let mut all = false;
+    // What follows `--` is for clippy or rustc.
+    let mut args = cargo_args.iter().take_while(|a| *a != "--");
+    while let Some(word) = args.next() {
+        for (flag, value) in flags_of(word) {
+            let of_kind = match &*flag {
+                "--workspace" | "--all" => {
+                    all = true;
+                    continue;
+                }
+                "-p" | "--package" => &mut chosen,
+                "--exclude" => &mut excluded,
+                "--manifest-path" => &mut manifest,
+                _ => continue,
+            };
+            of_kind.extend(value.or_else(|| args.next().map(String::as_str)));
         }
     }
     let members: Vec<(&str, &str)> = project
@@ -168,7 +165,7 @@ fn packages(project: &Project, cargo_args: &[String]) -> Option<Vec<String>> {
         .collect();
     // cargo runs in the root of the project, so a relative path starts there.
     let file = |path: &str| fs::canonicalize(project.root.join(path)).ok();
-    let at = match manifest {
+    let at = match manifest.pop() {
         // The manifest of the root chooses what none does.
         Some(path) if file(path) != file("Cargo.toml") => {
             let at = Some(file(path)?);
@@ -415,6 +412,10 @@ mod tests {
             ("--manifest-path api/Cargo.toml", "api"),
             ("--manifest-path=./Cargo.toml", ""),
             ("--manifest-path api/Cargo.toml -p db", "db"),
+            // And as newer ones do.
+            ("-m api/Cargo.toml", "api"),
+            ("-qmapi/Cargo.toml", "api"),
+            ("-qp api -vFp", "api"),
             ("--manifest-path api/Cargo.toml --workspace", ""),
             // cargo only warns of an exclude that matches nothing.
             ("--workspace --exclude gone", ""),

@@ -31,7 +31,9 @@
 //! The files it watches are the project's and those of every package the
 //! service is built from that is read from disk (a path dependency outside
 //! the project, a `[patch]` with a path): cargo names them in each build
-//! ([`Dev::watch_packages`]).
+//! ([`Dev::watch_packages`]). So it does with the files a build read, which
+//! are watched also where no package is, behind a link or though git ignores
+//! them ([`Dev::note_files`]).
 //!
 //! On a laptop it starts the service with `WORKERS=2` unless `WORKERS` is set
 //! (`--prod-like` leaves it to the service). It also sets `RUST_BACKTRACE=1`
@@ -48,7 +50,7 @@
 #![allow(clippy::result_large_err)]
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
@@ -61,9 +63,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use giong_json::{json, Value};
 
 use super::echo::Echo;
+use super::own::{self, Own};
 use super::{devctl, warm, why, Command};
 use crate::args::{Args, Flag, Kind};
-use crate::build;
+use crate::build::{self, Terminal};
 use crate::buildbox::{self, Stamps, Switch, NO_SANDBOX, SANDBOX};
 use crate::code::Code;
 use crate::dotenv;
@@ -73,7 +76,7 @@ use crate::report::{Failure, Finding, Report, Severity};
 use crate::state;
 use crate::store;
 use crate::term::{Progress, Screen};
-use crate::watch::{self, Change, Snapshot, Watcher, POLL};
+use crate::watch::{self, Change, Watcher, POLL};
 
 pub const COMMAND: Command = Command {
     name: "dev",
@@ -101,8 +104,9 @@ pub const COMMAND: Command = Command {
             than the files: a build that fails, or a new build that stops before it serves, stops \
             the running one too and closes the port, and giong dev status and the dashboard say \
             why; the next save builds and starts again. A change to .env alone restarts without \
-            building, on the new address when LISTEN changed. It watches the project and the \
-            path dependencies outside it. The service gets the variables of .env (in a \
+            building, on the new address when LISTEN changed. It watches the project, the \
+            path dependencies outside it and every other file that the build read. The \
+            service gets the variables of .env (in a \
             workspace the root's, then its own package's), WORKERS=2 (unless set, or \
             --prod-like), RUST_BACKTRACE=1 and a giong-mcp socket. In a terminal a request is \
             one row and keys work: h and Enter lists them. --once builds, runs the service until \
@@ -211,10 +215,16 @@ pub const COMMAND: Command = Command {
     run,
 };
 
-/// How many builds in a row may be given up for a newer save: the next one
-/// runs to its end, so that a file written over and over (by the service, or
-/// by the project's own build script) does not keep the service from serving.
+/// How many builds and starts in a row may be given up for a newer save
+/// before a build runs to its end, so that a file written over and over (by
+/// the service, or by the project's own build script) does not keep the
+/// service from serving. A start gets more time instead ([`START_MAY_TAKE`]).
 const GIVE_UP_AT_MOST: u32 = 2;
+/// The longest that is waited for cargo to end after its last word about a
+/// build, which takes some 10 ms ([`Dev::note_files`]).
+const CARGO_LEAVES: Duration = Duration::from_secs(1);
+/// The most watched directories and files one message names.
+const MOST_SHOWN: usize = 8;
 
 /// How many alarms of the build sandbox `giong dev status` goes on telling,
 /// and how many calls of each.
@@ -223,6 +233,18 @@ const ALARM_CALLS: usize = 5;
 /// How long the project's directory must be missing before the runner takes it
 /// as deleted ([`Dev::project_deleted`]).
 const DELETED_AFTER: Duration = Duration::from_secs(3);
+
+/// How long a start may take before a save ends it, for the build of that
+/// save: one that hangs is not worth `--ready-timeout`, and one that comes up
+/// as usual is there before a build could be. Twice as long after each build
+/// or start in a row that was given up, for a service that is slow to start
+/// and writes a file of the project as it does.
+const START_MAY_TAKE: Duration = Duration::from_secs(1);
+/// How long a start that is not waited for any more has to end by itself.
+const START_LEAVES: Duration = Duration::from_millis(500);
+/// How long to wait for a port that the system keeps though no process holds
+/// it any more ([`wait_for_ports`]).
+const PORT_LET_GO: Duration = Duration::from_secs(2);
 
 /// How long the service of a giong dev that was just stopped has to end by
 /// itself before the next one tells it to: past the 250 ms in which giong
@@ -258,6 +280,9 @@ const MAIN_WAIT: Duration = if cfg!(target_os = "macos") {
 /// The file in `.giong/` by which `giong dev wait` asks the runner to look
 /// at the files now ([`Dev::wait_asked`]).
 pub(crate) const WAIT_FILE: &str = "wait";
+/// The file in `.giong/` by which `giong dev stop` asks the runner to stop
+/// ([`Dev::stop_asked`]).
+pub(crate) const STOP_FILE: &str = "stop";
 /// The file in `.giong/` by which `giong dev restart`, and `giong db` for the
 /// database it changed, ask the runner to start the service again
 /// ([`devctl::ask_restart`]). It holds who asks.
@@ -269,6 +294,10 @@ pub(crate) const LET_GO_FILE: &str = "let-go";
 /// How long the service stays stopped for a `giong db reset` that does not end:
 /// one that Ctrl-Z stopped, say.
 const LET_GO_AT_MOST: Duration = Duration::from_secs(120);
+/// The file in `.giong/` by which a command that finds the runner in the list
+/// of running ones, but no `dev.json`, asks for it
+/// ([`devctl::ask_for_state`]).
+pub(crate) const STATE_FILE: &str = "state";
 /// What [`RESTART_FILE`] holds when `giong dev restart` asks.
 pub(crate) const RESTART_WORD: &str = "giong dev restart";
 /// The last lines of a service's output kept for a report, once its
@@ -277,6 +306,11 @@ const TAIL: usize = 40;
 /// The last lines kept to make those of: a panic's backtrace alone can be
 /// a hundred lines, and its message comes before them.
 const TAIL_RAW: usize = 400;
+/// How much of a line of the service's output is read at once: the log gets
+/// all of a longer one, in pieces, but nothing here holds it whole.
+const LINE_READ: usize = 1 << 20;
+/// How much of a line is kept with the last lines.
+const LINE_KEPT: usize = 16 << 10;
 
 fn run(args: &Args) -> Result<Report, Failure> {
     match args.words.first().map(String::as_str) {
@@ -436,6 +470,8 @@ struct Retiring {
     started: Option<String>,
     program: PathBuf,
     kill_at: Instant,
+    /// When it was asked to end ([`Own::asked_to_end`]).
+    asked: SystemTime,
     /// Nothing took its place ([`Dev::stop_serving`]): it is left to finish
     /// its requests, though the port stays open until it ends.
     stopped: bool,
@@ -457,10 +493,26 @@ struct Dev {
     /// The packages the service is built from that are read from disk, by
     /// directory, as the last build named them ([`Dev::note_packages`]).
     local: BTreeSet<PathBuf>,
-    /// They, or a Cargo.toml, changed, and the watcher was not told yet.
+    /// The files that the last build which came to its end read from disk
+    /// ([`Dev::note_files`]), and cargo's list of them.
+    read: BTreeSet<PathBuf>,
+    read_list: String,
+    /// The list of the last build was not looked at yet.
+    read_due: bool,
+    /// One of the two, or a Cargo.toml, changed, and the watcher was not
+    /// told yet.
     local_changed: bool,
+    /// The files by which rustup chose the toolchain of the last build
+    /// ([`Dev::decide_again`]).
+    toolchain: Stamps,
+    /// The `.env` files of `settings` that are links, as the service and the
+    /// watcher know them ([`Dev::follow_links`]).
+    links: Vec<PathBuf>,
     /// When the last build began, by the clock of the file system.
     build_began: SystemTime,
+    /// What changed last is only what the build before made, and was there
+    /// when the service started ([`Dev::changed`]).
+    found: bool,
     release: bool,
     service_args: Vec<String>,
     workers: Option<String>,
@@ -557,22 +609,33 @@ struct Dev {
     /// The Cargo.lock the dev build was last filled for (src/store.rs,
     /// `fill`): filled again only when the dependencies change.
     filled_for: Option<Vec<u8>>,
+    /// Cargo keeps no `Cargo.lock` at the root of the workspace
+    /// (`resolver.lockfile-path`): it is not asked for one again.
+    lock_elsewhere: bool,
     /// `--warm`: the builds of giong check and giong test, run ahead
     /// (src/cmd/warm.rs). Not with `--once`, which watches nothing.
     warm: Option<warm::Warm>,
     /// Since when the project's directory is missing ([`Dev::project_deleted`]).
     missing_since: Option<Instant>,
     /// What changed and has no build yet: a newer save gave its build up.
+    /// Or it waits for such a save ([`Dev::pause`]).
     unbuilt: Vec<PathBuf>,
-    /// How many builds in a row were given up for a newer save
+    /// When the last start began, by the system's clock.
+    start_began: SystemTime,
+    /// What the project writes itself.
+    own: Own,
+    /// What changed last may be so: until when it waits for another save, and
+    /// the state of the last build until then.
+    pause: Option<(Instant, &'static str)>,
+    /// How many builds and starts in a row were given up for a newer save
     /// ([`GIVE_UP_AT_MOST`]).
     given_up: u32,
     /// The dependencies are built, as far as this runner knows: what is left
     /// to build is the project's own code.
     deps_built: bool,
-    /// What `giong db up` started for the project, as of `containers_read`.
-    containers: Vec<crate::procs::Entry>,
-    containers_read: Instant,
+    /// What `giong db up` left in `.giong`, as of `kept_at`.
+    kept: crate::procs::Kept,
+    kept_at: Instant,
     /// Whether the builds are in the build sandbox.
     sandbox: Sandbox,
 }
@@ -629,26 +692,42 @@ impl Sandbox {
         Ok(())
     }
 
-    /// Before a build: reads the project's line again when a `Cargo.toml`
-    /// changed. One that cargo cannot read is an error here, and not left to
+    /// Before a build: every `Cargo.toml` that has a say, as they are before
+    /// cargo reads them, when it has to be asked again for the project's line.
+    fn asks_again(&self, project: &Project) -> Option<Stamps> {
+        (self.switch.is_the_projects() && self.from.changed())
+            .then(|| Stamps::of(Sandbox::places(project, project)))
+    }
+
+    /// Decides before each build, by what cargo said of the project after
+    /// [`Sandbox::asks_again`] when that has it `asked`.
+    /// A `Cargo.toml` that it cannot read is an error here, and not left to
     /// the build: by then somebody may have saved a whole one, with a line.
     /// But where nobody ever spoke of the sandbox it is the build's failure,
     /// as without one.
-    fn look_again(&mut self, project: &Project) -> Result<(), Failure> {
-        if self.switch.is_the_projects() && self.from.changed() {
-            // As they were before cargo read them.
-            let mut from = Stamps::of(Sandbox::places(project, project));
-            match Project::at(&project.root) {
-                Ok(now) => {
-                    from.add(Sandbox::places(project, &now));
-                    self.switch = Switch::of(&self.args, &now, &[])?;
-                    self.from = from;
-                }
-                Err(_) if !self.switch.is_said(from.paths()) => {}
-                Err(f) => return Err(f),
+    fn decide(
+        &mut self,
+        project: &Project,
+        asked: Option<(Stamps, Result<Project, Failure>)>,
+    ) -> Result<(), Failure> {
+        match asked {
+            None => {}
+            Some((mut from, Ok(now))) => {
+                from.add(Sandbox::places(project, &now));
+                self.switch = Switch::of(&self.args, &now, &[])?;
+                self.from = from;
             }
+            Some((from, Err(_))) if !self.switch.is_said(from.paths()) => {}
+            Some((_, Err(f))) => return Err(f),
         }
         self.goes_with_warm()
+    }
+
+    /// The files by which rustup chooses the toolchain of `project`.
+    fn toolchains(project: &Project) -> Vec<PathBuf> {
+        let names = ["rust-toolchain.toml", "rust-toolchain"];
+        let above = project.root.ancestors();
+        above.flat_map(|d| names.map(|name| d.join(name))).collect()
     }
 
     /// What to say as a build starts: notes, and the word for the build. It
@@ -673,8 +752,39 @@ impl Sandbox {
 enum Built {
     Yes,
     Failed,
-    /// Files were saved while it ran: what it made is older than they are.
+    /// Files were saved while it ran: what it made is older than they are. Or
+    /// `giong dev stop` or the key `q` ended it, or came before it.
     GivenUp,
+}
+
+/// What a cargo that ran for a build, or in its place, came to.
+type Ran = Result<build::Outcome, Failure>;
+
+/// What became of a build after which files were saved: it is one that was given
+/// up, and what it says of the files before is not told, also not that cargo
+/// could not read a manifest. But what the sandbox refused is.
+fn of_older_files(ran: Ran) -> Ran {
+    match ran {
+        Ok(mut o) if o.alarms.is_empty() => {
+            o.given_up = true;
+            Ok(o)
+        }
+        Err(f) if f.code != Code::BUILD_REFUSED => Ok(build::Outcome::ended()),
+        told => told,
+    }
+}
+
+/// Why no service came of a start ([`Dev::start`]).
+enum NotStarted {
+    Failed(Finding),
+    /// A file was saved, or `giong dev stop` asked, while it was waited for.
+    GivenUp,
+}
+
+impl From<Finding> for NotStarted {
+    fn from(finding: Finding) -> NotStarted {
+        NotStarted::Failed(finding)
+    }
 }
 
 /// How large `.giong/dev.log` grows before its older part moves to
@@ -710,18 +820,26 @@ impl DevLog {
             // old one reads it to its end. Where the move fails, the file
             // starts again empty.
             let _ = fs::rename(&self.path, rotated(&self.path));
-            match state::create(&self.path) {
-                Ok(f) => {
-                    self.file = f;
-                    self.written = 0;
-                }
-                // Not writable now: stop counting until it is.
-                Err(_) => self.written = 0,
-            }
+            self.start_again();
         }
         if self.file.write_all(line).is_ok() {
             self.written += line.len() as u64;
         }
+    }
+
+    /// Goes on in a new file when somebody deleted this one.
+    fn put_back(&mut self) {
+        if !state::exists(&self.path) {
+            self.start_again();
+        }
+    }
+
+    /// Goes on in a new file. Not writable now: stop counting until it is.
+    fn start_again(&mut self) {
+        if let Ok(file) = state::create(&self.path) {
+            self.file = file;
+        }
+        self.written = 0;
     }
 }
 
@@ -840,7 +958,7 @@ impl Dev {
                  its own, not a link",
             )
         })?;
-        let left_over = refuse_if_running(&state_dir, &project.target_dir)?;
+        let (left_over, was_on) = refuse_if_running(&project)?;
         let (package, bin, package_dir) = pick_binary(&project, args.value("bin"))?;
         let workers = match args.number::<u32>("workers")? {
             Some(0) => {
@@ -874,8 +992,17 @@ impl Dev {
             package_dir,
             settings,
             local: BTreeSet::new(),
-            local_changed: false,
+            read: BTreeSet::new(),
+            read_list: String::new(),
+            read_due: false,
+            start_began: SystemTime::UNIX_EPOCH,
+            own: Own::default(),
+            pause: None,
+            local_changed: true,
+            toolchain: Stamps::of(Sandbox::toolchains(&project)),
+            links: Vec::new(),
             build_began: SystemTime::now(),
+            found: false,
             release: args.has("release"),
             service_args: args.rest.clone(),
             given_workers: workers.clone(),
@@ -924,26 +1051,28 @@ impl Dev {
             store_pass: None,
             cargo_leaving: None,
             filled_for: None,
+            lock_elsewhere: false,
             warm: (args.has("warm") && !args.has("once"))
                 .then(|| warm::Warm::new(&project.root, project.settings_here())),
             missing_since: None,
             unbuilt: Vec::new(),
             given_up: 0,
             deps_built: false,
-            containers: crate::procs::list(&project.root),
-            containers_read: Instant::now(),
+            kept: crate::procs::Kept::default(),
+            kept_at: Instant::now(),
             sandbox,
             project,
         };
         // A stop or a restart asked of a runner that had already gone, and a
         // warm build asked to make way.
-        let _ = fs::remove_file(state_dir.join("stop"));
+        let _ = fs::remove_file(state_dir.join(STOP_FILE));
         let _ = fs::remove_file(state_dir.join(RESTART_FILE));
         let _ = fs::remove_file(state_dir.join(LET_GO_FILE));
         let _ = fs::remove_file(state_dir.join(warm::YIELD_FILE));
         if !left_over.is_empty() {
             dev.finish_left_over(&left_over);
         }
+        wait_for_ports(&was_on, PORT_LET_GO);
         dev.set_address(address);
         #[cfg(unix)]
         dev.bind()?;
@@ -1038,13 +1167,17 @@ impl Dev {
     /// ended since. But a service refused twice in a row where nobody is
     /// found wants a port that is not among its addresses: they stay, and the
     /// next start is on them.
-    fn start_where_free(&mut self, exe: &Path) -> Result<Service, Finding> {
+    fn start_where_free(
+        &mut self,
+        exe: &Path,
+        mut watcher: Option<&mut Watcher>,
+    ) -> Result<Service, NotStarted> {
         let wanted = self.addresses.clone();
         let mut refused = Vec::new();
         let mut nobody_there = false;
         loop {
-            let started = self.start(exe, false);
-            if !matches!(&started, Err(f) if f.code == Code::PORT_IN_USE) {
+            let started = self.start(exe, false, watcher.as_deref_mut());
+            if !matches!(&started, Err(NotStarted::Failed(f)) if f.code == Code::PORT_IN_USE) {
                 return started;
             }
             let mut used = self.addresses.clone();
@@ -1192,27 +1325,38 @@ impl Dev {
     }
 
     fn serve(&mut self) -> Result<Report, Failure> {
-        devctl::register(&self.project.root);
         // Before the files are first looked at: giong db up writes .env.
         self.start_stopped_databases();
+        self.keep_databases();
+        // In this order: whoever finds a runner in the list and no state of it
+        // takes that for deleted.
+        self.starting = true;
+        self.write_state();
+        devctl::register(&self.project.root);
         let mut watcher = Watcher::new(vec![self.project.root.clone()]);
         self.say_of_watcher(&mut watcher, false);
+        self.links = self.env_links();
         if let Some(port) = self.ui {
             self.start_dashboard(port);
         }
         let changed_at = Instant::now();
-        self.rebuild(changed_at, &[], None);
+        // Not given up for a save: it may compile the dependencies. Its start
+        // may be, as any other.
+        let watching = (!self.once).then_some(&mut watcher);
+        self.rebuild(changed_at, &[], watching);
         if self.once {
             return self.wait_once();
+        }
+        if self.stop_asked() {
+            return Ok(std::mem::replace(&mut self.report, Report::new("dev")));
         }
         if !self.json && !self.background {
             self.keys = Keys::start(&self.screen, self.address_to_open());
         }
         // The first build may have written Cargo.lock: not a change to build
-        // again for, nor one of dependencies when it comes with a save made
-        // during that build.
-        let now = Snapshot::take(watcher.roots());
-        watcher.set_lock_seen(&now);
+        // again for. (A save during the build still is, and one that names
+        // Cargo.lock too would not be given up for the save after it.)
+        watcher.lock_seen();
         // Something under a directory not watched before is newer than the
         // build that read it: looked at without waiting for an event.
         let mut look = self.watch_packages(&mut watcher);
@@ -1220,7 +1364,7 @@ impl Dev {
             "watching",
             format!(
                 "watching {} for changes (Ctrl-C stops)",
-                self.shown_roots(watcher.roots()).join(", ")
+                self.shown_roots(&watcher.watched())
             ),
             json!({"watch": watcher.mode(),
                    "roots": watcher.roots().iter().map(|r| r.display().to_string()).collect::<Vec<_>>()}),
@@ -1238,10 +1382,15 @@ impl Dev {
             // what changed is built and served (or failed), the time of the
             // look goes to dev.json, so the waiter knows that every save
             // made before it asked has had its build.
-            asked = self.wait_asked().or(asked);
+            let asks = self.wait_asked();
+            asked = asks.or(asked);
             // A start was asked for: what changed (.env, by `giong db`) is
             // looked at now too, so one start does both.
+            let due = self.restart_wanted;
             let again = self.restart_asked();
+            if let Some((until, _)) = self.pause.as_mut().filter(|_| again && !due) {
+                *until = Instant::now();
+            }
             // The build starts right after a save, and is given up when
             // another one follows; the files settle before the next.
             watcher.hurry(self.deps_built && self.given_up == 0);
@@ -1249,9 +1398,19 @@ impl Dev {
             // From the moment a change is seen, the build that serves is
             // older than the files: status says so until the new one
             // serves, though the files may take a while to settle.
-            let before = self.build.state;
+            let before = self.pause.map_or(self.build.state, |(_, before)| before);
             let look_again = std::mem::take(&mut look);
-            let changes = if asked.is_some() || again || look_again || !self.unbuilt.is_empty() {
+            // While what changed waits for a save, the files are watched as
+            // at any other time.
+            let left = self
+                .pause
+                .map(|(until, _)| until.saturating_duration_since(Instant::now()));
+            let left = left.filter(|left| !left.is_zero());
+            let now = match left {
+                Some(_) => asks.is_some() || look_again,
+                None => asked.is_some() || again || look_again || !self.unbuilt.is_empty(),
+            };
+            let changes = if now {
                 watcher.look_now(&mut || self.change_seen())
             } else {
                 // Given up as soon as `giong dev wait` asks, which then
@@ -1264,7 +1423,7 @@ impl Dev {
                 let dir = state::dir(&root);
                 let mut requests = vec![dir.join(WAIT_FILE), dir.join(RESTART_FILE)];
                 requests.extend(self_warms.then(|| dir.join(warm::YIELD_FILE)));
-                requests.retain(|r| !state::exists(r));
+                requests.retain(|r| !state::asked(r));
                 // Both closures need the runner, and never run at once.
                 let runner = RefCell::new(&mut *self);
                 let mut asked = || {
@@ -1272,12 +1431,13 @@ impl Dev {
                     // runner waits, for the `giong dev status` that follows
                     // the request it answered.
                     runner.borrow().write_state_on_errors();
-                    requests.iter().any(|r| state::exists(r))
+                    runner.borrow().write_state_if_asked();
+                    requests.iter().any(|r| state::asked(r))
                         || devctl::let_go_asked(&root).is_some()
                         || runner.borrow().keys.as_ref().is_some_and(Keys::pending)
                 };
                 let mut seen = || runner.borrow_mut().change_seen();
-                watcher.next_until(POLL, &mut seen, &mut asked)
+                watcher.next_until(left.unwrap_or(POLL).min(POLL), &mut seen, &mut asked)
             };
             for note in watcher.take_notes() {
                 self.say("note", note, json!({}));
@@ -1295,28 +1455,31 @@ impl Dev {
             self.make_way_if_asked();
             self.tick_warm();
             self.write_state_on_errors();
-            if let Some(changes) = self.with_unbuilt(changes) {
+            self.follow_links();
+            let starts = self.starts;
+            if let Some(changes) = self.due(changes, before, &mut watcher) {
                 self.changed(changes, before, &mut watcher);
             }
-            if self.unbuilt.is_empty() {
-                // Not when the changes started it already, or failed to.
-                if self.restart_wanted {
-                    // `cargo clean` takes the binary away.
-                    if self.exe.as_ref().is_some_and(|exe| exe.is_file()) {
-                        self.restart(Instant::now());
-                    } else {
-                        self.rebuild(Instant::now(), &[], None);
-                    }
+            // Not when the changes started it already, or failed to. A start
+            // that was given up is due once the files were looked at again.
+            if self.restart_wanted && self.unbuilt.is_empty() && self.starts == starts {
+                if self.has_program() {
+                    self.restart(Instant::now(), Some(&mut watcher));
+                } else {
+                    // It may compile the dependencies, and is not given up.
+                    self.deps_built = false;
+                    self.rebuild(Instant::now(), &[], Some(&mut watcher));
                 }
             }
             if self.local_changed {
-                let had = watcher.roots().to_vec();
+                let had = watcher.watched();
                 look = self.watch_packages(&mut watcher);
-                self.say_new_roots(&had, watcher.roots());
+                self.say_new_roots(&had, &watcher);
             }
             // Not while a change waits for its build, or for a look.
-            if self.unbuilt.is_empty() && !look {
+            if self.unbuilt.is_empty() && !self.restart_wanted && !look {
                 if let Some(at) = asked.take() {
+                    self.own.answered();
                     self.synced_at = Some(at);
                     self.write_state();
                 }
@@ -1324,21 +1487,144 @@ impl Dev {
         }
     }
 
-    /// `changes`, and with them what changed before and has no build yet.
-    fn with_unbuilt(&mut self, changes: Option<watch::Changes>) -> Option<watch::Changes> {
-        if self.unbuilt.is_empty() {
-            return changes;
+    /// What there is to build or to start again for now: `changes`, with what
+    /// changed before and has no build yet, but not what the project writes
+    /// itself ([`Own`]). What may be that waits for a save first.
+    fn due(
+        &mut self,
+        changes: Option<watch::Changes>,
+        before: &'static str,
+        watcher: &mut Watcher,
+    ) -> Option<watch::Changes> {
+        let seen_at = changes.as_ref().map_or_else(Instant::now, |c| c.seen_at);
+        if let Some(changes) = changes {
+            let more = !self.unbuilt.is_empty() || self.restart_wanted;
+            let known = self.own.files().len();
+            let mut own = std::mem::take(&mut self.own);
+            let sorted = own.sort(&changes, &|p| self.is_code(p));
+            self.own = own;
+            if self.own.files().len() > known {
+                watcher.know(&self.read, self.own.files());
+            }
+            if !sorted.learned.is_empty() {
+                self.say_own(&sorted.learned);
+            }
+            for (path, after) in &sorted.later {
+                self.say_later(path, *after);
+            }
+            self.unbuilt.extend(sorted.files);
+            if self.unbuilt.is_empty() {
+                self.build.state = before;
+                self.write_state();
+                return None;
+            }
+            if sorted.saved {
+                self.pause = None;
+            }
+            if let Some(wait) = sorted.wait.filter(|_| !more) {
+                self.say_waits(wait);
+                self.pause = Some((Instant::now() + wait, before));
+            }
         }
+        if self.pause.is_some_and(|(until, _)| Instant::now() < until) {
+            return None;
+        }
+        self.pause = None;
+        // Without a change too: a build was given up, and the files are again
+        // as they were when it began.
         let mut files = std::mem::take(&mut self.unbuilt);
-        let mut seen_at = Instant::now();
-        // None: the files are again as they were when that build began.
-        if let Some(newer) = changes {
-            files.extend(newer.files);
-            seen_at = newer.seen_at;
-        }
         files.sort();
         files.dedup();
-        Some(watch::Changes { files, seen_at })
+        (!files.is_empty()).then(|| watch::Changes {
+            files,
+            places: BTreeMap::new(),
+            written: BTreeMap::new(),
+            seen_at,
+        })
+    }
+
+    /// Whether no service is taken for the one who wrote the file at `path`:
+    /// the build reads it, or it has the service's settings.
+    fn is_code(&self, path: &Path) -> bool {
+        let named = ["Cargo.toml", "Cargo.lock", ".env"];
+        self.read.contains(path) || named.iter().any(|name| path.ends_with(name))
+    }
+
+    /// Says what the project writes itself, as was found out now.
+    fn say_own(&self, learned: &BTreeSet<PathBuf>) {
+        let names = |p: &PathBuf| if p.is_dir() { p.join("*") } else { p.clone() };
+        let shown: Vec<PathBuf> = learned.iter().map(names).collect();
+        // What the build reads is watched even when git ignores it.
+        let read = |p: &PathBuf| {
+            self.read
+                .iter()
+                .any(|r| r.starts_with(p) || p.starts_with(r))
+        };
+        let advice = if learned.iter().any(read) {
+            ""
+        } else {
+            " (list it in .gitignore if nobody edits it)"
+        };
+        self.say(
+            "note",
+            format!(
+                "each build or start of the service writes {}: that is no change to build again \
+                 for from now on, and a save at any other time is one{advice}",
+                self.shown_roots(&shown)
+            ),
+            json!({"files": learned.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()}),
+        );
+    }
+
+    /// Says what to do about a file that changed the same time after each start.
+    fn say_later(&self, path: &Path, after: Duration) {
+        let shown = match path.is_dir() {
+            true => path.join("*"),
+            false => path.to_path_buf(),
+        };
+        self.say(
+            "note",
+            format!(
+                "{} changed {:.1} s after each of {} starts of the service: if it is the service \
+                 that writes there, list it in .gitignore, or giong dev starts it again each time",
+                self.shown_roots(&[shown]),
+                after.as_secs_f64(),
+                own::LATER_AFTER
+            ),
+            json!({"files": [path.display().to_string()]}),
+        );
+    }
+
+    /// Says that a change waits for a save before it is built.
+    fn say_waits(&self, wait: Duration) {
+        self.say(
+            "note",
+            format!(
+                "{} changed again while the service was built or started: waiting {} s for a \
+                 save, to tell one from what the service writes itself",
+                self.shown_roots(&self.unbuilt),
+                wait.as_secs()
+            ),
+            json!({}),
+        );
+    }
+
+    /// The `.env` files of the service that are links.
+    fn env_links(&self) -> Vec<PathBuf> {
+        let settings = self.settings.iter().map(|dir| dir.join(".env"));
+        settings.filter(|env| env.is_symlink()).collect()
+    }
+
+    /// Starts the service again, and has the watcher look behind the links,
+    /// when a `.env` became one or no longer is. The watcher skips links: to
+    /// it one that was made is no change.
+    fn follow_links(&mut self) {
+        let links = self.env_links();
+        if links != self.links {
+            self.links = links;
+            self.local_changed = true;
+            self.restart_wanted = true;
+        }
     }
 
     /// Says what the watcher has to say: why it polls, and that there are
@@ -1353,7 +1639,7 @@ impl Dev {
                 "warning",
                 format!(
                     "more than {} files under the project and its path dependencies: only the \
-                     first are watched",
+                     first are watched, and what the build reads",
                     watch::MAX_FILES
                 ),
                 json!({}),
@@ -1370,27 +1656,34 @@ impl Dev {
         if !std::mem::take(&mut self.local_changed) {
             return false;
         }
-        let mut roots = watch::roots(&self.project.root, &self.local);
+        // The settings may be a link to a file that several checkouts share.
+        let mut read = self.read.clone();
+        read.extend(self.env_links());
+        let (mut roots, mut alone) = watch::watched(&self.project.root, &self.local, &read);
         if self.build.state == "failed" {
             // What was read before may be what broke the build, by being gone.
             let had = watcher.roots().iter().filter(|r| !roots.contains(r));
             let had: Vec<PathBuf> = had.cloned().collect();
+            alone.still_made(watcher.alone(), &had);
             roots.extend(had);
         }
-        if roots == watcher.roots() {
+        watcher.know(&self.read, self.own.files());
+        if roots == watcher.roots() && alone == *watcher.alone() {
             return false;
         }
         let said = watcher.seen().truncated;
-        let newer = watcher.set_roots(roots, self.build_began);
+        let newer = watcher.set_roots(roots, alone, self.build_began);
         self.say_of_watcher(watcher, said);
         newer
     }
 
-    /// The directories watched, as people read them: the project's whole
-    /// path, then the others as seen from it.
-    fn shown_roots(&self, roots: &[PathBuf]) -> Vec<String> {
-        roots
+    /// What is watched, as people read it: the project's whole path, then
+    /// the others as seen from it, not every file of many.
+    fn shown_roots(&self, roots: &[PathBuf]) -> String {
+        let more = roots.len().saturating_sub(MOST_SHOWN);
+        let shown: Vec<String> = roots
             .iter()
+            .take(MOST_SHOWN)
             .map(|r| {
                 if *r == self.project.root {
                     r.display().to_string()
@@ -1398,24 +1691,30 @@ impl Dev {
                     watch::relative(&self.project.root, r)
                 }
             })
-            .collect()
+            .collect();
+        let shown = shown.join(", ");
+        if more == 0 {
+            shown
+        } else {
+            format!("{shown} and {more} more")
+        }
     }
 
-    /// Says which directories are watched since the last build, and which
-    /// no longer are.
-    fn say_new_roots(&self, had: &[PathBuf], has: &[PathBuf]) {
-        let only = |a: &[PathBuf], b: &[PathBuf]| -> Vec<PathBuf> {
-            a.iter().filter(|r| !b.contains(r)).cloned().collect()
-        };
+    /// Says which directories, and which files outside of them, are watched
+    /// since the last build, and which no longer are.
+    fn say_new_roots(&self, had: &[PathBuf], watcher: &Watcher) {
+        let mut new = watcher.watched();
+        new.retain(|r| !had.contains(r));
         for (word, roots) in [
-            ("watching", only(has, had)),
-            ("no longer watching", only(had, has)),
+            ("watching", new),
+            // Not a file that has come, and that a root shows since.
+            ("no longer watching", watcher.without(had)),
         ] {
             if !roots.is_empty() {
                 self.say(
                     "note",
-                    format!("{word} {}", self.shown_roots(&roots).join(", ")),
-                    json!({"roots": has.iter().map(|r| r.display().to_string()).collect::<Vec<_>>()}),
+                    format!("{word} {}", self.shown_roots(&roots)),
+                    json!({"roots": watcher.roots().iter().map(|r| r.display().to_string()).collect::<Vec<_>>()}),
                 );
             }
         }
@@ -1443,6 +1742,41 @@ impl Dev {
         }
     }
 
+    /// Keeps the files that cargo says the last build read
+    /// ([`build::files_read`]), but for what is made for the build (`target`)
+    /// and what git keeps for itself: a build script that puts the commit
+    /// into the program asks to run again for `.git/HEAD`, and a commit is no
+    /// save. A file that is not there now is kept: a front end's watcher that
+    /// empties `dist` writes it again. Cargo writes the list after its last
+    /// word about the build, so this comes once the service has started, and
+    /// waits for cargo to end.
+    fn note_files(&mut self) {
+        let due = std::mem::take(&mut self.read_due);
+        let Some(exe) = self.exe.as_ref().filter(|_| due) else {
+            return;
+        };
+        let since = Instant::now();
+        let leaving = self.cargo_leaving.as_ref();
+        while leaving.is_some_and(|cargo| !cargo.is_finished()) && since.elapsed() < CARGO_LEAVES {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let list = fs::read_to_string(exe.with_extension("d")).unwrap_or_default();
+        if list == self.read_list {
+            return;
+        }
+        let made = [&self.project.target_dir, &self.project.build_dir];
+        let mut read = build::files_read(&list, &self.project.root);
+        self.read_list = list;
+        read.retain(|p| {
+            !made.iter().any(|dir| p.starts_with(dir))
+                && !p.components().any(|c| c.as_os_str() == ".git")
+        });
+        if read != self.read {
+            self.read = read;
+            self.local_changed = true;
+        }
+    }
+
     /// Whether a changed file can matter to the service only through its
     /// build ([`watch::build_only`]), by its place in its own package: a
     /// path dependency's tests and documentation are like the project's.
@@ -1456,10 +1790,15 @@ impl Dev {
         package.is_some_and(|dir| watch::build_only(dir, path))
     }
 
+    /// Whether the program of the last build is there: `cargo clean` takes it
+    /// away, and the dependencies with it.
+    fn has_program(&self) -> bool {
+        self.exe.as_ref().is_some_and(|exe| exe.is_file())
+    }
+
     /// Builds or restarts for what changed, as the change asks.
     fn changed(&mut self, changes: watch::Changes, before: &'static str, watcher: &mut Watcher) {
-        let changed_at = changes.seen_at;
-        let changed = changes.files;
+        let (changed_at, changed) = (changes.seen_at, changes.files);
         let shown: Vec<String> = changed
             .iter()
             .take(3)
@@ -1481,14 +1820,19 @@ impl Dev {
         );
         // It may name another workspace to read settings from.
         self.local_changed |= changed.iter().any(|p| p.ends_with("Cargo.toml"));
+        self.local_changed |= watcher.moved(&changed);
+        let while_built = |at| self.build_began <= at && at <= self.start_began;
+        let written = |p: &PathBuf| fs::metadata(p).and_then(|m| m.modified());
+        let found = |p: &PathBuf| watcher.made(p) && written(p).is_ok_and(while_built);
+        self.found = changed.iter().all(found);
         match watch::classify(&changed) {
-            // Without a binary of the code as it is (the last build
-            // failed), a change to .env builds: the binary before the
-            // failure is old code.
-            Some(Change::Env) if self.exe.is_some() => {
+            // Without a binary of the code as it is, a change to .env builds:
+            // the one from before a failed build is old code, and `git clean
+            // -fdx` deletes it together with .env.
+            Some(Change::Env) if self.has_program() => {
                 // No build: the last one stands.
                 self.build.state = before;
-                self.restart(changed_at);
+                self.restart(changed_at, Some(watcher));
             }
             Some(Change::Env | Change::Code) => self.rebuild(changed_at, &changed, Some(watcher)),
             None => {
@@ -1574,11 +1918,11 @@ impl Dev {
                 r.stopped = true;
             }
         }
-        let stop = state::dir(&root).join("stop");
+        let stop = state::dir(&root).join(STOP_FILE);
         let until = Instant::now() + LET_GO_AT_MOST;
         let (mut told, mut looked) = (None, Instant::now());
         while let Some(pid) =
-            devctl::let_go_asked(&root).filter(|_| !state::exists(&stop) && !self.quits())
+            devctl::let_go_asked(&root).filter(|_| !state::asked(&stop) && !self.quits())
         {
             self.reap();
             // Whoever asked reads there which services still run.
@@ -1722,8 +2066,27 @@ impl Dev {
             .store_pass
             .as_ref()
             .is_some_and(|(handle, _)| !handle.is_finished());
-        if self.warm.as_mut().is_some_and(|w| w.tick(busy)) {
+        let another_toolchain = || self.toolchain.changed();
+        let warm = self.warm.as_mut();
+        if warm.is_some_and(|w| w.tick(busy, another_toolchain)) {
             self.write_state();
+        }
+        if self.warm.as_mut().is_some_and(warm::Warm::asked) {
+            self.screen.over_a_question();
+            self.say(
+                "note",
+                "what --warm builds ahead asks for something at the terminal, and was ended: \
+                 giong check and giong test ask for it when they run"
+                    .into(),
+                json!({}),
+            );
+        }
+    }
+
+    /// Reads no key while `on` ([`Keys::pause`]).
+    fn keys_pause(&self, on: bool) {
+        if let Some(keys) = &self.keys {
+            keys.pause(on);
         }
     }
 
@@ -1741,7 +2104,7 @@ impl Dev {
             self.report = Report::new("dev").quiet();
             return true;
         }
-        let request = state::dir(&self.project.root).join("stop");
+        let request = state::dir(&self.project.root).join(STOP_FILE);
         if !state::take(&request) {
             return false;
         }
@@ -1761,9 +2124,8 @@ impl Dev {
         if !gone {
             self.missing_since = None;
             // Read while it can be: the list is in the project too.
-            if self.containers_read.elapsed() >= watch::RESCAN {
-                self.containers_read = Instant::now();
-                self.containers = crate::procs::list(&self.project.root);
+            if self.kept_at.elapsed() >= watch::RESCAN {
+                self.keep_databases();
             }
             return false;
         }
@@ -1780,7 +2142,8 @@ impl Dev {
             json!({}),
         );
         for e in self
-            .containers
+            .kept
+            .entries()
             .iter()
             .filter(|e| e.kind == "db" && e.is_safe())
         {
@@ -1796,15 +2159,23 @@ impl Dev {
 
     /// Builds, and restarts if the build worked, unless the build is the
     /// one that serves and nothing else `changed` that it may read.
-    /// With a `watcher`, the build is given up when a newer save lands: the
-    /// next turn of [`Dev::serve`] builds for both.
-    fn rebuild(&mut self, changed_at: Instant, changed: &[PathBuf], watcher: Option<&mut Watcher>) {
-        if changed.iter().any(|p| watch::builds_dependencies(p)) {
+    /// With a `watcher`, the build is given up when a newer save lands, and a
+    /// start that takes long too: the next turn of [`Dev::serve`] builds for
+    /// both.
+    fn rebuild(
+        &mut self,
+        changed_at: Instant,
+        changed: &[PathBuf],
+        mut watcher: Option<&mut Watcher>,
+    ) {
+        let deleted = self.exe.is_some() && !self.has_program();
+        if deleted || changed.iter().any(|p| watch::builds_dependencies(p)) {
             self.deps_built = false;
         }
         let may = self.deps_built && self.given_up < GIVE_UP_AT_MOST;
-        match self.build_once(changed_at, watcher.filter(|_| may)) {
-            Built::Yes => self.given_up = 0,
+        let built = self.build_once(changed_at, watcher.as_deref_mut(), may);
+        match built {
+            Built::Yes => {}
             Built::Failed => {
                 self.given_up = 0;
                 return;
@@ -1821,6 +2192,7 @@ impl Dev {
             self.same_build_serves(changed)
         };
         if let Some(pid) = kept {
+            self.given_up = 0;
             self.write_state();
             self.say(
                 "note",
@@ -1833,9 +2205,10 @@ impl Dev {
             // The files as they are now serve: whoever follows the events
             // after a save gets `ready`, whether or not it restarted.
             self.say_ready(changed_at, pid, true);
-            return;
+        } else {
+            self.restart(changed_at, watcher);
         }
-        self.restart(changed_at);
+        self.note_files();
     }
 
     /// The `ready` event: the build of the files as they are now serves,
@@ -1872,7 +2245,8 @@ impl Dev {
     }
 
     /// The pid of the build that serves, when `changed` holds only files a
-    /// service cannot read while it runs ([`watch::build_only`]) and the
+    /// service cannot read while it runs ([`watch::build_only`]), or that
+    /// were as they are when it started ([`Dev::found`]), and the
     /// binary cargo just made has the same bytes as the one it runs: a
     /// restart would start the same program with the same environment. In
     /// any doubt (no fingerprint, a file it cannot read) it restarts, and
@@ -1880,7 +2254,7 @@ impl Dev {
     fn same_build_serves(&self, changed: &[PathBuf]) -> Option<u32> {
         let current = self.current.as_ref()?;
         let serving = current.fingerprint.as_ref()?;
-        if changed.is_empty() || !changed.iter().all(|p| self.build_only(p)) {
+        if changed.is_empty() || !(self.found || changed.iter().all(|p| self.build_only(p))) {
             return None;
         }
         if !self.address_now().is_ok_and(|a| a.listen == self.wanted) {
@@ -1892,39 +2266,128 @@ impl Dev {
 
     /// `--once`: the service runs until it exits.
     fn wait_once(&mut self) -> Result<Report, Failure> {
-        let Some(mut service) = self.current.take() else {
+        if self.current.is_none() {
             // The build failed or the service did not start: the findings
-            // say why.
+            // say why, unless the start was given up for `giong dev stop`.
+            self.stop_asked();
             self.report.data("build", self.build_json());
             return Ok(std::mem::replace(&mut self.report, Report::new("dev")));
-        };
+        }
         let status = loop {
-            match service.child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) if self.stop_asked() => {
-                    self.current = Some(service);
+            let service = self.current.as_mut();
+            match service.and_then(|s| s.child.try_wait().transpose()) {
+                None if self.stop_asked() => {
                     return Ok(std::mem::replace(&mut self.report, Report::new("dev")));
                 }
-                Ok(None) => std::thread::sleep(POLL),
-                Err(_) => break None,
+                None => {
+                    self.write_state_if_asked();
+                    std::thread::sleep(POLL);
+                }
+                Some(ended) => break ended.ok(),
             }
         };
-        self.service_ended(&service, status);
+        if let Some(service) = self.current.take() {
+            self.service_ended(&service, status);
+        }
         self.report.data("build", self.build_json());
         self.report
             .data("exit_code", json!(status.and_then(|s| s.code())));
         Ok(std::mem::replace(&mut self.report, Report::new("dev")))
     }
 
+    /// Finds out again whether the next cargo builds in the sandbox, as
+    /// [`Sandbox::decide`] does, and has rustup install a toolchain that the
+    /// project names since the last build. That can take minutes, and is ended
+    /// for `giong dev stop` and the key `q`. A save does not end it: rustup goes
+    /// on with no install that was ended ([`build::not_begun`] says what to do
+    /// then), and the next build needs that toolchain too.
+    ///
+    /// An error is what became of the build, when that is known by now.
+    fn decide_again(
+        &mut self,
+        progress: Option<&Progress>,
+        saved: &mut dyn FnMut() -> bool,
+    ) -> Result<(), Ran> {
+        let from = self.sandbox.asks_again(&self.project);
+        let toolchain =
+            (self.toolchain.changed()).then(|| Stamps::of(Sandbox::toolchains(&self.project)));
+        if from.is_none() && toolchain.is_none() {
+            return self.sandbox.decide(&self.project, None).map_err(Err);
+        }
+        let stop = state::dir(&self.project.root).join(STOP_FILE);
+        let quiet = toolchain.is_none() || progress.is_some_and(Progress::draws);
+        let (began, mut told) = (Instant::now(), 0);
+        let asks = Project::asks(&self.project.root, &[]);
+        let out = build::ask(asks, progress.map(Progress::listener), &mut || {
+            self.write_state_if_asked();
+            let waits = began.elapsed();
+            if !quiet && tell_again(waits, &mut told) {
+                let message = format!(
+                    "cargo has not started after {} s: rustup installs the toolchain that the \
+                     project now names",
+                    waits.as_secs()
+                );
+                self.say("building", message, json!({"compiled": 0}));
+            }
+            (toolchain.is_none() && saved()) || self.quits() || state::asked(&stop)
+        });
+        let out = match out {
+            Ok(Some(out)) => out,
+            Ok(None) => return Err(Ok(build::Outcome::ended())),
+            Err(why) => return Err(Err(why)),
+        };
+        let failed = !out.status.success();
+        if let Some(toolchain) = toolchain {
+            // Nor would the build's own cargo start without it. And that one a
+            // save may end, so this one tries again before the next build.
+            if failed {
+                return Err(Ok(build::not_begun(&out.stderr)));
+            }
+            self.toolchain = toolchain;
+            // It compiles them again, though no file that is watched says so.
+            self.deps_built = false;
+            if let Some(warm) = &mut self.warm {
+                warm.has_another_toolchain();
+            }
+        }
+        let asked = from.map(|from| (from, Project::said(&out)));
+        let decided = self.sandbox.decide(&self.project, asked);
+        decided.map_err(|why| match why.code {
+            Code::CARGO_FAILED if failed => Ok(build::not_begun(&out.stderr)),
+            _ => Err(why),
+        })
+    }
+
+    /// Says that a build starts, and what is new about its sandbox.
+    fn say_building(&mut self) {
+        let new = self.sandbox.said.as_ref() != Some(&self.sandbox.switch);
+        let (notes, building) = self.sandbox.news();
+        for note in notes {
+            self.say("note", note, json!({}));
+        }
+        let fields = json!({"build_sandbox": self.sandbox.switch.to_json()});
+        self.say("build", building.into(), fields);
+        // `giong dev status` says it as well while the build runs.
+        if new {
+            self.write_state();
+        }
+    }
+
     /// Builds; on failure the diagnostics are shown and the build that
-    /// served is stopped ([`Dev::fail`]). With a `watcher`, a save while it
-    /// builds ends it, and what a build older than the files says is not
-    /// shown.
-    fn build_once(&mut self, changed_at: Instant, watcher: Option<&mut Watcher>) -> Built {
+    /// served is stopped ([`Dev::fail`]). If it `may`, a save that the
+    /// `watcher` sees while it builds ends it, and what a build older than the
+    /// files says is not shown.
+    fn build_once(
+        &mut self,
+        changed_at: Instant,
+        watcher: Option<&mut Watcher>,
+        may: bool,
+    ) -> Built {
         // A failure before this change no longer says why nothing serves:
         // this build will (or it serves). Said before the store's pass
         // stops, which can take a moment.
         self.failure = None;
+        self.starting = false;
         self.build = BuildState {
             state: "building",
             started_at: unix_ms(),
@@ -1943,15 +2406,17 @@ impl Dev {
             .unwrap_or_else(|_| SystemTime::now());
         // Cargo would wait for the store's pass to let go of its lock.
         self.stop_store_pass();
-        self.fill_from_store();
-        let decided = self.sandbox.look_again(&self.project);
-        let switch = self.sandbox.switch.clone();
-        let (notes, building) = self.sandbox.news();
-        for note in notes {
-            self.say("note", note, json!({}));
+        let mut progress = Progress::start(&self.screen);
+        let mut may = may;
+        let mut watcher = watcher;
+        let decided = self.decide_again(progress.as_ref(), &mut || {
+            let watcher = watcher.as_deref_mut().filter(|_| may);
+            watcher.is_some_and(|w| w.saved_since(false))
+        });
+        may &= self.deps_built;
+        if !matches!(&decided, Err(Ok(ran)) if ran.given_up) {
+            self.say_building();
         }
-        let fields = json!({"build_sandbox": switch.to_json()});
-        self.say("build", building.into(), fields);
         let mut cargo_args = vec![
             "--package".to_string(),
             self.package.clone(),
@@ -1982,72 +2447,151 @@ impl Dev {
                 }
             }
         }
-        let root = &self.project.root;
+        let root = self.project.root.clone();
         let env = if self.release {
             None
         } else {
-            build::incremental_in_ci(root, build::FOR_DEV)
+            build::incremental_in_ci(&root, build::FOR_DEV)
         };
         let env = env.as_slice();
-        let mut watcher = watcher;
-        let progress = Progress::start(&self.screen);
-        let said = progress.as_ref().map(Progress::listener);
-        let keys = self.keys.as_ref();
-        let ran = decided.map_or_else(
-            |why| build::not_begun(root, why).map(Some),
-            |()| match watcher.as_deref_mut() {
-                None => {
-                    // This cargo has the terminal, and may ask for a password
-                    // there to fetch a dependency.
-                    keys.inspect(|k| k.pause(true));
-                    let began = Instant::now();
-                    let mut told = 0;
-                    // The progress line says as much already.
-                    let quiet = said.is_some();
-                    let mut tell = |compiled: usize| {
-                        if quiet {
-                            return;
-                        }
-                        if let Some(message) = still_building(began.elapsed(), &mut told, compiled)
-                        {
-                            self.say("building", message, json!({"compiled": compiled}));
-                        }
-                    };
-                    let ran = build::run_for_service(
-                        root,
-                        "build",
-                        &cargo_args,
-                        env,
-                        &switch,
-                        said,
-                        &mut tell,
-                    );
-                    keys.inspect(|k| k.pause(false));
-                    ran.map(Some)
-                }
-                Some(w) => {
-                    let quit = || keys.is_some_and(Keys::quit);
-                    let mut give_up = || quit() || w.saved_since(false);
-                    build::run_unless(root, "build", &cargo_args, env, &switch, said, &mut give_up)
-                }
-            },
-        );
-        // Said whatever was saved since: what the sandbox refused.
-        let holds = match &ran {
-            Ok(Some(o)) => !o.alarms.is_empty(),
-            Ok(None) => true,
-            Err(f) => f.code == Code::BUILD_REFUSED,
+        let mut terminal = match (self.background || !has_terminal(), may) {
+            (true, _) => Terminal::None,
+            // A build of the dependencies may have to fetch them, and cargo
+            // then asks for a password at the terminal. Windows does not tell
+            // when it does.
+            (false, false) if cfg!(windows) => Terminal::Asks,
+            (false, _) => Terminal::Written,
         };
+        let began = Instant::now();
+        let mut told = 0;
+        let mut again = false;
+        // What is typed before it can be answered is not for the keys.
+        let may_ask = !may;
+        let mut ran = loop {
+            if let Err(ran) = decided {
+                break ran;
+            }
+            self.keys_pause(may_ask || again);
+            let said = || progress.as_ref().map(Progress::listener);
+            let no_lock = self.fill_from_store(said(), terminal);
+            // Whoever answers a question, or brings giong dev back to where it
+            // can be asked, takes minutes for it. A dependency that was saved
+            // meanwhile, with the project's line of the sandbox, is not to be
+            // built outside it.
+            if no_lock.is_none() {
+                // (rustup asks nothing, and `q` ends it.)
+                self.keys_pause((may_ask || again) && !self.toolchain.changed());
+                let decided = self.decide_again(progress.as_ref(), &mut || {
+                    let watcher = watcher.as_deref_mut().filter(|_| may);
+                    watcher.is_some_and(|w| w.saved_since(false))
+                });
+                if let Err(ran) = decided {
+                    break ran;
+                }
+                self.keys_pause(may_ask || again);
+                may &= self.deps_built;
+                if self.sandbox.said.as_ref() != Some(&self.sandbox.switch) {
+                    self.say_building();
+                }
+            }
+            let switch = self.sandbox.switch.clone();
+            // `giong dev stop` ends any build, a save only one of the project's
+            // own code. So does the key `q`: no key is read during the others.
+            let stop = state::dir(&self.project.root).join(STOP_FILE);
+            let keys = self.keys.as_ref();
+            // The progress line says as much already.
+            let quiet = may || progress.as_ref().is_some_and(Progress::draws);
+            let mut seen = 0;
+            let mut give_up = |compiled: usize| {
+                self.write_state_if_asked();
+                // Also when the build goes on: a save that is taken back before
+                // it ends is one that it may have read.
+                let saved = watcher.as_deref_mut().is_some_and(|w| w.saved_since(false));
+                // Nothing is said below a question that waits for its answer.
+                let waits = again && compiled == std::mem::replace(&mut seen, compiled);
+                if !quiet && !waits {
+                    if let Some(message) = still_building(began.elapsed(), &mut told, compiled) {
+                        self.say("building", message, json!({"compiled": compiled}));
+                    }
+                }
+                (may && saved) || keys.is_some_and(Keys::quit) || state::asked(&stop)
+            };
+            let ran = match no_lock {
+                Some(outcome) => Ok(outcome),
+                None => build::run_for_service(
+                    &root,
+                    &cargo_args,
+                    env,
+                    &switch,
+                    said(),
+                    terminal,
+                    &mut give_up,
+                ),
+            };
+            match ran {
+                // Such as git, for a dependency that was fetched before and is
+                // gone, or that a save has just named.
+                Ok(o) if o.asks => {
+                    if let Some(until) = o.scripts_until {
+                        self.own.scripts_ran(self.build_began, until, true);
+                    }
+                    self.screen.over_a_question();
+                    let front = in_front();
+                    let when = if front {
+                        "again, so that it can be answered"
+                    } else {
+                        "again when giong dev is brought back to it (fg)"
+                    };
+                    self.say(
+                        "note",
+                        format!("the build asks for something at the terminal: {when}"),
+                        json!({}),
+                    );
+                    // A save ends the build again, which may have mended the
+                    // build script that asks, but no git: what is typed of a
+                    // password then would be shown.
+                    may &= progress.as_ref().is_some_and(|p| !p.may_ask());
+                    if let Some(progress) = &mut progress {
+                        progress.makes_way();
+                    }
+                    (terminal, again) = (Terminal::Asks, true);
+                    // For what asks from the background the kernel stops all of
+                    // giong dev, and the service with it.
+                    while !in_front() && !self.quits() && !state::asked(&stop) {
+                        self.write_state_if_asked();
+                        let saved = watcher.as_deref_mut().map(|w| w.saved_since(false));
+                        if may && saved == Some(true) {
+                            break;
+                        }
+                        std::thread::sleep(POLL);
+                    }
+                }
+                ran => break ran,
+            }
+        };
+        self.keys_pause(false);
+        // The last writes of its scripts too, before what the files held is
+        // forgotten ([`Watcher::build_over`]).
+        let saved = watcher.is_some_and(|w| w.saved_since(true));
+        if may && saved {
+            ran = of_older_files(ran);
+        }
         drop(progress);
-        let old = !holds && watcher.is_some_and(|w| w.saved_since(true));
-        let ran = if old { Ok(None) } else { ran };
         let outcome = match ran {
-            Ok(Some(mut o)) => {
+            Ok(mut o) => {
+                if let Some(until) = o.scripts_until {
+                    self.own.scripts_ran(self.build_began, until, o.given_up);
+                }
+                if o.given_up && o.alarms.is_empty() {
+                    if again {
+                        self.screen.over_a_question();
+                    }
+                    return Built::GivenUp;
+                }
                 self.note_packages(&mut o);
                 self.cargo_leaving = o.leaving.take();
                 o
             }
-            Ok(None) => return Built::GivenUp,
             Err(f) => {
                 self.build.state = "failed";
                 self.build.error = Some(f.what.clone());
@@ -2165,6 +2709,7 @@ impl Dev {
             return Built::Failed;
         };
         self.exe = Some(exe);
+        self.read_due = true;
         // Written by the caller: until the new build serves (or the one
         // that serves is kept), status still says `building`.
         self.build.state = "ok";
@@ -2183,17 +2728,24 @@ impl Dev {
                 }
             ),
             json!({"took_ms": outcome.took.as_millis() as u64, "warnings": warnings,
-                   "build_sandbox": switch.to_json()}),
+                   "build_sandbox": self.sandbox.switch.to_json()}),
         );
         Built::Yes
     }
 
     /// Starts the latest build and retires the running one once the new one
-    /// accepts (or first, without shared sockets).
-    fn restart(&mut self, changed_at: Instant) {
+    /// accepts (or first, without shared sockets). With a `watcher`, a start
+    /// that takes long is given up when a file is saved: the next turn of
+    /// [`Dev::serve`] looks at what changed and starts then.
+    fn restart(&mut self, changed_at: Instant, mut watcher: Option<&mut Watcher>) {
         let Some(exe) = self.exe.clone() else {
             return;
         };
+        if let Some(w) = watcher.as_deref_mut() {
+            w.build_over();
+        }
+        // With the end of the running build, when that comes first.
+        let began = SystemTime::now();
         self.restart_answered();
         // Said before the running build is asked to end: with `dev.json` as it
         // was, whoever looks meanwhile finds a service that stopped by itself.
@@ -2215,20 +2767,28 @@ impl Dev {
         if let Err(f) = self.bind() {
             return self.cannot_start(f, stopped_first);
         }
-        let again = self.starts > 0;
+        let first = self.starts == 0;
+        // The clock of a file system runs a few milliseconds behind.
+        self.start_began = SystemTime::now() - Duration::from_millis(20);
         let started = if shared {
-            self.start(&exe, shared)
+            self.start(&exe, shared, watcher)
         } else {
-            self.start_where_free(&exe)
+            self.start_where_free(&exe, watcher)
         };
-        self.starting = false;
+        // A start that was given up is due, and status goes on saying
+        // `starting` until the next turn, which follows at once.
+        let again = matches!(started, Err(NotStarted::GivenUp));
+        self.own.started(began, again);
+        self.restart_wanted |= again;
+        self.starting = again;
+        self.given_up = if again { self.given_up + 1 } else { 0 };
         match started {
             Ok(service) => {
                 let pid = service.pid;
                 if let Some(old) = self.current.replace(service) {
                     self.retire(old);
                 }
-                if again {
+                if !first {
                     self.restarts += 1;
                 }
                 self.served = true;
@@ -2242,16 +2802,16 @@ impl Dev {
                 if let Some(s) = self.current.as_mut() {
                     s.fingerprint = fingerprint(&running_binary(s));
                 }
+                self.note_files();
                 self.start_store_pass();
             }
-            // The next turn of [`Dev::serve`] stops.
-            Err(_) if self.quits() => {}
-            Err(finding) => {
+            Err(NotStarted::Failed(finding)) => {
                 ends_with_us(Role::Starting, None);
                 self.report.push(finding.clone());
                 let fields = json!({"finding": finding.to_json()});
                 self.fail("start_failed", "start", finding, fields, stopped_first);
             }
+            Err(NotStarted::GivenUp) => {}
         }
     }
 
@@ -2365,10 +2925,12 @@ impl Dev {
             }
         }
         // Builds replaced earlier hold a copy of the listening socket too.
+        let own = &mut self.own;
         self.retiring.retain_mut(|r| {
             if !r.stopped {
                 let _ = r.child.kill();
                 let _ = r.child.wait();
+                own.ends(r.asked, false);
             }
             r.stopped
         });
@@ -2388,6 +2950,7 @@ impl Dev {
     /// which the port is still held: `--grace` at most.
     fn wait_for_stopped(&mut self) {
         while self.retiring.iter().any(|r| r.stopped) {
+            self.write_state_if_asked();
             self.reap();
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -2406,7 +2969,14 @@ impl Dev {
         }
     }
 
-    fn start(&mut self, exe: &Path, shared: bool) -> Result<Service, Finding> {
+    /// Starts `exe` and waits until it has started, or until it is not worth
+    /// waiting for ([`Dev::not_worth_waiting`]).
+    fn start(
+        &mut self,
+        exe: &Path,
+        shared: bool,
+        mut watcher: Option<&mut Watcher>,
+    ) -> Result<Service, NotStarted> {
         let state_dir = self.project.root.join(".giong");
         self.starts += 1;
         self.newest = None;
@@ -2516,7 +3086,7 @@ impl Dev {
         self.tee(&mut service);
         #[cfg(unix)]
         if let Some(ours) = ready {
-            service.binds = self.wait_ready(&mut service, &ours)?;
+            service.binds = self.wait_ready(&mut service, &ours, watcher)?;
             service.ready = Some(ours);
             return Ok(service);
         }
@@ -2538,16 +3108,14 @@ impl Dev {
         // Something answered of which nothing says that it is the service.
         let mut unsure = false;
         loop {
+            self.write_state_if_asked();
             if let Ok(Some(status)) = service.child.try_wait() {
                 // With --once, a program that finishes its work at once and
                 // succeeds is a run like any other.
                 if self.once && status.success() {
                     break;
                 }
-                return Err(self.exited_finding(&service, Some(status)));
-            }
-            if self.quits() {
-                return Err(given_up(&mut service));
+                return Err(self.exited_finding(&service, Some(status)).into());
             }
             let now = Instant::now();
             // A main thread that panicked ends the process: wait for that
@@ -2596,6 +3164,12 @@ impl Dev {
             if settled && !panicked {
                 break;
             }
+            // One that accepts is up in a moment, and may have requests.
+            let comes_up = settle_until.is_some() && !others && !panicked;
+            if !comes_up && self.not_worth_waiting(spawned, watcher.as_deref_mut()) {
+                end_start(&mut service);
+                return Err(NotStarted::GivenUp);
+            }
             if panicked && now > deadline {
                 // Still up at --ready-timeout, and it would have started
                 // without the panic: it caught it (its panic line can reach
@@ -2605,7 +3179,7 @@ impl Dev {
                 }
                 let _ = service.child.kill();
                 let status = service.child.wait().ok();
-                return Err(self.exited_finding(&service, status));
+                return Err(self.exited_finding(&service, status).into());
             }
             if settle_until.is_none() && by_sign {
                 let sign = service.spoke.load(Ordering::Relaxed)
@@ -2614,11 +3188,24 @@ impl Dev {
             } else if settle_until.is_none() && now > deadline {
                 let _ = service.child.kill();
                 let _ = service.child.wait();
-                return Err(self.not_ready(&service, &self.addresses));
+                return Err(self.not_ready(&service, &self.addresses).into());
             }
             std::thread::sleep(Duration::from_millis(20));
         }
         Ok(service)
+    }
+
+    /// Whether a start that began at `since` is not worth waiting for any
+    /// more: `giong dev stop` or the key `q` asked, or it takes long and a file
+    /// was saved. A
+    /// build that hangs in its start-up kept the save that mends it, and the
+    /// stop, waiting for all of `--ready-timeout`.
+    fn not_worth_waiting(&self, since: Instant, watcher: Option<&mut Watcher>) -> bool {
+        // 2^12 s is past the longest `--ready-timeout`.
+        let long = START_MAY_TAKE * (1 << self.given_up.min(12));
+        self.quits()
+            || state::asked(&state::dir(&self.project.root).join(STOP_FILE))
+            || (since.elapsed() >= long && watcher.is_some_and(|w| w.saved_since(false)))
     }
 
     /// A new build that did not bind `addrs` within `--ready-timeout`.
@@ -2679,19 +3266,22 @@ impl Dev {
     /// stop taking connections, so that every new one goes to the new
     /// build (giong dev never serves code older than the files once newer
     /// code accepts); it keeps finishing what it took. Gives the number of
-    /// binds seen.
+    /// binds seen. Given up as [`Dev::not_worth_waiting`] says.
     #[cfg(unix)]
     fn wait_ready(
         &mut self,
         service: &mut Service,
         ours: &std::os::unix::net::UnixStream,
-    ) -> Result<usize, Finding> {
+        mut watcher: Option<&mut Watcher>,
+    ) -> Result<usize, NotStarted> {
         let _ = ours.set_read_timeout(Some(Duration::from_millis(20)));
-        let deadline = Instant::now() + self.ready_timeout;
+        let spawned = Instant::now();
+        let deadline = spawned + self.ready_timeout;
         let mut settle_until: Option<Instant> = None;
         let mut binds = 0;
         let mut buf = [0u8; 64];
         loop {
+            self.write_state_if_asked();
             if let Ok(n) = (&*ours).read(&mut buf) {
                 // 0: every copy of the other end is closed (it exited).
                 binds += buf[..n].iter().filter(|b| **b == b'\n').count();
@@ -2709,14 +3299,19 @@ impl Dev {
                 if self.once && status.success() {
                     return Ok(binds);
                 }
-                return Err(self.exited_finding(service, Some(status)));
-            }
-            if self.quits() {
-                return Err(given_up(service));
+                return Err(self.exited_finding(service, Some(status)).into());
             }
             let settled = settle_until.is_some_and(|t| Instant::now() >= t);
-            if settled && !service.main_panicked.load(Ordering::Relaxed) {
+            let panicked = service.main_panicked.load(Ordering::Relaxed);
+            if settled && !panicked {
                 return Ok(binds);
+            }
+            // One that has bound is up in a moment, and takes the requests
+            // of clients already: its end would cut them.
+            let comes_up = settle_until.is_some() && !panicked;
+            if !comes_up && self.not_worth_waiting(spawned, watcher.as_deref_mut()) {
+                end_start(service);
+                return Err(NotStarted::GivenUp);
             }
             if Instant::now() > deadline {
                 // Bound, and still up after a main-thread panic: it caught it.
@@ -2725,7 +3320,7 @@ impl Dev {
                 }
                 let _ = service.child.kill();
                 let _ = service.child.wait();
-                return Err(self.not_ready(service, &self.listen));
+                return Err(self.not_ready(service, &self.listen).into());
             }
         }
     }
@@ -2819,24 +3414,33 @@ impl Dev {
                         }
                     }
                 };
+                // What was read last was not the end of its line.
+                let mut inside = false;
                 loop {
                     line.clear();
-                    match reader.read_until(b'\n', &mut line) {
+                    let mut piece = (&mut reader).take(LINE_READ as u64);
+                    match piece.read_until(b'\n', &mut line) {
                         Ok(0) | Err(_) => {
                             show(echo.rest());
                             break;
                         }
                         Ok(_) => {}
                     }
-                    if !line.ends_with(b"\n") {
+                    let more = line.len() == LINE_READ && !line.ends_with(b"\n");
+                    if !more && !line.ends_with(b"\n") {
                         line.push(b'\n');
                     }
                     spoke.store(true, Ordering::Relaxed);
                     if let Ok(mut f) = log.lock() {
                         f.write_line(&line);
                     }
+                    // The start of a line says what it is.
+                    if std::mem::replace(&mut inside, more) {
+                        show(std::mem::take(&mut line));
+                        continue;
+                    }
                     show(echo.line(&line));
-                    let text = String::from_utf8_lossy(&line).trim_end().to_string();
+                    let mut text = String::from_utf8_lossy(&line).trim_end().to_string();
                     // Not one of the service's last words either.
                     if echo.is_own(&text) {
                         continue;
@@ -2874,6 +3478,11 @@ impl Dev {
                         }
                         None => {}
                     }
+                    if text.len() > LINE_KEPT {
+                        let end = (0..=LINE_KEPT).rev().find(|i| text.is_char_boundary(*i));
+                        text.truncate(end.unwrap_or(0));
+                        text.shrink_to_fit();
+                    }
                     if let Ok(mut t) = tail.lock() {
                         if t.len() == TAIL_RAW {
                             t.pop_front();
@@ -2891,6 +3500,7 @@ impl Dev {
     fn retire(&mut self, mut old: Service) {
         #[cfg(unix)]
         Self::stop_accepting(&mut old);
+        let asked = self.own.asked_to_end();
         terminate(&old.child);
         let _ = fs::remove_file(&old.mcp);
         self.retiring.push(Retiring {
@@ -2898,6 +3508,7 @@ impl Dev {
             started: old.started,
             program: old.program,
             kill_at: Instant::now() + self.grace,
+            asked,
             stopped: false,
         });
     }
@@ -2951,14 +3562,16 @@ impl Dev {
     /// Old builds that finished, or ran out of grace.
     fn reap(&mut self) {
         let now = Instant::now();
-        self.retiring.retain_mut(|r| match r.child.try_wait() {
-            Ok(Some(_)) | Err(_) => false,
-            Ok(None) if now >= r.kill_at => {
+        let own = &mut self.own;
+        self.retiring.retain_mut(|r| {
+            let mut lives = matches!(r.child.try_wait(), Ok(None));
+            if lives && now >= r.kill_at {
                 let _ = r.child.kill();
                 let _ = r.child.wait();
-                false
+                lives = false;
             }
-            Ok(None) => true,
+            own.ends(r.asked, lives);
+            lives
         });
         // The last other holder of these is gone: this closes the port.
         #[cfg(unix)]
@@ -2974,6 +3587,7 @@ impl Dev {
             _ => None,
         };
         if let Some(status) = exited {
+            self.own.ended();
             let service = self.current.take().expect("checked");
             self.service_ended(&service, Some(status));
         }
@@ -2982,6 +3596,8 @@ impl Dev {
     fn service_ended(&mut self, service: &Service, status: Option<ExitStatus>) {
         let _ = fs::remove_file(&service.mcp);
         if self.once {
+            // giong dev ends next, and its output threads with it.
+            read_to_the_end(&service.readers);
             if status.is_some_and(|s| s.success()) {
                 self.say(
                     "exited",
@@ -3157,9 +3773,31 @@ impl Dev {
         }
     }
 
-    /// `.giong/dev.json`, replaced in one step (written aside, then renamed).
+    /// Reads what [`Dev::write_state`] puts back.
+    fn keep_databases(&mut self) {
+        self.kept_at = Instant::now();
+        let packages = self.project.package_dirs();
+        self.kept.read(&self.project.root, &packages);
+    }
+
+    /// A command found no `dev.json` and asks for it ([`STATE_FILE`]).
+    fn write_state_if_asked(&self) {
+        let request = state::dir(&self.project.root).join(STATE_FILE);
+        if state::take(&request) {
+            self.write_state();
+        }
+    }
+
+    /// `.giong/dev.json`, replaced in one step (written aside, then renamed),
+    /// after the log and what `giong db up` left where those are gone: `git
+    /// clean -fdx` deletes the whole `.giong` of a runner. Without a `.giong`
+    /// nothing is written ([`devctl::ask_for_state`] says why).
     fn write_state(&self) {
         let dir = state::dir(&self.project.root);
+        let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        log.put_back();
+        drop(log);
+        self.kept.put_back(&self.project.root);
         let current = self.current.as_ref();
         ends_with_us(Role::Serving, current.map(|s| s.pid));
         // Whatever ends this runner, the next one waits for these.
@@ -3205,6 +3843,7 @@ impl Dev {
             "alarms": self.alarms_json(),
             "starting": self.starting || self.restart_wanted,
             "synced_at": self.synced_at,
+            "own_files": self.own.named().iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
             "once": self.once,
             "recent_errors": self.recent_errors_json(),
             "warnings": {"count": self.build.warnings, "first": self.warnings},
@@ -3312,25 +3951,49 @@ impl Dev {
     /// takes the dependency builds another project already made, so cargo
     /// compiles only what is left (src/store.rs, `fill`). Release builds
     /// are always cargo's own.
-    fn fill_from_store(&mut self) {
+    ///
+    /// Gives what became of cargo when it could not write the `Cargo.lock` for
+    /// that: the build, which would write it too, would fail for the same
+    /// reason, was asked to end, or has to ask at the terminal.
+    fn fill_from_store(
+        &mut self,
+        said: Option<build::Said>,
+        terminal: Terminal,
+    ) -> Option<build::Outcome> {
         if self.release || self.store_unwanted() {
-            return;
+            return None;
         }
         let workspace = self.project.workspace_root();
         let lock = fs::read(workspace.join("Cargo.lock")).ok();
-        if lock.is_some() && lock == self.filled_for {
-            return;
+        if lock.is_none() && self.lock_elsewhere || lock.is_some() && lock == self.filled_for {
+            return None;
         }
-        let Ok(store) = store::Store::open() else {
-            return;
-        };
+        let store = store::Store::open().ok()?;
         let started = Instant::now();
+        if lock.is_none() {
+            let stop = state::dir(&self.project.root).join(STOP_FILE);
+            let stops = || self.quits() || state::asked(&stop);
+            let mut give_up = || {
+                self.write_state_if_asked();
+                stops()
+            };
+            let written = build::write_lock(&workspace, said, terminal, &mut give_up).ok()?;
+            if !written.ok {
+                // Not when it took too long: the build tries as well.
+                let gone = written.given_up && !written.asks && !stops();
+                return (!gone).then_some(written);
+            }
+            if !workspace.join("Cargo.lock").is_file() {
+                self.lock_elsewhere = true;
+                return None;
+            }
+        }
         let never = AtomicBool::new(false);
         let filled = store::fill_project(&store, &self.project.build_dir, &workspace, &never);
         self.filled_for = fs::read(workspace.join("Cargo.lock")).ok();
-        let Ok(filled) = filled else { return };
+        let filled = filled.ok()?;
         if filled.units == 0 {
-            return;
+            return None;
         }
         let from = sources(&filled.from);
         self.say(
@@ -3348,6 +4011,7 @@ impl Dev {
                 "from": filled.from.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
             }),
         );
+        None
     }
 
     /// Shares the dependency builds of the build that now serves with the
@@ -3404,12 +4068,21 @@ impl Dev {
             let _ = r.child.kill();
             let _ = r.child.wait();
         }
+        // A program the service started before it bound its address has the
+        // sockets too, and may still run: the port would stay taken, by a
+        // queue nobody takes from.
+        #[cfg(unix)]
+        for s in self.listeners.drain(..) {
+            use std::os::fd::AsFd;
+            crate::devsock::close_port(s.as_fd());
+        }
+        // The reverse of the start: see there.
+        devctl::unregister();
         let _ = fs::remove_file(self.project.root.join(".giong").join("dev.json"));
         if let Some(exe) = &self.exe {
             remove_copies(exe);
         }
-        devctl::unregister();
-        // The folder of short socket paths, when the project's was too long.
+        // The folder of the sockets that could not be in the project.
         #[cfg(unix)]
         let _ = fs::remove_dir(short_socket_dir());
         self.screen.end();
@@ -3612,15 +4285,16 @@ fn is_copy_of(name: &str, entry: &str) -> bool {
 }
 
 /// Where the giong-mcp socket of the `n`th start goes: `.giong/` in the
-/// project, unless that path is longer than a Unix socket address holds
-/// (104 bytes on macOS, 108 on Linux, counting the final NUL); then a folder
-/// of this process's own under /tmp, readable by this user only.
+/// project, unless that was deleted ([`devctl::ask_for_state`]) or the path is
+/// longer than a Unix socket address holds (104 bytes on macOS, 108 on Linux,
+/// counting the final NUL); then a folder of this process's own under /tmp,
+/// readable by this user only.
 pub(crate) fn mcp_socket(state_dir: &Path, n: u64) -> PathBuf {
     let local = state_dir.join(format!("mcp-{}-{n}.sock", std::process::id()));
     #[cfg(unix)]
-    if local.as_os_str().len() > MAX_SOCKET_PATH {
+    if local.as_os_str().len() > MAX_SOCKET_PATH || !state_dir.is_dir() {
         let dir = short_socket_dir();
-        if private_dir(&dir, state_dir) {
+        if private_dir(&dir) {
             return dir.join(format!("mcp-{n}.sock"));
         }
     }
@@ -3636,19 +4310,18 @@ fn short_socket_dir() -> PathBuf {
     PathBuf::from(format!("/tmp/giong-dev-{}", std::process::id()))
 }
 
-/// Makes `dir` with mode 0700, or accepts it if it already is a folder of the
-/// user who owns `owner_of` with that mode (another user could have made it
-/// first, to read the service's state).
+/// Makes `dir` with mode 0700, or accepts it if it already is a folder of this
+/// user with that mode (another user could have made it first, to read the
+/// service's state).
 #[cfg(unix)]
-fn private_dir(dir: &Path, owner_of: &Path) -> bool {
+fn private_dir(dir: &Path) -> bool {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     if fs::DirBuilder::new().mode(0o700).create(dir).is_ok() {
         return true;
     }
-    let (Ok(d), Ok(o)) = (fs::symlink_metadata(dir), fs::metadata(owner_of)) else {
-        return false;
-    };
-    d.is_dir() && d.uid() == o.uid() && d.permissions().mode() & 0o077 == 0
+    fs::symlink_metadata(dir).is_ok_and(|d| {
+        d.is_dir() && d.uid() == crate::unixproc::user() && d.permissions().mode() & 0o077 == 0
+    })
 }
 
 fn start_failed(what: String) -> Finding {
@@ -3666,11 +4339,9 @@ const TELL_EVERY: Duration = Duration::from_secs(10);
 /// without a word it looks as if nothing happened. `told` counts what was said.
 fn still_building(elapsed: Duration, told: &mut u32, compiled: usize) -> Option<String> {
     let first = *told == 0;
-    if elapsed < TELL_AFTER + TELL_EVERY * *told {
+    if !tell_again(elapsed, told) {
         return None;
     }
-    // One line, however late it is asked.
-    *told = 1 + ((elapsed - TELL_AFTER).as_secs() / TELL_EVERY.as_secs()) as u32;
     let crates = match compiled {
         0 => "no crate compiled yet".to_string(),
         1 => "1 crate compiled so far".to_string(),
@@ -3686,12 +4357,14 @@ fn still_building(elapsed: Duration, told: &mut u32, compiled: usize) -> Option<
     })
 }
 
-/// Ends a new build that nobody waits for any more: `q` was typed. What it
-/// gives is shown to no one ([`Dev::restart`]).
-fn given_up(service: &mut Service) -> Finding {
-    let _ = service.child.kill();
-    let _ = service.child.wait();
-    start_failed("giong dev was asked to stop before the service served".into())
+/// Whether it is time to say something again of what has run for `elapsed`, of
+/// which `told` things were said: one line, however late it is asked.
+fn tell_again(elapsed: Duration, told: &mut u32) -> bool {
+    let due = elapsed >= TELL_AFTER + TELL_EVERY * *told;
+    if due {
+        *told = 1 + ((elapsed - TELL_AFTER).as_secs() / TELL_EVERY.as_secs()) as u32;
+    }
+    due
 }
 
 /// A service that returned from `main` (status 0) while giong dev watched.
@@ -3784,7 +4457,7 @@ fn watch_limit() -> Finding {
         Severity::Warning,
         format!("more than {} files to watch", watch::MAX_FILES),
     )
-    .fix("move large data out of the project, or into a directory named target or node_modules")
+    .fix("move large data out of the project, or into a directory that .gitignore lists")
 }
 
 /// The last lines of a service that ended, of all that is kept of it.
@@ -4401,6 +5074,24 @@ fn in_use(addr: SocketAddr) -> bool {
     std::net::TcpListener::bind(addr).is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
 }
 
+/// Whether a program can ask a person for something at the terminal this
+/// process was started from. Not known on Windows.
+fn has_terminal() -> bool {
+    cfg!(not(unix)) || File::open("/dev/tty").is_ok()
+}
+
+/// Whether the terminal that `giong dev` was started from takes what a person
+/// types for it, and not for a shell that has it in the background.
+fn in_front() -> bool {
+    #[cfg(unix)]
+    {
+        use crate::unixproc::{draws_in_foreground, in_foreground};
+        ![in_foreground(), draws_in_foreground()].contains(&Some(false))
+    }
+    #[cfg(not(unix))]
+    true
+}
+
 /// Names the process of the service that is told to end when `giong dev` is
 /// (SIGTERM to it alone, as a script or an editor does; Ctrl-C reaches both).
 /// Elsewhere than on Unix nothing is.
@@ -4422,6 +5113,22 @@ enum Role {
 /// `shutdown_on_signals`); a kill elsewhere.
 fn terminate(child: &Child) {
     end_process(u64::from(child.id()), false);
+}
+
+/// Ends a service whose start is not waited for any more.
+fn end_start(service: &mut Service) {
+    terminate(&service.child);
+    let until = Instant::now() + START_LEAVES;
+    while !matches!(service.child.try_wait(), Ok(Some(_)) | Err(_)) {
+        if Instant::now() > until {
+            let _ = service.child.kill();
+            let _ = service.child.wait();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    ends_with_us(Role::Starting, None);
+    let _ = fs::remove_file(&service.mcp);
 }
 
 /// Asks process `pid` to end (SIGTERM), or ends it (`now`); elsewhere than on
@@ -4511,7 +5218,7 @@ fn ps_start(pid: u64) -> Option<String> {
 
 /// When this process started ([`started`]). Asked once: every write of
 /// `dev.json` has it.
-fn own_start() -> Option<String> {
+pub(crate) fn own_start() -> Option<String> {
     static STARTED: OnceLock<String> = OnceLock::new();
     if let Some(s) = STARTED.get() {
         return Some(s.clone());
@@ -4629,7 +5336,7 @@ fn program(pid: u64) -> Option<PathBuf> {
 }
 
 /// The parent of `pid`.
-fn parent(pid: u64) -> Option<u64> {
+pub(crate) fn parent(pid: u64) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -4732,18 +5439,35 @@ impl LeftOver {
     }
 }
 
-/// Refuses to start when another giong dev serves the project; else the
-/// services that one left behind and that still run.
-fn refuse_if_running(state_dir: &Path, target: &Path) -> Result<Vec<LeftOver>, Failure> {
-    let Ok(text) = state::read_to_string(&state_dir.join("dev.json")) else {
-        return Ok(Vec::new());
+/// Waits until `addrs`, where the runner before this one served, can be
+/// bound, `limit` at most. A socket outlives its process for a moment when
+/// io_uring used it: the kernel ends the ring in the background, up to 15 ms
+/// after the process is gone, and the port was refused as in use until then.
+/// A port that a process holds is not waited for. Only Linux has io_uring.
+pub(crate) fn wait_for_ports(addrs: &[SocketAddr], limit: Duration) {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let until = Instant::now() + limit;
+    let taken = |a: &SocketAddr| {
+        std::net::TcpListener::bind(a).is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
     };
-    let Ok(v) = giong_json::parse(&text) else {
-        return Ok(Vec::new());
+    for addr in addrs {
+        while taken(addr) && devctl::listeners(addr.port()).is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// Refuses to start when another giong dev serves the project; else the
+/// services that one left behind and that still run, and where it served.
+fn refuse_if_running(project: &Project) -> Result<(Vec<LeftOver>, Vec<SocketAddr>), Failure> {
+    devctl::ask_for_state(&project.root);
+    let Some(v) = devctl::read_state(&project.root) else {
+        return Ok((Vec::new(), Vec::new()));
     };
     if let Some(pid) = v["pid"].as_u64() {
-        let root = state_dir.parent().unwrap_or(state_dir);
-        let other = anothers_runner(root, &v).is_some();
+        let other = anothers_runner(&project.root, &v).is_some();
         if other || is_runner(Some(pid), &v["pid_started"]) {
             let urls: Vec<String> = v["addresses"]
                 .as_array()
@@ -4767,9 +5491,11 @@ fn refuse_if_running(state_dir: &Path, target: &Path) -> Result<Vec<LeftOver>, F
             ));
         }
     }
-    let left_over = LeftOver::all(&v, target);
-    let _ = fs::remove_file(state_dir.join("dev.json"));
-    Ok(left_over)
+    let left_over = LeftOver::all(&v, &project.target_dir);
+    let addresses = v["addresses"].as_array().into_iter().flatten();
+    let addresses = addresses.filter_map(|a| a.as_str()?.parse().ok()).collect();
+    let _ = fs::remove_file(state::dir(&project.root).join("dev.json"));
+    Ok((left_over, addresses))
 }
 
 /// The package and binary to run, and the package's directory: `--bin`, else
@@ -5281,6 +6007,22 @@ mod tests {
         assert_eq!(read.try_iter().collect::<Vec<_>>(), ["said"]);
     }
 
+    #[test]
+    fn what_a_build_older_than_the_files_says_is_not_told() {
+        let failed = |code| Err(Failure::new(code, "it failed", "mend it"));
+        for code in [Code::CARGO_FAILED, Code::NOT_A_PROJECT, Code::BUILD_SANDBOX] {
+            assert!(of_older_files(failed(code)).unwrap().given_up, "{code:?}");
+        }
+        let refused = of_older_files(failed(Code::BUILD_REFUSED)).unwrap_err();
+        assert_eq!(refused.code, Code::BUILD_REFUSED);
+        let mut built = build::Outcome::default();
+        built.ok = true;
+        assert!(of_older_files(Ok(built)).unwrap().given_up);
+        let mut refused = build::Outcome::default();
+        refused.alarms = vec![Finding::new(Code::BUILD_REFUSED, Severity::Error, "no")];
+        assert!(!of_older_files(Ok(refused)).unwrap().given_up);
+    }
+
     /// The project's line may come and go while giong dev runs; it is said
     /// when it does, and not with each save.
     #[test]
@@ -5306,11 +6048,13 @@ mod tests {
         put("");
         let project = Project::at(&dir).unwrap();
         let mut s = Sandbox::of(&args("dev"), &project).unwrap();
+        let look_again = |s: &mut Sandbox| {
+            let asked = s.asks_again(&project);
+            s.decide(&project, asked.map(|from| (from, Project::at(&dir))))
+        };
         let mut save = |more: &str| {
             put(more);
-            s.look_again(&project)
-                .map(|()| s.news().1)
-                .map_err(|f| f.code)
+            look_again(&mut s).map(|()| s.news().1).map_err(|f| f.code)
         };
         assert_eq!(save(""), Ok("building"));
         assert_eq!(save(ON), Ok("building in the sandbox"));
@@ -5343,19 +6087,22 @@ mod tests {
         // files for the first time.
         put(ON);
         let mut late = Sandbox::of(&args("dev"), &project).unwrap();
-        late.look_again(&project).unwrap();
+        look_again(&mut late).unwrap();
         assert_eq!(late.news().1, "building in the sandbox");
         put("");
 
         // The builds of --warm are not in it.
         let mut warm = Sandbox::of(&args("dev --warm"), &project).unwrap();
         put(ON);
-        let f = warm.look_again(&project).unwrap_err();
+        let f = look_again(&mut warm).unwrap_err();
         assert!(
             f.fix.starts_with("leave out --warm, or build "),
             "{}",
             f.fix
         );
+        // Nor is the next one, for which no Cargo.toml changed.
+        assert!(warm.asks_again(&project).is_none());
+        assert_eq!(look_again(&mut warm).unwrap_err().code, f.code);
         let now = Project::at(&dir).unwrap();
         assert!(Sandbox::of(&args("dev --warm"), &now).is_err());
         assert!(Sandbox::of(&args("dev --warm --once"), &now).is_ok());
@@ -5401,6 +6148,34 @@ mod tests {
         }
     }
 
+    /// A start that was given up has ended. Its pid was kept for the signal that
+    /// ends giong dev, and another program may have it by then.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_that_was_given_up_gets_no_signal_later() {
+        let child = Process::new("sleep").arg("600").spawn().unwrap();
+        let mut service = Service {
+            pid: child.id(),
+            child,
+            mcp: PathBuf::new(),
+            tail: Arc::default(),
+            readers: Vec::new(),
+            ready: None,
+            binds: 0,
+            stopped_accepting: false,
+            started: None,
+            main_panicked: Arc::default(),
+            spoke: Arc::default(),
+            program: PathBuf::new(),
+            fingerprint: None,
+        };
+        let told = || crate::unixproc::told_with_us(Role::Starting as usize);
+        ends_with_us(Role::Starting, Some(service.pid));
+        assert_eq!(told(), service.pid as i32);
+        end_start(&mut service);
+        assert_eq!(told(), 0);
+    }
+
     #[test]
     fn a_build_without_a_ready_signal_is_probed_on_loopback() {
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
@@ -5417,7 +6192,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_socket_path_too_long_moves_to_a_private_folder() {
+    fn a_socket_without_room_in_the_project_moves_to_a_private_folder() {
         use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!("giong-dev-sock-{}", std::process::id()));
         let short = base.join(".giong");
@@ -5435,6 +6210,10 @@ mod tests {
         assert_eq!(mode & 0o777, 0o700);
         // Asked again (the next start), the folder is accepted as it is.
         assert_eq!(mcp_socket(&long, 3), short_socket_dir().join("mcp-3.sock"));
+        // Deleted by `git clean -fdx` while giong dev runs, which does not make
+        // it again by itself: a service cannot bind its socket there.
+        fs::remove_dir(&short).unwrap();
+        assert_eq!(mcp_socket(&short, 4), short_socket_dir().join("mcp-4.sock"));
         let _ = fs::remove_dir(short_socket_dir());
         let _ = fs::remove_dir_all(&base);
     }

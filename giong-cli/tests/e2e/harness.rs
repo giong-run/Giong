@@ -37,7 +37,8 @@ pub const NOT_IN_A_SHELL: [&str; 7] = [
     "TSAN_OPTIONS",
 ];
 
-/// Has `cmd` start without them: for a giong that a test starts by itself.
+/// Has `cmd` start without them: for a giong or a cargo that a test starts by
+/// itself.
 pub fn as_from_a_shell(cmd: &mut Command) -> &mut Command {
     for k in NOT_IN_A_SHELL {
         cmd.env_remove(k);
@@ -73,6 +74,13 @@ impl TempDir {
             Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
             _ => path,
         };
+        TempDir { path }
+    }
+
+    /// A directory `rel` in this one, as a project below the files of others.
+    pub fn inside(&self, rel: &str) -> TempDir {
+        let path = self.path.join(rel);
+        std::fs::create_dir_all(&path).expect("create a directory");
         TempDir { path }
     }
 
