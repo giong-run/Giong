@@ -2214,6 +2214,16 @@ impl Dev {
         Ok(std::mem::replace(&mut self.report, Report::new("dev")))
     }
 
+    /// Says that a build starts, and what is new about its sandbox.
+    fn say_building(&mut self) {
+        let (notes, building) = self.sandbox.news();
+        for note in notes {
+            self.say("note", note, json!({}));
+        }
+        let fields = json!({"build_sandbox": self.sandbox.switch.to_json()});
+        self.say("build", building.into(), fields);
+    }
+
     /// Builds; on failure the diagnostics are shown and the build that
     /// served is stopped ([`Dev::fail`]). If it `may`, a save that the
     /// `watcher` sees while it builds ends it, and what a build older than the
@@ -2248,13 +2258,7 @@ impl Dev {
         // Cargo would wait for the store's pass to let go of its lock.
         self.stop_store_pass();
         let decided = self.sandbox.look_again(&self.project);
-        let switch = self.sandbox.switch.clone();
-        let (notes, building) = self.sandbox.news();
-        for note in notes {
-            self.say("note", note, json!({}));
-        }
-        let fields = json!({"build_sandbox": switch.to_json()});
-        self.say("build", building.into(), fields);
+        self.say_building();
         let mut cargo_args = vec![
             "--package".to_string(),
             self.package.clone(),
@@ -2315,6 +2319,19 @@ impl Dev {
             self.keys_pause(may_ask || again);
             let said = || progress.as_ref().map(Progress::listener);
             let no_lock = self.fill_from_store(said(), terminal);
+            // Whoever answers a question, or brings giong dev back to where it
+            // can be asked, takes minutes for it. A dependency that was saved
+            // meanwhile, with the project's line of the sandbox, is not to be
+            // built outside it.
+            if no_lock.is_none() {
+                if let Err(why) = self.sandbox.look_again(&self.project) {
+                    break build::not_begun(&root, why);
+                }
+                if self.sandbox.said.as_ref() != Some(&self.sandbox.switch) {
+                    self.say_building();
+                }
+            }
+            let switch = self.sandbox.switch.clone();
             // `giong dev stop` ends any build, a save only one of the project's
             // own code. So does the key `q`: no key is read during the others.
             let stop = state::dir(&self.project.root).join(STOP_FILE);
@@ -2549,7 +2566,7 @@ impl Dev {
                 }
             ),
             json!({"took_ms": outcome.took.as_millis() as u64, "warnings": warnings,
-                   "build_sandbox": switch.to_json()}),
+                   "build_sandbox": self.sandbox.switch.to_json()}),
         );
         Built::Yes
     }
