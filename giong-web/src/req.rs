@@ -85,6 +85,10 @@ pub struct Req<S = ()> {
     params: Params,
     id: Option<IdBuf>,
     extensions: Vec<Box<dyn Any>>,
+    /// The longest body the `Compression` middleware would compress for this
+    /// request, 0 without it: what `files` reads instead of sending from the
+    /// page cache.
+    pub(crate) gzip_up_to: usize,
 }
 
 impl<S> Req<S> {
@@ -101,6 +105,7 @@ impl<S> Req<S> {
             params,
             id: None,
             extensions: Vec::new(),
+            gzip_up_to: 0,
         }
     }
 
@@ -314,6 +319,12 @@ impl<S> Req<S> {
         self.route.as_deref().map(|r| &*r.pattern)
     }
 
+    /// The name of the matched route's last path parameter.
+    pub(crate) fn last_param(&self) -> Option<&str> {
+        let names = &self.route.as_deref()?.names;
+        names.last().map(|name| &**name)
+    }
+
     /// The matched route itself, shared: for middleware that keep the
     /// pattern past the request.
     pub(crate) fn route_info(&self) -> Option<Rc<RouteInfo>> {
@@ -388,6 +399,26 @@ impl<S> Req<S> {
     /// Like [`header`](Self::header), for values that are valid UTF-8.
     pub fn header_str(&self, name: &str) -> Option<&str> {
         self.http.header_str(name)
+    }
+
+    /// The value of the cookie `name` (case-sensitive), as the client sent
+    /// it: see [`Request::cookie`](giong_http::Request::cookie). Set one with
+    /// [`Response::cookie`](crate::Response::cookie).
+    ///
+    /// ```
+    /// use giong_web::{Error, Req, Response};
+    ///
+    /// async fn me(req: Req) -> Result<Response, Error> {
+    ///     let Some(session) = req.cookie("session") else {
+    ///         return Ok(Response::redirect(303, "/login"));
+    ///     };
+    ///     // Look the session up: the client can send any value.
+    ///     # let _ = session;
+    ///     # Ok(Response::new(204))
+    /// }
+    /// ```
+    pub fn cookie(&self, name: &str) -> Option<&str> {
+        self.http.cookie(name)
     }
 
     /// The request body, received in full before the handler runs (within
@@ -512,7 +543,7 @@ impl<S> Req<S> {
 /// Why a percent-decoded path parameter is refused, if it is: a value that
 /// a handler joining it to a directory would take outside that directory.
 /// See [`Req::param`].
-fn check_path_value(text: &str, catch_all: bool) -> Result<(), &'static str> {
+pub(crate) fn check_path_value(text: &str, catch_all: bool) -> Result<(), &'static str> {
     check_path_value_on(text, catch_all, cfg!(windows))
 }
 

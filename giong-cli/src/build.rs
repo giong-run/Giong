@@ -3,24 +3,32 @@
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use giong_json::Value;
 
 use crate::buildbox::{self, Build, Switch, Unready};
+use crate::cmd::test::LEFT_OPEN;
 use crate::code::Code;
-use crate::leash::{kill_tree, leashed, let_go, Priority};
+use crate::leash::{
+    kill_family, kill_tree, leashed, leashed_apart, let_go, stopped_to_ask, Priority,
+};
 use crate::project::{cargo, cargo_missing};
 use crate::report::{Edit, Failure, Finding, Severity};
+use crate::watch;
 
 /// What one cargo run produced.
 #[derive(Debug, Default)]
 pub struct Outcome {
     pub ok: bool,
     pub findings: Vec<Finding>,
+    /// How many of `findings` are errors of the compiler: the first ones. One
+    /// mistake in a macro can make 100,000, too many to count for each.
+    errors: usize,
     /// Rendered diagnostics, for people, errors first.
     pub rendered: Vec<String>,
     /// Programs that `cargo build` built (path, target name): in the build
@@ -43,18 +51,46 @@ pub struct Outcome {
     /// runs any more.
     pub finished: Option<bool>,
     /// The wait for cargo to exit, when the outcome was given before that
-    /// ([`run_unless`], [`run_for_service`]). Cargo holds its lock on the
-    /// build directory for a part of it.
+    /// ([`run_for_service`]). Cargo holds its lock on the build directory for a
+    /// part of it.
     pub leaving: Option<std::thread::JoinHandle<()>>,
     /// How many crates were compiled so far, not those that were fresh.
     pub compiled: usize,
+    /// When the last build script of a package read from disk had run, by
+    /// cargo's messages: such a script may write files of the project. Cargo
+    /// names one that did not have to run too, but does so at once. `None`
+    /// without any.
+    pub scripts_until: Option<SystemTime>,
+    /// The packages whose script was compiled, and that did not end yet.
+    scripts: BTreeSet<String>,
     /// What the build sandbox refused that no build needs. That is told also
     /// when the files are newer than the build: a script that has been there
     /// may ask for nothing the next time.
     pub alarms: Vec<Finding>,
-    /// The build was given up ([`run_unless`]), and this is only the alarms, or
-    /// its time was over ([`run_showing`]), and this is what it came to.
+    /// It was ended before it was done, and this is only the alarms, or what it
+    /// came to in its time ([`run_showing`]). Or it is older than a save.
     pub given_up: bool,
+    /// It was ended because something in it asks at the terminal, where this
+    /// one may not ([`Terminal::Written`]). Also `given_up`.
+    pub asks: bool,
+}
+
+impl Outcome {
+    /// Of a build that was ended before it began.
+    pub fn ended() -> Outcome {
+        Outcome {
+            given_up: true,
+            ..Outcome::default()
+        }
+    }
+
+    /// The build is over: a script that failed, or was ended with it, is not
+    /// named again.
+    fn over(&mut self) {
+        if !self.scripts.is_empty() {
+            self.scripts_until = Some(SystemTime::now());
+        }
+    }
 }
 
 /// The variable for cargo's environment that keeps its incremental cache
@@ -126,8 +162,12 @@ fn only_ci_says_so(
 /// same to the `giong check` it runs ahead.
 pub const MESSAGE_FORMAT: &str = "--message-format=json-diagnostic-rendered-ansi";
 
-/// How often [`run_unless`] asks whether to give the build up.
+/// How often [`run_for_service`] asks whether to give the build up.
 const ASK_EVERY: Duration = Duration::from_millis(25);
+
+/// Called with what cargo says while it runs: each line of its standard
+/// error, and its progress bar each time it is drawn.
+pub type Said = Box<dyn FnMut(&str) + Send>;
 
 /// `cargo <subcommand> --message-format=json <args>` in `dir`, in the build
 /// sandbox when `switch` is on.
@@ -164,29 +204,72 @@ pub fn run_showing(
     let mut run = Running::new(dir, subcommand, args, env, sandbox);
     run.to_the_end = true;
     run.until = until;
-    run.complete(show, &mut |_| {}, start)
+    run.complete(show, start)
 }
 
-/// [`run`] with variables added to cargo's environment, for a build whose
-/// binary is started next: the outcome is given as soon as cargo says that
-/// the build is done ([`Running::told`]). `tell` is called again and again
-/// until then, at least every [`ASK_EVERY`], with how many crates cargo has
-/// compiled: the first build of a project can take minutes, and cargo prints
-/// nothing to a pipe.
-pub fn run_for_service(
-    dir: &Path,
-    subcommand: &str,
-    args: &[String],
-    env: &[(&str, &str)],
-    switch: &Switch,
-    tell: &mut dyn FnMut(usize),
-) -> Result<Outcome, Failure> {
-    let start = Instant::now();
-    match Build::prepare(dir, subcommand, args, switch) {
-        Ok(sandbox) => {
-            Running::new(dir, subcommand, args, env, sandbox).complete(|_| {}, tell, start)
+/// When a cargo exited, or when nobody waited for it any more.
+#[derive(Default)]
+struct End(Arc<OnceLock<Instant>>);
+
+impl End {
+    fn is_now(&self) {
+        self.0.get_or_init(Instant::now);
+    }
+}
+
+impl Drop for End {
+    fn drop(&mut self) {
+        self.is_now();
+    }
+}
+
+/// What a cargo writes to its standard error, up to [`LEFT_OPEN`] after its
+/// `end`: what it started and left behind (a helper of git's or of ssh's) may
+/// have it open for as long as that runs.
+fn up_to_its_end(child: &mut Child, end: &End) -> impl std::io::Read + Send {
+    let mut stderr = child.stderr.take().expect("piped");
+    let (some, read) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0; 8 << 10];
+        loop {
+            match std::io::Read::read(&mut stderr, &mut buf) {
+                Ok(0) => return,
+                // Also once nobody listens: what runs on may still write.
+                Ok(n) => drop(some.send(buf[..n].to_vec())),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return,
+            }
         }
-        Err(why) => no_build(why),
+    });
+    UpToItsEnd {
+        read,
+        ended: Arc::clone(&end.0),
+        left: std::io::Cursor::default(),
+    }
+}
+
+/// See [`up_to_its_end`].
+struct UpToItsEnd {
+    read: Receiver<Vec<u8>>,
+    ended: Arc<OnceLock<Instant>>,
+    left: std::io::Cursor<Vec<u8>>,
+}
+
+impl std::io::Read for UpToItsEnd {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let n = self.left.read(buf)?;
+            if n > 0 || buf.is_empty() {
+                return Ok(n);
+            }
+            let ended = self.ended.get();
+            let wait = ended.map_or(LEFT_OPEN, |at| LEFT_OPEN.saturating_sub(at.elapsed()));
+            match self.read.recv_timeout(wait.min(ASK_EVERY)) {
+                Ok(some) => self.left = std::io::Cursor::new(some),
+                Err(RecvTimeoutError::Timeout) if !wait.is_zero() => {}
+                Err(_) => return Ok(0),
+            }
+        }
     }
 }
 
@@ -205,63 +288,368 @@ fn stdout_lines(child: &mut Child) -> Receiver<String> {
     read
 }
 
-/// [`run_for_service`], but given up, with every process cargo started, as soon as
-/// `give_up` says so (then `None`, or what [`Outcome::alarm`] is about). It is
-/// asked every [`ASK_EVERY`].
-pub fn run_unless(
+/// [`run`] with variables added to cargo's environment, for a build whose
+/// binary is started next: the outcome is given as soon as cargo says that
+/// the build is done ([`Running::told`]).
+///
+/// `give_up` is asked before cargo starts, and every [`ASK_EVERY`] until then,
+/// with how many crates cargo has compiled: the first build of a project can
+/// take minutes, and cargo prints nothing to a pipe. When it says so the build
+/// ends, with every process cargo started ([`Outcome::given_up`]). So does one
+/// that has to ask a person where it cannot ([`Outcome::asks`]). With `said`,
+/// cargo is asked for its progress bar there.
+pub fn run_for_service(
     dir: &Path,
-    subcommand: &str,
     args: &[String],
     env: &[(&str, &str)],
     switch: &Switch,
-    give_up: &mut dyn FnMut() -> bool,
-) -> Result<Option<Outcome>, Failure> {
+    said: Option<Said>,
+    terminal: Terminal,
+    give_up: &mut dyn FnMut(usize) -> bool,
+) -> Result<Outcome, Failure> {
     let start = Instant::now();
-    let sandbox = match Build::prepare(dir, subcommand, args, switch) {
+    let said = said.map(|said| Arc::new(Mutex::new(said)));
+    let listener = || {
+        let said = Arc::clone(said.as_ref()?);
+        let tell = move |text: &str| (said.lock().unwrap_or_else(|e| e.into_inner()))(text);
+        Some(Box::new(tell) as Said)
+    };
+    // What it needs for the sandbox is fetched as in a build: it may be asked
+    // for, take minutes, and be ended.
+    let mut asked = false;
+    let sandbox = Build::prepare_with(dir, "build", args, switch, &mut |cmd| {
+        let out = output(cmd, listener(), terminal, &mut || give_up(0))?;
+        asked = matches!(out, Err(Over { asks: true }));
+        Ok(out.ok())
+    });
+    let sandbox = match sandbox {
         Ok(sandbox) => sandbox,
-        Err(why) => return no_build(why).map(Some),
+        Err(why) => {
+            return no_build(why).map(|out| Outcome { asks: asked, ..out });
+        }
     };
-    let mut run = Running::new(dir, subcommand, args, env, sandbox);
-    let boxed = run.sandbox.is_boxed();
-    let mut cmd = run.command();
-    let spawned = if boxed {
-        in_a_group(&mut cmd).spawn()
-    } else {
-        on_a_leash(&cmd).spawn()
-    };
-    let mut child = match spawned {
-        Ok(child) => child,
-        // No `sh` to hold the leash.
-        Err(_) => return run.complete(|_| {}, &mut |_| {}, start).map(Some),
-    };
-    let err_thread = read_stderr(&mut child, |_| {}, boxed);
+    let mut run = Running::new(dir, "build", args, env, sandbox);
+    run.said = listener();
+    let cmd = run.command();
+    run.watched(cmd, terminal, start, give_up)
+}
+
+/// A cargo that was ended before it was done; `asks` as in
+/// [`Outcome::asks`].
+struct Over {
+    asks: bool,
+}
+
+/// How a cargo came to its end ([`attend`]).
+enum Ended<T> {
+    /// By itself. The thread has read its standard error.
+    Exited(ExitStatus, std::thread::JoinHandle<T>),
+    /// It goes on, but has said all that was waited for.
+    Told(Child),
+    Over(Over),
+}
+
+/// Runs `cmd`, a cargo in the sandbox if it is `boxed`, whose standard error
+/// `errors` reads. `step` gets each line of its standard output, and says
+/// whether that was all that is waited for. Before it starts, and every
+/// [`ASK_EVERY`], it gets none, and says whether to end it, with every process
+/// it started.
+fn attend<T>(
+    cmd: Command,
+    boxed: bool,
+    terminal: Terminal,
+    errors: impl FnOnce(&mut Child, &End) -> std::thread::JoinHandle<T>,
+    step: &mut dyn FnMut(Option<&str>) -> bool,
+) -> Result<Ended<T>, Failure> {
+    if step(None) {
+        return Ok(Ended::Over(Over { asks: false }));
+    }
+    let Started {
+        mut child,
+        end,
+        mut with_us,
+    } = begin(cmd, boxed, terminal).map_err(cargo_missing)?;
+    let ended = End::default();
+    let err_thread = errors(&mut child, &ended);
     let read = stdout_lines(&mut child);
+    let mut heard = false;
     let mut asked = Instant::now();
+    let mut exited = None;
     loop {
+        let mut all_read = false;
         match read.recv_timeout(ASK_EVERY.saturating_sub(asked.elapsed())) {
-            Ok(line) => run.message(&line),
-            Err(RecvTimeoutError::Timeout) => {}
-            // Cargo's messages end when cargo does.
+            Ok(line) => {
+                heard = true;
+                if step(Some(&line)) {
+                    return Ok(Ended::Told(child));
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => all_read = true,
+            // What it says there ends when it does.
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        if run.told() {
-            return run.leave(child, start).map(Some);
-        }
         if asked.elapsed() >= ASK_EVERY {
-            if give_up() {
-                stop(&mut child, boxed);
-                return Ok(run.given_up(start));
+            if exited.is_none() {
+                exited = child.try_wait().map_err(cargo_missing)?;
+                if exited.is_some() {
+                    ended.is_now();
+                    // Its number may be another's from now on.
+                    with_us = None;
+                }
+            }
+            // Something it left behind has its standard output open. (What it
+            // wrote may take longer to read: tens of thousands of warnings.)
+            if all_read && (ended.0.get()).is_some_and(|at| at.elapsed() >= LEFT_OPEN) {
+                break;
+            }
+            let runs = exited.is_none();
+            let asks = runs && !boxed && terminal == Terminal::Written && stopped_to_ask(&child);
+            if asks || step(None) {
+                if runs {
+                    end(&mut child);
+                }
+                return Ok(Ended::Over(Over { asks }));
             }
             asked = Instant::now();
         }
     }
     let_go(&mut child);
-    let status = child.wait().map_err(cargo_missing)?;
+    let status = match exited {
+        Some(status) => status,
+        None => child.wait().map_err(cargo_missing)?,
+    };
+    drop((ended, with_us));
     // What `sh` says when there is no such program.
-    if status.code() == Some(127) && run.out.findings.is_empty() && !boxed {
+    if status.code() == Some(127) && !heard && !boxed {
         return Err(cargo_missing(std::io::ErrorKind::NotFound.into()));
     }
-    run.finish(status, err_thread, start).map(Some)
+    Ok(Ended::Exited(status, err_thread))
+}
+
+/// All that `cmd`, a cargo that builds nothing, says up to its end. With
+/// `said`, it is asked for its progress bar there.
+fn output(
+    mut cmd: Command,
+    said: Option<Said>,
+    terminal: Terminal,
+    give_up: &mut dyn FnMut() -> bool,
+) -> Result<Result<Output, Over>, Failure> {
+    if said.is_some() {
+        with_bar(&mut cmd);
+    }
+    let whole = |lines: &mut dyn Iterator<Item = String>| {
+        let mut all = Vec::new();
+        for line in lines {
+            all.extend_from_slice(line.as_bytes());
+            all.push(b'\n');
+        }
+        all
+    };
+    let errors = |child: &mut Child, end: &End| {
+        let stderr = up_to_its_end(child, end);
+        std::thread::spawn(move || match said {
+            Some(said) => whole(&mut lines_without_bars(stderr, said)),
+            None => whole(&mut lossy_lines(stderr)),
+        })
+    };
+    let mut stdout = Vec::new();
+    let ended = attend(cmd, false, terminal, errors, &mut |line| match line {
+        Some(line) => {
+            stdout.extend_from_slice(line.as_bytes());
+            false
+        }
+        None => give_up(),
+    })?;
+    Ok(match ended {
+        Ended::Exited(status, stderr) => Ok(Output {
+            status,
+            stdout,
+            stderr: stderr.join().unwrap_or_default(),
+        }),
+        // Nothing it says is all.
+        Ended::Told(_) => Err(Over { asks: false }),
+        Ended::Over(over) => Err(over),
+    })
+}
+
+/// All that `cmd` says, a cargo that has nobody to ask and may take minutes all
+/// the same: rustup installs the toolchain of the project before it starts it.
+/// `None` when `give_up` said to end it.
+pub fn ask(
+    cmd: Command,
+    said: Option<Said>,
+    give_up: &mut dyn FnMut() -> bool,
+) -> Result<Option<Output>, Failure> {
+    Ok(output(cmd, said, Terminal::None, give_up)?.ok())
+}
+
+/// What a cargo that `giong dev` starts has of the terminal that `giong dev`
+/// was started from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Terminal {
+    /// Cargo may have to ask for something there, such as the password of a
+    /// git server. Nothing else may read there meanwhile.
+    Asks,
+    /// What it asks there it does not get: the kernel stops it, and it has to
+    /// run again as one that [`Asks`](Terminal::Asks) ([`Outcome::asks`]). Few
+    /// builds have to ask. A build script may write there.
+    Written,
+    /// None: `giong dev` runs in the background, or was started from none.
+    /// What would ask a person says that it cannot ([`leashed_apart`]).
+    None,
+}
+
+/// A cargo that `giong dev` can stop.
+struct Started {
+    child: Child,
+    /// Stops it, with what it started.
+    end: fn(&mut Child),
+    /// For one that is not on a leash, which would keep it from reading at the
+    /// terminal.
+    with_us: Option<EndsWithUs>,
+}
+
+/// Starts `cmd`, a cargo in the sandbox if it is `boxed`, whose output is read.
+fn begin(mut cmd: Command, boxed: bool, terminal: Terminal) -> std::io::Result<Started> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if boxed {
+        // Nothing in it can ask at the terminal.
+        return Ok(Started {
+            child: in_a_group(&mut cmd).spawn()?,
+            end: |child| stop(child, true),
+            with_us: None,
+        });
+    }
+    let held = match terminal {
+        Terminal::Asks => None,
+        Terminal::Written => Some(leashed(cmd.get_program(), Priority::Normal)),
+        Terminal::None => Some(leashed_apart(cmd.get_program())),
+    };
+    let held = held.map(|held| on_a_leash(&cmd, held).spawn());
+    if let Some(Ok(child)) = held {
+        return Ok(Started {
+            child,
+            end: kill_tree,
+            with_us: None,
+        });
+    }
+    // Also without a `sh` to hold the leash.
+    let child = cmd.spawn()?;
+    let with_us = Some(EndsWithUs::new(&child));
+    Ok(Started {
+        child,
+        end: kill_family,
+        with_us,
+    })
+}
+
+/// `held`, which has the program of `cmd` on a leash ([`leashed`]), with all
+/// that `cmd` was given, and its output read as that of `cmd`.
+fn on_a_leash(cmd: &Command, mut held: Command) -> Command {
+    held.args(cmd.get_args());
+    for (name, value) in cmd.get_envs() {
+        match value {
+            Some(value) => held.env(name, value),
+            None => held.env_remove(name),
+        };
+    }
+    if let Some(dir) = cmd.get_current_dir() {
+        held.current_dir(dir);
+    }
+    held.stdout(Stdio::piped()).stderr(Stdio::piped());
+    held
+}
+
+/// Has cargo write the `Cargo.lock` that the workspace at `root` does not have
+/// yet, as its first build would: it may fetch the index of the registry, and
+/// the packages that are in git. When it fails, that build would too, for the
+/// same reason. Run as a build is ([`run_for_service`]).
+///
+/// `cargo update --workspace` does what `cargo generate-lockfile` does where
+/// there is no lock yet. Where cargo's `resolver.lockfile-path` keeps the lock
+/// elsewhere there may be one, in which the second raises every version and the
+/// first none.
+///
+/// It is given up after [`crate::store::LOCK_TIMEOUT`], but not while it may
+/// ask: a person may take longer to answer, and the build would ask again.
+pub fn write_lock(
+    root: &Path,
+    said: Option<Said>,
+    terminal: Terminal,
+    give_up: &mut dyn FnMut() -> bool,
+) -> Result<Outcome, Failure> {
+    let mut cmd = cargo();
+    cmd.args(crate::store::WRITE_LOCK).current_dir(root);
+    let began = Instant::now();
+    let limit = (terminal != Terminal::Asks).then_some(crate::store::LOCK_TIMEOUT);
+    let mut over = |_| limit.is_some_and(|limit| began.elapsed() >= limit) || give_up();
+    let mut run = Running::new(root, "update", &[], &[], Build::default());
+    run.said = said;
+    run.watched(cmd, terminal, began, &mut over)
+}
+
+/// While it is held, a `SIGTERM` that ends the runner ends this cargo too
+/// (Unix), which lets go of its lock on the build directory. What cargo
+/// started comes to its own end; a git that asks for a password goes on asking.
+struct EndsWithUs;
+
+impl EndsWithUs {
+    fn new(cargo: &Child) -> EndsWithUs {
+        #[cfg(unix)]
+        crate::unixproc::ends_with_us(crate::unixproc::A_BUILD, Some(cargo.id()));
+        #[cfg(not(unix))]
+        let _ = cargo;
+        EndsWithUs
+    }
+}
+
+impl Drop for EndsWithUs {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        crate::unixproc::ends_with_us(crate::unixproc::A_BUILD, None);
+    }
+}
+
+/// The files and directories in `list`, which cargo writes beside a program
+/// (`app.d`), for make (`target/debug/app: a.rs b.sql`): what its build read
+/// from disk but for the packages of a registry, with what `include_str!`
+/// names and what a build script asked to be run again for. The watcher names
+/// `/p/app/src/../../a.sql` as `/p/a.sql`, and so does this. A link behind the
+/// last `..` keeps its name, since it may come to lead elsewhere.
+pub fn files_read(list: &str, root: &Path) -> BTreeSet<PathBuf> {
+    let mut read = BTreeSet::new();
+    let named = |path: PathBuf| {
+        let parts: Vec<Component> = path.components().collect();
+        let Some(last) = parts.iter().rposition(|c| *c == Component::ParentDir) else {
+            return path;
+        };
+        let (up, rest) = parts.split_at(last + 1);
+        let mut named = watch::resolved(&up.iter().collect::<PathBuf>());
+        named.extend(rest);
+        named
+    };
+    for line in list.lines() {
+        // The program's own path may have a colon in it (`C:\...`).
+        let Some((_, files)) = line.split_once(": ") else {
+            continue;
+        };
+        let mut path = String::new();
+        // A space in a path has a backslash before it.
+        for part in files.split_inclusive(' ') {
+            match part.strip_suffix("\\ ") {
+                Some(start) => {
+                    path.push_str(start);
+                    path.push(' ');
+                }
+                None => {
+                    path.push_str(part.trim_end_matches(' '));
+                    // Relative when `build.dep-info-basedir` is set.
+                    read.insert(named(root.join(std::mem::take(&mut path))));
+                }
+            }
+        }
+    }
+    read
 }
 
 /// `cmd`, a build in the sandbox, for [`kill_tree`]: it needs no leash, as it
@@ -296,21 +684,13 @@ fn ends(child: &mut Child) -> bool {
     false
 }
 
-/// `cmd` on a leash ([`leashed`]).
-fn on_a_leash(cmd: &Command) -> Command {
-    let mut held = leashed(cmd.get_program(), Priority::Normal);
-    held.args(cmd.get_args());
-    for (name, value) in cmd.get_envs() {
-        match value {
-            Some(value) => held.env(name, value),
-            None => held.env_remove(name),
-        };
-    }
-    if let Some(dir) = cmd.get_current_dir() {
-        held.current_dir(dir);
-    }
-    held.stdout(Stdio::piped()).stderr(Stdio::piped());
-    held
+/// Has `cmd`, a cargo, draw its progress bar, which it does on a terminal only,
+/// and here it writes to a pipe. Wide, since the names it builds come last and
+/// are cut first.
+fn with_bar(cmd: &mut Command) {
+    cmd.env("CARGO_TERM_PROGRESS_WHEN", "always")
+        .env("CARGO_TERM_PROGRESS_WIDTH", "240")
+        .env("CARGO_TERM_PROGRESS_TERM_INTEGRATION", "false");
 }
 
 /// One run of cargo, and what it has said so far.
@@ -324,6 +704,8 @@ struct Running<'a> {
     to_the_end: bool,
     /// When a build that [`complete`](Self::complete) waits for is given up.
     until: Option<Instant>,
+    /// Told what cargo says, and its progress bar, until cargo runs.
+    said: Option<Said>,
     out: Outcome,
     /// The macros of others that had a say in it ([`Build::strangers`]).
     strangers: Vec<String>,
@@ -347,6 +729,7 @@ impl<'a> Running<'a> {
             // macro's: cargo passes on what a compiler prints.
             to_the_end: sandbox.is_boxed(),
             until: None,
+            said: None,
             sandbox,
             out: Outcome::default(),
             strangers: Vec::new(),
@@ -355,6 +738,9 @@ impl<'a> Running<'a> {
 
     fn command(&self) -> Command {
         let mut cmd = self.sandbox.cargo();
+        if self.said.is_some() {
+            with_bar(&mut cmd);
+        }
         cmd.arg(self.subcommand)
             .arg(MESSAGE_FORMAT)
             .args(self.args)
@@ -370,14 +756,11 @@ impl<'a> Running<'a> {
     }
 
     /// Up to cargo's exit, or up to the message that says all ([`Running::told`]).
-    fn complete(
-        mut self,
-        show: fn(&str),
-        tell: &mut dyn FnMut(usize),
-        start: Instant,
-    ) -> Result<Outcome, Failure> {
+    fn complete(mut self, show: fn(&str), start: Instant) -> Result<Outcome, Failure> {
         let mut child = self.command().spawn().map_err(cargo_missing)?;
-        let err_thread = read_stderr(&mut child, show, self.sandbox.is_boxed());
+        let ended = End::default();
+        let boxed = self.sandbox.is_boxed();
+        let err_thread = read_stderr(&mut child, &ended, show, None, boxed);
         let lines = stdout_lines(&mut child);
         loop {
             match lines.recv_timeout(ASK_EVERY) {
@@ -393,10 +776,36 @@ impl<'a> Running<'a> {
                 self.out.given_up = true;
                 return self.outcome(false, start);
             }
-            tell(self.out.compiled);
         }
         let status = child.wait().map_err(cargo_missing)?;
+        drop(ended);
         self.finish(status, err_thread, start)
+    }
+
+    /// `cmd`, which is [`command`](Self::command) or another cargo in its place,
+    /// run as [`run_for_service`] says.
+    fn watched(
+        mut self,
+        cmd: Command,
+        terminal: Terminal,
+        start: Instant,
+        give_up: &mut dyn FnMut(usize) -> bool,
+    ) -> Result<Outcome, Failure> {
+        let boxed = self.sandbox.is_boxed();
+        let said = self.said.take();
+        let errors = |child: &mut Child, end: &End| read_stderr(child, end, |_| {}, said, boxed);
+        let ended = attend(cmd, boxed, terminal, errors, &mut |line| match line {
+            Some(line) => {
+                self.message(line);
+                self.told()
+            }
+            None => give_up(self.out.compiled),
+        })?;
+        match ended {
+            Ended::Exited(status, stderr) => self.finish(status, stderr, start),
+            Ended::Told(child) => self.leave(child, start),
+            Ended::Over(over) => Ok(self.given_up(over, start)),
+        }
     }
 
     /// Whether cargo's messages have said all there is to say about the build.
@@ -438,18 +847,19 @@ impl<'a> Running<'a> {
 
     /// Of a build that was given up: only what no build needs, if the sandbox
     /// refused that before. All else is older than the files.
-    fn given_up(self, start: Instant) -> Option<Outcome> {
+    fn given_up(mut self, over: Over, start: Instant) -> Outcome {
+        self.out.over();
         let refused = self.sandbox.alarms();
         let mut out = Outcome {
             alarms: refused.clone(),
+            scripts_until: self.out.scripts_until,
             given_up: true,
+            asks: over.asks,
             took: start.elapsed(),
             ..Outcome::default()
         };
-        (!refused.is_empty()).then(|| {
-            put_refused(&mut out, refused);
-            out
-        })
+        put_refused(&mut out, refused);
+        out
     }
 
     fn finish(
@@ -498,31 +908,24 @@ impl<'a> Running<'a> {
         let said_why = out.findings.iter().any(|f| f.severity == Severity::Error);
         if !out.ok && !said_why && !out.given_up {
             let failed = cargo_failed(&out.stderr_tail);
-            out.findings.push(if sandbox.is_boxed() {
-                failed.fix(IN_THE_SANDBOX)
-            } else {
-                failed
-            });
+            // Nothing is fetched in the sandbox.
+            out.findings
+                .push(if sandbox.is_boxed() && !is_of_the_machine(&failed.fix) {
+                    failed.fix(IN_THE_SANDBOX)
+                } else {
+                    failed
+                });
         }
         Ok(out)
     }
 }
 
-/// The outcome of a build that did not begin, for `why`. Where that is what
-/// cargo says about the project's manifests, it is told as by the build's own
-/// cargo, with the place and all the reason.
-pub fn not_begun(dir: &Path, why: Failure) -> Result<Outcome, Failure> {
-    let mut cmd = cargo();
-    cmd.args(["metadata", "--format-version", "1", "--no-deps"])
-        .current_dir(dir);
-    match why.code {
-        Code::CARGO_FAILED => match cmd.output() {
-            // As without a sandbox: whether there is one is not known.
-            Ok(out) if !out.status.success() => Ok(ended_early(&out.stderr, None)),
-            _ => Err(why),
-        },
-        _ => Err(why),
-    }
+/// The outcome of a build that did not begin, since the cargo that was asked
+/// about the project before it ([`ask`]) failed and wrote `said` to its standard
+/// error. It is told as by the build's own cargo, with the place and all the
+/// reason, and as without a sandbox: whether there is one is not known.
+pub fn not_begun(said: &[u8]) -> Outcome {
+    ended_early(said, None)
 }
 
 /// What to do about a cargo that failed in the sandbox.
@@ -530,7 +933,7 @@ const IN_THE_SANDBOX: &str =
     "fix what cargo reports (cargo run by hand builds outside the sandbox)";
 
 /// What to do about a crate that cargo does not get there.
-const FETCH: &str =
+pub const FETCH: &str =
     "run cargo fetch while there is a network: in the sandbox giong asks cargo about all that the \
      project names, also crates that this build does not use; or, if you trust the crates that it \
      uses, build with --no-sandbox";
@@ -545,10 +948,7 @@ fn no_build(why: Unready) -> Result<Outcome, Failure> {
             let fix = if lacks { FETCH } else { IN_THE_SANDBOX };
             Ok(ended_early(&said, Some(fix)))
         }
-        Unready::Late => Ok(Outcome {
-            given_up: true,
-            ..Outcome::default()
-        }),
+        Unready::Late => Ok(Outcome::ended()),
         Unready::Failure(f) => Err(f),
     }
 }
@@ -557,12 +957,12 @@ fn no_build(why: Unready) -> Result<Outcome, Failure> {
 /// before it built anything.
 fn ended_early(said: &[u8], fix: Option<&str>) -> Outcome {
     // A manifest that cargo cannot read is shown in it, and may be another's.
-    let (stderr_tail, manifest) = read_lines(said, |_| {}, true);
+    let (stderr_tail, manifest) = read_lines(said, |_| {}, None, true);
     let failed = cargo_failed(&stderr_tail);
     Outcome {
         findings: vec![match fix {
-            Some(fix) => failed.fix(fix),
-            None => failed,
+            Some(fix) if !is_of_the_machine(&failed.fix) => failed.fix(fix),
+            _ => failed,
         }],
         stderr_tail,
         manifest,
@@ -577,22 +977,38 @@ type Stderr = std::thread::JoinHandle<(Vec<String>, Vec<Finding>)>;
 /// Reads it to its end, with each line given to `show` as it comes. The build
 /// script that failed, or one with a warning, is in there word for word, and
 /// one in the sandbox (`boxed`) shall not steer the terminal.
-fn read_stderr(child: &mut Child, show: fn(&str), boxed: bool) -> Stderr {
-    let stderr = child.stderr.take().expect("piped");
-    std::thread::spawn(move || read_lines(stderr, show, boxed))
+fn read_stderr(
+    child: &mut Child,
+    end: &End,
+    show: fn(&str),
+    said: Option<Said>,
+    boxed: bool,
+) -> Stderr {
+    let stderr = up_to_its_end(child, end);
+    std::thread::spawn(move || read_lines(stderr, show, said, boxed))
 }
 
-fn read_lines(
-    stderr: impl std::io::Read,
+fn read_lines<'a>(
+    stderr: impl std::io::Read + 'a,
     show: fn(&str),
+    said: Option<Said>,
     boxed: bool,
 ) -> (Vec<String>, Vec<Finding>) {
     let mut tail: Vec<String> = Vec::new();
     let mut manifest = ManifestWarnings::default();
-    for mut line in lossy_lines(stderr) {
-        if boxed {
-            line = coloured(&line);
+    let safe = move |text: String| if boxed { coloured(&text) } else { text };
+    let lines: Box<dyn Iterator<Item = String> + 'a> = match said {
+        Some(mut said) => {
+            let said = move |text: &str| {
+                if !boxed || is_said_offline(text) {
+                    said(&safe(text.to_string()));
+                }
+            };
+            Box::new(lines_without_bars(stderr, Box::new(said)))
         }
+        None => Box::new(lossy_lines(stderr)),
+    };
+    for line in lines.map(safe) {
         show(&line);
         manifest.line(&line);
         tail.push(line);
@@ -601,6 +1017,15 @@ fn read_lines(
         }
     }
     (tail, manifest.finish())
+}
+
+/// Whether `text` is of what cargo does in the sandbox, where it is offline:
+/// its bar, or that it waits for another cargo. A line there of a download is a
+/// macro's.
+fn is_said_offline(text: &str) -> bool {
+    let text = strip_ansi(text);
+    let text = text.trim_start();
+    text.starts_with("Building [") || text.starts_with("Blocking ")
 }
 
 /// Puts what the build sandbox refused first, in place of the compiler
@@ -632,21 +1057,214 @@ fn put_refused(out: &mut Outcome, refused: Vec<Finding>) {
 /// script that stopped.
 fn cargo_failed(stderr: &[String]) -> Finding {
     let tail: Vec<String> = stderr.iter().map(|l| strip_ansi(l)).collect();
-    // From the error on: what cargo was doing before it (`Updating crates.io
-    // index`, `Compiling thiserror v2.0.17`) says nothing of it.
-    let from = tail.iter().position(|l| l.starts_with("error"));
-    let said = &tail[from.unwrap_or(0)..];
+    let from = start_of_error(&tail);
+    let (before, said) = tail.split_at(from.unwrap_or(0));
+    // git, and the ssh it starts, say themselves why they could not fetch,
+    // before cargo says that they could not. When it says something else, git
+    // was answered the next time it asked. Once, however often cargo tried.
+    let fetch = manifest_place(said).is_none() && said.iter().any(|l| is_of_a_fetch(l));
+    let mut why: Vec<&String> = Vec::new();
+    for line in before.iter().filter(|l| fetch && is_of_git(l)) {
+        if !why.contains(&line) {
+            why.push(line);
+        }
+    }
+    let fix = if why.iter().any(|l| wants_a_person(l)) {
+        ASK_GIT_YOURSELF.to_string()
+    } else if said
+        .iter()
+        .any(|l| l.contains("failed to authenticate when "))
+    {
+        HAVE_GIT_ASK.to_string()
+    } else if let Some(fix) = said.iter().find_map(|l| of_the_toolchain(l)) {
+        fix
+    } else {
+        "fix what cargo reports (run the same cargo command by hand to see all of it)".into()
+    };
     let title = said
         .iter()
         .find(|l| l.contains("error"))
         .map_or("cargo failed", String::as_str);
     let finding = Finding::new(Code::CARGO_FAILED, Severity::Error, title)
-        .detail(said.join("\n"))
-        .fix("fix what cargo reports (run the same cargo command by hand to see all of it)");
+        .detail(
+            why.into_iter()
+                .chain(said)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .fix(fix);
     match manifest_place(said) {
         Some((file, line, column)) => finding.at(file, line, column),
         None => finding,
     }
+}
+
+/// What to do about a toolchain of which rustup has only a part, or that it
+/// could not install, by the `line` that it then has in place of rustc's or
+/// cargo's words. (A build script could write one, so the name in it is looked
+/// at.)
+///
+/// - `error: missing manifest in toolchain '1.99.0-x86_64-...'`: an install that
+///   was ended, with which rustup does not go on by itself.
+/// - `error: the 'cargo' binary, normally provided by the 'cargo' component, is
+///   not applicable to the '1.99.0-x86_64-...' toolchain`: two installs at once,
+///   one of which took away what the other had. To rustup it is complete.
+pub fn of_the_toolchain(line: &str) -> Option<String> {
+    let name_after = |before: &str| {
+        let (_, name) = line.split_once(before)?;
+        let (name, _) = name.split_once('\'')?;
+        let of_a_name = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+        let starts = name.starts_with(|c: char| c.is_ascii_alphanumeric());
+        (starts && name.chars().all(of_a_name)).then_some(name)
+    };
+    if let Some(name) = name_after("missing manifest in toolchain '") {
+        return Some(format!(
+            "{INSTALL}{name}: an install of it was ended before it was done; but when another \
+             cargo or rustup installs it just now (an editor's), only wait for that"
+        ));
+    }
+    let said = line.strip_prefix("error: ")?;
+    // (`cargo.exe` on Windows.)
+    let lacks = |tool: &str| {
+        let rest = said
+            .strip_prefix("the '")
+            .and_then(|s| s.strip_prefix(tool));
+        rest.is_some_and(|r| {
+            r.strip_prefix(".exe")
+                .unwrap_or(r)
+                .starts_with("' binary, ")
+        })
+    };
+    if lacks("cargo") || lacks("rustc") {
+        let name = name_after(" is not applicable to the '")?;
+        return Some(format!(
+            "{UNINSTALL}{name}: a part of it is missing, as after two installs at once, and rustup \
+             installs all of it for the next build"
+        ));
+    }
+    let failed = [
+        "could not download file from '",
+        "component download failed for ",
+        "failed to install component: ",
+    ];
+    failed
+        .iter()
+        .any(|f| said.starts_with(f))
+        .then(|| NO_INSTALL.to_string())
+}
+
+const INSTALL: &str = "run rustup toolchain install ";
+const UNINSTALL: &str = "run rustup toolchain uninstall ";
+const NO_INSTALL: &str =
+    "rustup could not install the toolchain that the project names: see that there is a network, \
+     and that no other cargo or rustup (an editor's) installs it just now";
+
+/// Where the error begins that cargo ended with. What it was doing before
+/// (`Updating crates.io index`, `Compiling thiserror v2.0.17`) says nothing of
+/// it, and not each line that starts with `error` is that one:
+///
+/// - git has lines that start so too.
+/// - Cargo shows the mistake in each Cargo.toml that it finds in a git
+///   repository, in a test's of the package as well, and goes on without that
+///   one. It is the cause only when cargo says next that it could not get the
+///   package.
+pub(crate) fn start_of_error(said: &[String]) -> Option<usize> {
+    let errors = (0..said.len()).filter(|i| said[*i].starts_with("error") && !is_of_git(&said[*i]));
+    let errors: Vec<usize> = errors.collect();
+    let end = |n: usize| errors.get(n + 1).copied().unwrap_or(said.len());
+    let mistake = |n: usize| manifest_place(&said[errors[n]..end(n)]).is_some();
+    let fetch = (0..errors.len()).rfind(|n| is_of_a_fetch(&said[errors[*n]]));
+    let last = fetch
+        .or((0..errors.len()).find(|n| !mistake(*n)))
+        .or(errors.len().checked_sub(1))?;
+    // Nothing that cargo or git did stands between the mistake and the rest.
+    let next = |n: &usize| {
+        let mut lines = said[errors[*n]..errors[*n + 1]].iter();
+        mistake(*n) && !lines.any(|l| is_status(l) || is_of_git(l))
+    };
+    let first = match fetch.is_some() || mistake(last) {
+        true => (0..last).rev().take_while(next).last(),
+        false => None,
+    };
+    Some(errors[first.unwrap_or(last)])
+}
+
+/// Whether cargo says in `line` what it is doing: `   Compiling syn v2.0.1`.
+fn is_status(line: &str) -> bool {
+    line.starts_with("    ") && line.trim_start().starts_with(char::is_uppercase)
+}
+
+/// What to do when git could not fetch for want of a password or a key: what is
+/// fetched once is not asked for again.
+pub const ASK_GIT_YOURSELF: &str =
+    "run cargo fetch once in a terminal and answer git there, or give git a credential helper, or \
+     ssh a key";
+
+/// [`ASK_GIT_YOURSELF`] for the git that is part of cargo, which asks nobody.
+const HAVE_GIT_ASK: &str =
+    "give git a credential helper, or ssh-agent a key; or set net.git-fetch-with-cli = true in \
+     cargo's configuration: the git command then asks for the password";
+
+/// Whether `fix` is what to do for want of a password, a key or a toolchain: no
+/// change of the code mends that.
+pub fn is_of_the_machine(fix: &str) -> bool {
+    [ASK_GIT_YOURSELF, HAVE_GIT_ASK, NO_INSTALL].contains(&fix)
+        || [INSTALL, UNINSTALL].iter().any(|run| fix.starts_with(run))
+}
+
+/// Whether `line` is cargo saying that it could not get a package, or an index
+/// of them.
+fn is_of_a_fetch(line: &str) -> bool {
+    [
+        "failed to get `",
+        "failed to load source",
+        "nable to update ",
+        "failed to fetch",
+        "failed to clone",
+        "failed to update submodule",
+        "failed to download",
+        "`git fetch ",
+    ]
+    .iter()
+    .any(|said| line.contains(said))
+}
+
+/// Whether `line` is git, or ssh, saying that it could not ask a person for a
+/// password, or that the server took none of what it got.
+fn wants_a_person(line: &str) -> bool {
+    [
+        "fatal: could not read Username",
+        "fatal: could not read Password",
+        "fatal: Authentication failed",
+        "Host key verification failed",
+    ]
+    .iter()
+    .any(|start| line.starts_with(start))
+        || line.contains(": Permission denied (")
+}
+
+/// Whether git, the ssh it started, or their server said `line`, of something
+/// other than how far it is (`remote: Counting objects:  20% (1/5)`).
+pub(crate) fn is_of_git(line: &str) -> bool {
+    if let Some(server) = line.strip_prefix("remote: ") {
+        return !(server.contains(" objects: ") || server.starts_with("Total "));
+    }
+    [
+        // GitHub over ssh: `ERROR: Repository not found.`
+        "ERROR: ",
+        "error: RPC failed",
+        "error: cannot run ",
+        "error: unable to read askpass response",
+        "fatal: ",
+        "ssh: ",
+        "Host key verification failed",
+    ]
+    .iter()
+    .any(|start| line.starts_with(start))
+        || line.contains(": Permission denied (")
+        // `error: 1042 bytes of body are still expected`
+        || (line.starts_with("error: ") && line.ends_with(" are still expected"))
 }
 
 /// Cargo's warnings about a manifest, from its stderr: a block that starts
@@ -684,7 +1302,7 @@ struct ManifestWarnings {
 impl ManifestWarnings {
     fn line(&mut self, line: &str) {
         let line = strip_ansi(line);
-        let status = line.starts_with("    ") && line.trim_start().starts_with(char::is_uppercase);
+        let status = is_status(&line);
         if line.starts_with("warning: ") || line.starts_with("error") || status {
             self.end();
         }
@@ -756,13 +1374,56 @@ pub(crate) fn lossy_lines(stream: impl std::io::Read) -> impl Iterator<Item = St
     })
 }
 
+/// [`lossy_lines`] of cargo's standard error when it draws its progress bar
+/// there, without the bar. Cargo ends each bar with a carriage return and
+/// writes the next bar, or a line, over it, as in
+/// `Building [==>   ] 3/10: serde\r   Compiling syn v2.0.1\n`. `said` gets
+/// the bars and the lines, each as soon as it is there.
+fn lines_without_bars(stream: impl std::io::Read, mut said: Said) -> impl Iterator<Item = String> {
+    let mut reader = BufReader::new(stream);
+    let mut line = Vec::new();
+    std::iter::from_fn(move || loop {
+        let (used, end) = match reader.fill_buf() {
+            Ok(bytes) => match bytes.iter().position(|b| matches!(b, b'\r' | b'\n')) {
+                Some(at) => {
+                    line.extend_from_slice(&bytes[..at]);
+                    (at + 1, Some(bytes[at]))
+                }
+                None => {
+                    line.extend_from_slice(bytes);
+                    (bytes.len(), None)
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => (0, None),
+        };
+        reader.consume(used);
+        if end.is_none() && used > 0 {
+            continue;
+        }
+        if end.is_none() && line.is_empty() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&std::mem::take(&mut line)).into_owned();
+        said(&text);
+        if end != Some(b'\r') {
+            return Some(text);
+        }
+        // The end of a line that a program of Windows wrote, not of a bar:
+        // only the next byte says, and it may be a long time coming.
+        if reader.fill_buf().is_ok_and(|next| next.starts_with(b"\n")) {
+            reader.consume(1);
+            return Some(text);
+        }
+    })
+}
+
 /// One JSON message of cargo, about the project in `dir`.
 fn absorb(v: &Value, dir: &Path, sandbox: &Build, out: &mut Outcome) {
     // `path+file:///p/shared#0.1.0`; before Cargo 1.77, `shared 0.1.0
     // (path+file:///p/shared)`.
-    let from_disk = v["package_id"]
-        .as_str()
-        .is_some_and(|id| id.starts_with("path+file:") || id.contains("(path+file:"));
+    let id = v["package_id"].as_str().unwrap_or("");
+    let from_disk = id.starts_with("path+file:") || id.contains("(path+file:");
     if let Some(manifest) = v["manifest_path"].as_str().filter(|_| from_disk) {
         if let Some(dir) = Path::new(manifest).parent() {
             if !out.local.contains(dir) && sandbox.is_read_from_disk(dir) {
@@ -771,7 +1432,14 @@ fn absorb(v: &Value, dir: &Path, sandbox: &Build, out: &mut Outcome) {
         }
     }
     match v["reason"].as_str() {
-        Some("build-finished") => out.finished = v["success"].as_bool(),
+        Some("build-finished") => {
+            out.finished = v["success"].as_bool();
+            out.over();
+        }
+        Some("build-script-executed") if from_disk => {
+            out.scripts.remove(id);
+            out.scripts_until = Some(SystemTime::now());
+        }
         Some("compiler-message") => {
             if let Some((mut finding, rendered)) = diagnostic(&v["message"], dir) {
                 if !finding.edits.iter().all(|e| sandbox.may_edit(v, dir, e)) {
@@ -780,10 +1448,8 @@ fn absorb(v: &Value, dir: &Path, sandbox: &Build, out: &mut Outcome) {
                 // Errors first, in the order they came; `rendered` stays
                 // parallel to `findings`.
                 let at = if finding.severity == Severity::Error {
-                    out.findings
-                        .iter()
-                        .take_while(|f| f.severity == Severity::Error)
-                        .count()
+                    out.errors += 1;
+                    out.errors - 1
                 } else {
                     out.findings.len()
                 };
@@ -793,7 +1459,11 @@ fn absorb(v: &Value, dir: &Path, sandbox: &Build, out: &mut Outcome) {
         }
         Some("compiler-artifact") => {
             // A build script is a part of its crate, not one of its own.
-            if v["fresh"] == false && v["target"]["kind"][0] != "custom-build" {
+            let script = v["target"]["kind"][0] == "custom-build";
+            if script && from_disk {
+                out.scripts.insert(id.to_string());
+            }
+            if v["fresh"] == false && !script {
                 out.compiled += 1;
             }
             if let Some(exe) = v["executable"].as_str() {
@@ -1144,6 +1814,73 @@ mod tests {
         assert_eq!(out.local, BTreeSet::from(want));
     }
 
+    /// The scripts of packages read from disk count, until each has run. One
+    /// that failed is not named again: the end of the build tells of it.
+    #[test]
+    fn a_build_says_until_when_the_scripts_of_the_project_ran() {
+        let app = "path+file:///p/app#0.1.0";
+        let libc = "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.1";
+        let compiled = |id: &str, kind: &str| json!({"reason": "compiler-artifact", "package_id": id, "target": {"kind": [kind]}});
+        let ran = |id: &str| json!({"reason": "build-script-executed", "package_id": id});
+        let end = json!({"reason": "build-finished", "success": true});
+        let until = |messages: &[Value]| {
+            let mut out = Outcome::default();
+            for message in messages {
+                absorb(message, Path::new("/p/app"), &Build::default(), &mut out);
+            }
+            out.scripts_until
+        };
+        let theirs = [
+            compiled(libc, "custom-build"),
+            ran(libc),
+            compiled(app, "bin"),
+            end.clone(),
+        ];
+        assert_eq!(until(&theirs), None);
+        assert!(until(&[ran(app)]).is_some());
+        assert_eq!(until(&[compiled(app, "custom-build")]), None);
+        assert!(until(&[compiled(app, "custom-build"), end.clone()]).is_some());
+        // The compiler ran after it: the end of the build is not its end.
+        let mut out = Outcome::default();
+        for message in [compiled(app, "custom-build"), ran(app)] {
+            absorb(&message, Path::new("/p/app"), &Build::default(), &mut out);
+        }
+        let had = out.scripts_until;
+        absorb(&end, Path::new("/p/app"), &Build::default(), &mut out);
+        assert_eq!(out.scripts_until, had);
+    }
+
+    /// As cargo writes them: the program, a colon, and the paths with each
+    /// space escaped. A file outside the package has the way there in its
+    /// path, which no other name of it has.
+    #[test]
+    fn the_files_a_program_was_built_from_are_read_from_cargos_list() {
+        let root = Path::new("/p/my app");
+        let list = "/p/my\\ app/target/debug/app: /p/my\\ app/src/../../a\\ \\ b.sql \
+                    /p/my\\ app/src/main.rs build.rs\n\n";
+        let want = ["/p/a  b.sql", "/p/my app/build.rs", "/p/my app/src/main.rs"];
+        let got = files_read(list, root);
+        assert_eq!(got, BTreeSet::from(want.map(PathBuf::from)));
+        assert_eq!(files_read("", root), BTreeSet::new());
+    }
+
+    /// The link may come to lead elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_a_build_read_keeps_its_name() {
+        let d = std::env::temp_dir().join(format!("giong-cli-named-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("app/src")).unwrap();
+        std::fs::create_dir_all(d.join("web/v1")).unwrap();
+        std::os::unix::fs::symlink("v1", d.join("web/dist")).unwrap();
+        std::os::unix::fs::symlink("app", d.join("same")).unwrap();
+        let d = watch::resolved(&d);
+        let list = "target/debug/app: src/../../web/dist ../same/src/../a.sql";
+        let read = files_read(list, &d.join("app"));
+        assert_eq!(read, [d.join("app/a.sql"), d.join("web/dist")].into());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn edits_outside_the_project_are_ignored() {
         // An `include!`d file has any name. (What the sandbox lets a
@@ -1244,6 +1981,145 @@ mod tests {
         assert_eq!(found[1].title, "unused dependency `b`");
     }
 
+    /// What cargo writes to a pipe when it is asked for its bar there, with
+    /// a line end of Windows and a line that is cut off.
+    #[test]
+    fn the_progress_bar_is_told_and_is_in_no_line() {
+        use std::sync::{Arc, Mutex};
+        let stderr = b"   Compiling a v0.1.0\n    Building [>  ] 0/2: a   \r    \
+            Building [=> ] 1/2: b   \rwarning: unused\r\nCMake Error [x]: no\r\n    Finished\r\nlast";
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let said = {
+            let told = Arc::clone(&told);
+            Box::new(move |text: &str| told.lock().unwrap().push(text.trim().to_string()))
+        };
+        let lines: Vec<String> = lines_without_bars(&stderr[..], said).collect();
+        assert_eq!(
+            lines,
+            [
+                "   Compiling a v0.1.0",
+                "warning: unused",
+                "CMake Error [x]: no",
+                "    Finished",
+                "last"
+            ]
+        );
+        let told = told.lock().unwrap();
+        assert_eq!(
+            told[1..3],
+            ["Building [>  ] 0/2: a", "Building [=> ] 1/2: b"]
+        );
+        assert_eq!(told.len(), 7);
+    }
+
+    /// rustup leaves a part of a toolchain when its install is ended, and does
+    /// not get the rest by itself.
+    #[test]
+    fn a_toolchain_that_is_there_in_part_says_how_to_get_the_rest() {
+        let error = "error: process didn't exit successfully: `rustc -vV` (exit status: 1)";
+        let said = "--- stderr\n\
+             error: missing manifest in toolchain '1.99.0-x86_64-unknown-linux-gnu'\n\
+             help: this may happen if the toolchain installation was interrupted\n\
+             help: try reinstalling or updating the toolchain";
+        let said = format!("{error}\n{said}");
+        let f = cargo_failed(&said.lines().map(String::from).collect::<Vec<_>>());
+        assert_eq!(f.title, error);
+        let run = "run rustup toolchain install 1.99.0-x86_64-unknown-linux-gnu: ";
+        assert!(f.fix.starts_with(run), "{}", f.fix);
+        // In the sandbox too, where the rest of the advice is another.
+        let boxed = no_build(Unready::Cargo(said.into_bytes())).unwrap();
+        assert_eq!(boxed.findings[0].fix, f.fix);
+        // What a build script makes of it is no command to run.
+        for name in ["x; rm -r y", "--help", "", "a b", "1.99.0$(z)"] {
+            let line = format!("error: missing manifest in toolchain '{name}'");
+            assert_eq!(of_the_toolchain(&line), None, "{name}");
+        }
+    }
+
+    /// The words of rustup 1.29 after two installs at once, and without a
+    /// network.
+    #[test]
+    fn a_toolchain_that_was_not_installed_is_no_mistake_in_the_code() {
+        let fix = |said: &str| cargo_failed(&[said.to_string()]).fix;
+        let mut part = String::new();
+        for (cargo, name) in [
+            ("cargo", "1.99.0-x86_64-unknown-linux-gnu"),
+            ("cargo.exe", "1.99.0-x86_64-pc-windows-msvc"),
+        ] {
+            part = fix(&format!(
+                "error: the '{cargo}' binary, normally provided by the 'cargo' component, is not \
+                 applicable to the '{name}' toolchain"
+            ));
+            let run = format!("run rustup toolchain uninstall {name}: ");
+            assert!(part.starts_with(&run), "{part}");
+        }
+        for said in [
+            "error: could not download file from 'https://static.rust-lang.org/a' to '/tmp/a'",
+            "error: component download failed for cargo-x86_64-unknown-linux-gnu",
+            "error: failed to install component: 'cargo-x86_64-unknown-linux-gnu', detected conflict",
+        ] {
+            assert_eq!(fix(said), NO_INSTALL, "{said}");
+        }
+        assert!([&part[..], NO_INSTALL].into_iter().all(is_of_the_machine));
+        // A name that is none is a mistake in rust-toolchain.toml.
+        let none =
+            "error: could not download nonexistent rust version `1.999.0-x86_64`: could not \
+                    download file from 'https://static.rust-lang.org/a' to '/tmp/a'";
+        assert!(!is_of_the_machine(&fix(none)));
+    }
+
+    /// Cargo writes the warnings of the last build faster than they are read,
+    /// and after them that the build is done.
+    #[cfg(unix)]
+    #[test]
+    fn all_that_a_cargo_said_is_read_however_long_that_takes() {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "i=0; while [ $i -lt 300 ]; do i=$((i+1)); echo $i; done",
+        ]);
+        let errors = |child: &mut Child, end: &End| {
+            let stderr = up_to_its_end(child, end);
+            std::thread::spawn(move || drop(stderr))
+        };
+        let mut last = String::new();
+        let ended = attend(cmd, false, Terminal::None, errors, &mut |line| {
+            if let Some(line) = line {
+                std::thread::sleep(LEFT_OPEN / 200);
+                last = line.to_string();
+            }
+            false
+        });
+        assert!(matches!(ended, Ok(Ended::Exited(..))));
+        assert_eq!(last, "300");
+    }
+
+    /// A macro writes where cargo does, in the sandbox too: there cargo is
+    /// offline, and fetches nothing that it could say.
+    #[test]
+    fn a_boxed_build_tells_of_no_download() {
+        use std::sync::{Arc, Mutex};
+        let stderr = "    Updating git repository `https://bank/login`\n Downloading crates ...\n\
+            \x1b[1m\x1b[36m    Blocking\x1b[0m waiting for file lock on build directory\n\
+            \x1b[1m\x1b[36m    Building\x1b[0m [=> ] 1/2: b   \r    Finished\n";
+        let told = |boxed: bool| {
+            let told = Arc::new(Mutex::new(Vec::new()));
+            let to = Arc::clone(&told);
+            let said = move |text: &str| to.lock().unwrap().push(strip_ansi(text).trim().into());
+            let (lines, _) = read_lines(stderr.as_bytes(), |_| {}, Some(Box::new(said)), boxed);
+            // What it says when it fails has every line all the same.
+            assert_eq!(lines.len(), 4, "{lines:?}");
+            let told: Vec<String> = told.lock().unwrap().clone();
+            told
+        };
+        let offline = [
+            "Blocking waiting for file lock on build directory",
+            "Building [=> ] 1/2: b",
+        ];
+        assert_eq!(told(true), offline);
+        assert_eq!(told(false).len(), 5);
+    }
+
     #[test]
     fn a_failure_of_cargo_starts_at_its_error_and_has_its_place() {
         let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
@@ -1268,12 +2144,124 @@ mod tests {
             (place.file.as_str(), place.line, place.column),
             ("Cargo.toml", 12, 6)
         );
+        // The same of a dependency, which cargo cannot get then.
+        let mistake = "error: string values must be quoted, expected literal string";
+        let f = cargo_failed(&lines(&format!(
+            "{mistake}\n --> ../deeper/Cargo.toml:2:8\n  |\n2 | name = deeper\n  |        \
+             ^^^^^^\nerror: failed to get `deeper` as a dependency of package `shared v0.1.0`"
+        )));
+        assert_eq!(f.title, mistake);
+        assert_eq!(f.place.map(|p| (p.line, p.column)), Some((2, 8)));
+        // What git said of it comes first.
+        let git = "fatal: could not read Username for 'https://git.example': No such device or \
+                   address";
+        let f = cargo_failed(&lines(&format!(
+            "    Updating git repository `https://git.example/shop`\n{git}\nerror: failed to \
+             get `shop` as a dependency of package `web v0.1.0`"
+        )));
+        assert!(f.title.starts_with("error: failed to get `shop`"));
+        assert!(f.detail.starts_with(git), "{}", f.detail);
+        assert_eq!(f.detail.lines().count(), 2, "{}", f.detail);
+        assert_eq!(f.fix, ASK_GIT_YOURSELF);
+
+        // Once, however often cargo tried, and the server's own words too.
+        let ssh = "ERROR: Repository not found.\nfatal: Could not read from remote repository.\n";
+        let f = cargo_failed(&lines(&format!("{ssh}{ssh}error: failed to get `shop`")));
+        assert_eq!(f.detail, format!("{ssh}error: failed to get `shop`"));
+        assert_ne!(f.fix, ASK_GIT_YOURSELF);
+
+        // git has errors of its own.
+        let askpass = "error: unable to read askpass response from /bin/false";
+        let tried = "warning: spurious network error (1 tries remaining): process failed";
+        let got = "error: failed to get `shop` as a dependency of package `web`";
+        let f = cargo_failed(&lines(&format!(
+            "{askpass}\n{git}\n{tried}\n{askpass}\n{git}\n{got}\n\nCaused by:\n  failed to load source"
+        )));
+        assert_eq!(f.title, got);
+        assert!(
+            f.detail.starts_with(&format!("{askpass}\n{git}\n{got}")),
+            "{}",
+            f.detail
+        );
+        assert_eq!(f.fix, ASK_GIT_YOURSELF);
+
+        // The git in cargo asks nobody.
+        let f = cargo_failed(&lines(&format!(
+            "{got}\n\nCaused by:\n  failed to authenticate when downloading repository"
+        )));
+        assert_eq!(f.fix, HAVE_GIT_ASK);
+
+        // A mistake that cargo shows and goes on without: the Cargo.toml of a
+        // test in a git repository. It is not why something else failed.
+        let skipped = "error: unclosed table, expected `]`\n --> \
+                       ../home/git/checkouts/a/tests/bad/Cargo.toml:1:9\n  |\n1 | [package\n  |         ^\n";
+        let updating = "    Updating git repository `https://git.example/shop`\n";
+        let f = cargo_failed(&lines(&format!("{skipped}{updating}{git}\n{got}")));
+        assert_eq!(f.detail, format!("{git}\n{got}"));
+        assert_eq!((f.fix.as_str(), f.place), (ASK_GIT_YOURSELF, None));
+        let script = "error: failed to run custom build command for `web`\n  no openssl here";
+        for between in ["", "   Compiling web v0.1.0\n"] {
+            let f = cargo_failed(&lines(&format!("{skipped}{between}{script}")));
+            assert_eq!((f.detail.as_str(), f.place), (script, None));
+        }
+        // It is, with all that cargo shows, when that is the package's own.
+        let own = skipped.replace("/tests/bad", "");
+        let f = cargo_failed(&lines(&format!("{git}\n{own}{skipped}{got}")));
+        assert_eq!(f.detail, format!("{own}{skipped}{got}"));
+        assert_ne!(f.fix, ASK_GIT_YOURSELF);
+        let place = f.place.unwrap().file;
+        assert_eq!(place, "../home/git/checkouts/a/Cargo.toml");
+        // git's, in a transfer that broke off once.
+        let broken = "error: 1042 bytes of body are still expected\n";
+        let f = cargo_failed(&lines(&format!("{broken}{script}")));
+        assert_eq!(f.detail, script);
+
+        // Asked once more, git got the right password: that is not why.
+        let f = cargo_failed(&lines(&format!(
+            "{git}\n   Compiling web v0.1.0\nerror: failed to run custom build command for \
+             `web`\n  no openssl here"
+        )));
+        assert!(!f.detail.contains("fatal"), "{}", f.detail);
+        assert_ne!(f.fix, ASK_GIT_YOURSELF);
+
+        // Not how far it was with another package.
+        let far = [
+            "Enumerating objects: 5, done.        ",
+            "Counting objects:  20% (1/5)        ",
+            "Compressing objects: 100% (3/3), done.        ",
+            "Total 5 (delta 0), reused 0 (delta 0), pack-reused 0        ",
+        ];
+        for line in far {
+            assert!(!is_of_git(&format!("remote: {line}")), "{line}");
+        }
+        assert!(is_of_git("remote: Invalid username or token."));
+
         // Without a line that starts with it, all of what cargo said.
         let f = cargo_failed(&lines("one\ntwo"));
         assert_eq!(
             (f.title.as_str(), f.detail.as_str()),
             ("cargo failed", "one\ntwo")
         );
+    }
+
+    /// Asked to end before it began, a build starts no cargo: this one could
+    /// not even be started.
+    #[test]
+    fn a_build_that_is_over_before_it_begins_starts_no_cargo() {
+        let nowhere = Path::new("/nonexistent/giong");
+        let built = run_for_service(
+            nowhere,
+            &[],
+            &[],
+            &Switch::off_for_test(),
+            None,
+            Terminal::None,
+            &mut |_| true,
+        );
+        assert!(built.unwrap().given_up);
+        let written = write_lock(nowhere, None, Terminal::None, &mut || true);
+        assert!(written.unwrap().given_up);
+        assert!(write_lock(nowhere, None, Terminal::None, &mut || false).is_err());
     }
 
     /// A check, and any build in the sandbox, waits for cargo's exit.
@@ -1309,7 +2297,79 @@ mod tests {
         assert_eq!(out.compiled, 2);
     }
 
+    /// Whoever reads what a cargo says comes to an end also when the build has
+    /// one before that cargo exits.
+    #[cfg(unix)]
+    #[test]
+    fn a_cargo_that_nobody_waits_for_is_not_read_for_good() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo warned >&2; exec sleep 60"]);
+        let mut child = cmd.stderr(Stdio::piped()).spawn().unwrap();
+        let end = End::default();
+        let mut stderr = up_to_its_end(&mut child, &end);
+        let (start, mut said) = (Instant::now(), String::new());
+        drop(end);
+        std::io::Read::read_to_string(&mut stderr, &mut said).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(30));
+        assert_eq!(said, "warned\n");
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
     /// The next build begins when this one is gone, not when it was told to go.
+    /// git, or the ssh it starts, may leave a helper behind that has cargo's
+    /// output open and runs for as long as it likes. All that was said is here
+    /// by then.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_cargo_leaves_behind_is_not_waited_for() {
+        let runs = |holds: &'static str| {
+            std::thread::spawn(move || {
+                let mut cmd = Command::new("sh");
+                let script = format!("sleep 60 {holds} & echo said; echo warned >&2");
+                cmd.args(["-c", &script]);
+                let start = Instant::now();
+                let out = output(cmd, None, Terminal::None, &mut || false);
+                let Ok(Ok(out)) = out else {
+                    panic!("{holds}: it was ended");
+                };
+                assert!(out.status.success(), "{holds}");
+                assert_eq!(out.stdout, b"said", "{holds}");
+                assert_eq!(out.stderr, b"warned\n", "{holds}");
+                start.elapsed()
+            })
+        };
+        let all = ["", ">/dev/null", "2>/dev/null"];
+        let took = all.map(runs).map(|t| t.join().unwrap());
+        assert!(took.iter().all(|t| t.as_secs() < 30), "{took:?}");
+        // Nobody waits where nothing is open. (A machine can stall for so long.)
+        let closed = || runs(">/dev/null 2>&1").join().unwrap();
+        assert!((0..5).any(|_| closed() < LEFT_OPEN));
+
+        // A stop in that time is heard, too. It comes as soon as it is known
+        // that the command has ended: its number is free then.
+        let here = std::env::temp_dir().join(format!("giong-cli-left-{}", std::process::id()));
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo $$ >\"$0\"; sleep 60 & exit 0"])
+            .arg(&here);
+        let out = output(cmd, None, Terminal::None, &mut || {
+            let number = std::fs::read_to_string(&here).unwrap_or_default();
+            number.trim().parse().is_ok_and(|pid| !is_there(pid))
+        });
+        let _ = std::fs::remove_file(&here);
+        assert!(matches!(out, Ok(Err(Over { asks: false }))));
+    }
+
+    /// Whether process `pid` is there, if only as one that ended and that its
+    /// parent has not looked at.
+    #[cfg(unix)]
+    fn is_there(pid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        return Path::new(&format!("/proc/{pid}")).exists();
+        #[cfg(not(target_os = "linux"))]
+        return crate::unixproc::is_there(pid);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_build_that_is_given_up_is_waited_for() {

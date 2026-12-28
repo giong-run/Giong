@@ -844,20 +844,24 @@ fn streams_reset_before_the_server_takes_them() {
 
 /// Downloads the client does not read use up its connection's window and
 /// the server's send buffer; once it cancels them, a response that waited
-/// for room goes out at once.
+/// for room goes out at once. Otherwise it would wait until the writes of the
+/// others time out, a minute after they stood still.
 #[test]
 fn cancelled_downloads_let_the_next_response_go() {
-    let target = H3Target::start(Server::new().write_timeout(Duration::from_secs(5)));
+    const WINDOW: u64 = 15 << 20;
+    let target = H3Target::start(Server::new().write_timeout(Duration::from_secs(60)));
     let mut transport = quinn::TransportConfig::default();
     transport.stream_receive_window((6u32 << 20).into());
-    transport.receive_window((15u32 << 20).into());
+    transport.receive_window((WINDOW as u32).into());
     let took = Arc::new(std::sync::Mutex::new(None));
     let result = took.clone();
     target.attack(transport, |conn| async move {
         let _control = control(&conn).await;
         let mut paused = Vec::new();
-        // 15 MiB go to the client and 8 MiB fill QUIC's send buffer; what
-        // is left (680 kB) is under the budget past which no handler runs.
+        // 15 MiB go to the client. Gióng's engine takes 8 MiB more, and what
+        // is left (680 kB) is under the budget past which no handler runs:
+        // the next response waits for room. quinn-proto takes nothing past
+        // the client's window, and the next handler waits.
         for _ in 0..4 {
             let (mut send, recv) = conn.open_bi().await.unwrap();
             let get = headers_frame("GET", "/bytes?n=6200000");
@@ -865,7 +869,21 @@ fn cancelled_downloads_let_the_next_response_go() {
             send.finish().unwrap();
             paused.push((send, recv));
         }
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        // Until nothing more comes: 1.5 s under ThreadSanitizer, and several
+        // times that beside other tests.
+        let still = async {
+            let mut got = 0;
+            loop {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let now = conn.stats().udp_rx.bytes;
+                if now == got && now > WINDOW {
+                    break;
+                }
+                got = now;
+            }
+        };
+        let still = tokio::time::timeout(Duration::from_secs(40), still).await;
+        still.expect("the client's window is used up");
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
         let get = headers_frame("GET", "/bytes?n=10");
         send.write_all(&get).await.unwrap();
@@ -879,8 +897,5 @@ fn cancelled_downloads_let_the_next_response_go() {
         *result.lock().unwrap() = Some((start.elapsed(), matches!(read, Ok(Ok(_)))));
     });
     let (took, ok) = took.lock().unwrap().unwrap();
-    assert!(
-        ok && took < Duration::from_secs(2),
-        "the response came {took:?} after the others were cancelled (whole: {ok})"
-    );
+    assert!(ok, "no response {took:?} after the others were cancelled");
 }

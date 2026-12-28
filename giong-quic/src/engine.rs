@@ -95,9 +95,9 @@ pub(crate) trait Driven: Sized + 'static {
     /// The driver has ended with a panic: nobody reads for this endpoint any
     /// more, or sends what its connections have to say. They are over, and
     /// so is the endpoint. The next one gets `sock` as this one did.
-    fn abandon(&self, sock: &UdpSocket);
+    fn give_up(&self, sock: &UdpSocket);
 
-    /// A new endpoint in the place of this one, which is abandoned: on the
+    /// A new endpoint in the place of this one, which is given up: on the
     /// same socket, with the same configuration.
     fn again(&self, sock: Rc<UdpSocket>) -> Bound<Self>;
 
@@ -123,7 +123,7 @@ pub(crate) fn start<S: Driven>(bound: Bound<S>) -> Current {
             quietly(|| drop(panic));
             // Gone if nobody has a handle, of a connection or a stream either.
             let Some(sh) = driven.upgrade() else { return };
-            sh.abandon(&sock);
+            sh.give_up(&sock);
             let Some(handle) = handle.upgrade() else {
                 return;
             };
@@ -139,7 +139,7 @@ pub(crate) fn start<S: Driven>(bound: Bound<S>) -> Current {
 }
 
 /// Whether endpoints bound now get the native engine.
-fn native() -> io::Result<bool> {
+pub(crate) fn native() -> io::Result<bool> {
     asks_for_native(std::env::var_os("GIONG_QUIC_ENGINE").as_deref())
 }
 
@@ -342,6 +342,41 @@ impl Engine {
 
     pub(crate) fn forget_stream(&self, h: usize, s: Sid, write: bool) {
         each!(self, sh => sh.forget_stream(h, s, write))
+    }
+}
+
+/// Connections put away with their handles.
+#[cfg_attr(not(feature = "unstable-native-quic"), allow(unused_variables))]
+impl Engine {
+    /// Whether [`park`](Self::park) can be asked for. Not of quinn-proto: it
+    /// keeps nearly all that a silent connection holds, too much for the rest
+    /// to be worth the way there and back.
+    pub(crate) fn can_park(&self) -> bool {
+        !matches!(self, Engine::Quinn(_))
+    }
+
+    pub(crate) fn park(&self, h: usize, waker: &std::task::Waker) {
+        match self {
+            Engine::Quinn(_) => unreachable!("it cannot park"),
+            #[cfg(feature = "unstable-native-quic")]
+            Engine::Native(sh) => sh.park(h, waker),
+        }
+    }
+
+    pub(crate) fn unpark(&self, h: usize, streams: impl Iterator<Item = u64>) {
+        match self {
+            Engine::Quinn(_) => unreachable!("it cannot park"),
+            #[cfg(feature = "unstable-native-quic")]
+            Engine::Native(sh) => sh.unpark(h, streams),
+        }
+    }
+
+    pub(crate) fn abandon(&self, h: usize) {
+        match self {
+            Engine::Quinn(_) => unreachable!("it cannot park"),
+            #[cfg(feature = "unstable-native-quic")]
+            Engine::Native(sh) => sh.abandon(h),
+        }
     }
 }
 
@@ -667,6 +702,71 @@ mod tests {
             let _next = soon(next).await;
             let accepted = soon(server.accept()).await.unwrap();
             soon(accepted.accept_uni()).await.unwrap();
+            assert_eq!(lost.connections(), 0);
+        });
+    }
+
+    /// A connection put away with its handles is one of the endpoint's all the
+    /// same. That the driver panicked is news for whoever put it away, and a
+    /// panic of the waker that tells of news costs nobody else.
+    #[test]
+    fn a_connection_put_away_is_lost_with_its_driver() {
+        on_each_engine_unserved(|server, client, config| async move {
+            if !server.can_park() {
+                return;
+            }
+            let to = server.local_addr().unwrap();
+            let put_away = |conn: crate::Connection, send, mut recv: crate::RecvStream| {
+                let panics = Arc::new(Panics::default());
+                let waker = Waker::from(panics.clone());
+                let cx = &mut Context::from_waker(&waker);
+                assert!(pin!(conn.accept_bi()).poll(cx).is_pending());
+                assert!(pin!(conn.accept_uni()).poll(cx).is_pending());
+                assert!(pin!(recv.read()).poll(cx).is_pending());
+                (conn.park(send, [recv], &waker), panics)
+            };
+            let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+            for _ in 0..3 {
+                let conn = soon(client.connect(to, "localhost", &config)).await;
+                let conn = conn.unwrap();
+                let accepted = soon(server.accept()).await.unwrap();
+                let (mut up, down) = conn.open_bi().await.unwrap();
+                up.write_all(b"one").await.unwrap();
+                let (send, mut recv) = soon(accepted.accept_bi()).await.unwrap();
+                assert_eq!(soon(recv.read()).await.unwrap().unwrap(), "one");
+                let ids = (send.id(), recv.id());
+                theirs.push((put_away(accepted, send, recv), ids));
+                ours.push((conn, up, down));
+            }
+
+            // News for the first alone.
+            ours[0].1.write_all(b"two").await.unwrap();
+            let ((parked, panics), ids) = theirs.remove(0);
+            soon(panics.called()).await;
+            let (conn, send, mut recv) = parked.unpark(ids.0, &[ids.1]);
+            let mut recv = recv.pop().unwrap();
+            assert_eq!(soon(recv.read()).await.unwrap().unwrap(), "two");
+            theirs.push((put_away(conn, send, recv), ids));
+
+            let lost = server.engine();
+            each!(&lost, sh => sh.break_driver());
+            for ((_, panics), _) in &theirs {
+                soon(panics.called()).await;
+            }
+            assert_eq!(lost.connections(), 3);
+            let ((parked, _), ids) = theirs.remove(0);
+            let (conn, mut send, mut recv) = parked.unpark(ids.0, &[ids.1]);
+            for e in [
+                soon(conn.accept_bi()).await.map(drop).unwrap_err(),
+                soon(recv[0].read()).await.unwrap_err(),
+                soon(send.write_all(b"x")).await.unwrap_err(),
+            ] {
+                assert!(e.to_string().contains("panicked"), "{e}");
+            }
+            drop((conn, send, recv));
+            assert_eq!(lost.connections(), 2);
+            // As the others let go of theirs: without taking them up again.
+            drop(theirs);
             assert_eq!(lost.connections(), 0);
         });
     }

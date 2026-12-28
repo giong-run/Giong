@@ -35,14 +35,14 @@ fn start(dir: &std::path::Path) -> Dashboard {
     let mut failures = Vec::new();
     for _ in 0..5 {
         let port = free_port();
-        let mut child = Command::new(GIONG)
-            .args(["dashboard", "--port", &port.to_string(), "--json"])
-            .current_dir(dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start giong dashboard");
+        let mut child = start_program(
+            Command::new(GIONG)
+                .args(["dashboard", "--port", &port.to_string(), "--json"])
+                .current_dir(dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        );
         let mut first_line = String::new();
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut first_line)

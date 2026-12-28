@@ -1670,7 +1670,7 @@ impl Driven for Shared {
         drive(bound)
     }
 
-    fn abandon(&self, sock: &UdpSocket) {
+    fn give_up(&self, sock: &UdpSocket) {
         let mut st = self.st.borrow_mut();
         st.depth.leave(sock);
         st.closed = true;
@@ -3217,8 +3217,6 @@ mod tests {
     #[test]
     fn who_is_in_line_does_not_wait_for_the_driver() {
         giong::block_on(async {
-            // Before every deadline, whatever time passes here.
-            let first = Instant::now();
             let (sh, cc) = server_with(1);
             // Its answers come back to the test's own socket.
             let to = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -3229,7 +3227,7 @@ mod tests {
             assert!(sh.st.borrow().comes.is_some());
             let now = Instant::now();
             let late = now + Duration::from_secs(3_600);
-            for (comes, wakes) in [(Some(first), false), (Some(late), true), (None, true)] {
+            for (comes, wakes) in [(Some(now), false), (Some(late), true), (None, true)] {
                 {
                     let mut st = sh.st.borrow_mut();
                     st.full = true;

@@ -324,7 +324,7 @@ const PORTS: std::ops::Range<u16> = 12_000..20_000;
 /// the system gives out for port 0 and for each connection made from here:
 /// one of those could take this port first, and the service then ended with
 /// "Address already in use". One of those only where nothing below is free.
-fn free_port() -> Result<u16, Failure> {
+pub(crate) fn free_port() -> Result<u16, Failure> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let end = PORTS.end.min(given_out_from());
     let span = u32::from(end.saturating_sub(PORTS.start));
@@ -1904,7 +1904,13 @@ mod tests {
         for port in [one, two] {
             // (All of them are given out on a machine set up that way.)
             assert!(port < given_out_from() || given_out_from() <= PORTS.start);
-            assert!(TcpListener::bind(("127.0.0.1", port)).is_ok(), "{port}");
+            // Refused for a moment when another test starts a program just now:
+            // that has a copy of the listener of `free_port` until its exec.
+            let since = Instant::now();
+            while let Err(e) = TcpListener::bind(("127.0.0.1", port)) {
+                assert!(since.elapsed().as_secs() < 10, "{port}: {e}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 

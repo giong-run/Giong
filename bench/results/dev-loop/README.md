@@ -56,6 +56,30 @@ starting the debug binary by hand and timing `SIGTERM` to exit), and the port is
 meanwhile. With `LISTEN` known, the old build retires in the background and the new one
 answers about 15 ms after cargo finishes.
 
+## Release 1.6.41, in the build sandbox and outside it
+
+Since 1.6.41 a project from `giong new` builds in a [sandbox](../../../docs/design/build-sandbox.md)
+where the system has what it needs. The released binary (musl, from the GitHub release) on a fresh
+`giong new api --no-git`, 21 saves each way, the two interleaved, on 2026-12-28; median (min-max):
+
+| | save to new response | build (cargo, and what giong does around it) | what giong adds after that | save to `ready` |
+|---|---|---|---|---|
+| in the sandbox, as `giong new` writes the project | 750 ms (661-860) | 727 (639-815) | 22 (20-45) | 963 (879-1072) |
+| outside it (`GIONG_BUILD_SANDBOX=0`) | 560 ms (488-968) | 538 (467-944) | 23 (19-29) | 778 (709-1189) |
+
+A save costs about 0.19 s more in the sandbox, all of it in the build. What `giong dev` adds to the
+build is the same both ways, and less than the 47 ms further down: it waits 10 ms for quiet
+instead of 30 (`detect_ms` 12) and starts the new build sooner.
+
+```sh
+python3 bench/results/dev-loop/devloop.py ~/api 18437 7 3 ./giong-sandbox ./giong-no-sandbox
+```
+
+`giong-sandbox` and `giong-no-sandbox` are two-line scripts that set `GIONG_BUILD_SANDBOX` to 1 or 0
+and run the release. Raw output: `release-1.6.41.out`. Cloud VM, 4 vCPU (Intel Xeon @ 2.10GHz),
+Linux 6.18.44, Rust 1.97.0, load average 0.2 at the start and 1.0 at the end. These times
+are not to be compared with the ones above and below, which are from a busier machine.
+
 Not done: starting the build at the first event and restarting it when more changes
 come. The wait it would save is the 30 ms of quiet, about 3% of a save here, against
 killing cargo mid-build at every editor "save all".

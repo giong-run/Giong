@@ -22,7 +22,7 @@ Each `giong dashboard` or `giong dev --ui` makes a random token, printed as part
 
 ## A new project's dependencies build in a sandbox, on Linux
 
-Build scripts and procedural macros of dependencies run on your machine while a project is built. `giong new` writes `build-sandbox = true` into the project's `Cargo.toml`: under `giong check`, `test`, `dev`, `fix`, `bench` and `image` that code then has no network and does not see your home directory, and a crate that tries fails the build with `GIONG-E5089`. `--no-sandbox` turns it off for one build, `GIONG_BUILD_SANDBOX=0` for a machine, and `false` in `Cargo.toml` for the project. An existing project has it off until it gets the line. What it covers and what it does not: [the build sandbox](../../giong-cli/README.md#the-build-sandbox).
+Build scripts and procedural macros of dependencies run on your machine while a project is built. Where the sandbox works (Linux 5.19 or newer, on x86-64 or arm64), `giong new` writes `build-sandbox = true` into the project's `Cargo.toml`; elsewhere, and in a member of a workspace, where the line of the root decides, the line is a comment. With it on, under `giong check`, `test`, `dev`, `fix`, `bench` and `image` that code then has no network and does not see your home directory, and a crate that tries fails the build with `GIONG-E5089`. `--no-sandbox` turns it off for one build, `GIONG_BUILD_SANDBOX=0` for a machine, and `false` in `Cargo.toml` for the project. An existing project has it off until it gets the line. What it covers and what it does not: [the build sandbox](../../giong-cli/README.md#the-build-sandbox).
 
 ## Agents read; they change things only when you allow it
 

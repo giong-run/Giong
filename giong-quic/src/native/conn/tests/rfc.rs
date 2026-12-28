@@ -12,7 +12,7 @@ const MS: Duration = Duration::from_millis(1);
 /// IDs taken from `from`: what `from` would send if it wrote that.
 pub(super) fn sealed_with(
     from: &Connection,
-    keys: &DirectionalKeys,
+    keys: keys::Pair<'_>,
     (kind, version, phase): (Kind, u32, bool),
     pn: u64,
     payload: &[u8],
@@ -38,7 +38,7 @@ fn sealed(from: &Connection, kind: Kind, version: u32, pn: u64, payload: &[u8]) 
         Kind::Handshake => 1,
         _ => 2,
     };
-    let keys = &from.keys[space].as_ref().unwrap().local;
+    let keys = from.keys[space].as_ref().unwrap().local();
     sealed_with(from, keys, (kind, version, from.key_phase), pn, payload)
 }
 
@@ -306,7 +306,7 @@ fn a_forged_packet_is_opened_whatever_its_key_phase() {
         ("the other phase, an old number", true, first),
     ] {
         let before = p.server.auth_failures;
-        let keys = &p.client.keys[2].as_ref().unwrap().local;
+        let keys = p.client.keys[2].as_ref().unwrap().local();
         let mut d = sealed_with(&p.client, keys, (Kind::Short, 1, phase), pn, &[1; 40]);
         let last = d.len() - 1;
         d[last] ^= 1;
@@ -567,7 +567,7 @@ fn early_data_keys_go_three_ptos_after_the_first_1rtt_packet() {
     let late = |p: &Pair, pn| {
         let keys = p.client.zero_rtt.as_ref().unwrap();
         let what = (Kind::ZeroRtt, packet::V1, false);
-        sealed_with(&p.client, keys, what, pn, &[0x01])
+        sealed_with(&p.client, keys::pair(keys), what, pn, &[0x01])
     };
     let (mut first, mut second) = (late(&p, 500), late(&p, 501));
     assert!(p.server.zero_rtt_until.is_none());

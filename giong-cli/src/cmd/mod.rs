@@ -9,6 +9,7 @@ use crate::args::{closest, edits, Args, Flag};
 use crate::code::Code;
 use crate::report::{Failure, Report};
 
+pub mod add;
 pub mod ai;
 pub mod bench;
 pub mod cache;
@@ -29,6 +30,7 @@ pub mod image;
 pub mod mcp;
 pub mod new;
 pub mod openapi;
+mod own;
 pub mod record;
 pub mod routes;
 pub mod sandbox;
@@ -65,6 +67,7 @@ pub const COMMANDS: &[&Command] = &[
     &db::COMMAND,
     &env::COMMAND,
     &new::COMMAND,
+    &add::COMMAND,
     &ai::COMMAND,
     &fix::COMMAND,
     &test::COMMAND,
@@ -114,8 +117,8 @@ const HABITS: &[(&[&str], &str)] = &[
     ),
     (
         &["restart", "reload"],
-        "giong dev restarts the service on every save; to start it over, giong dev stop, then \
-         giong dev --background",
+        "giong dev restart starts the service again without a build; giong dev does it by itself \
+         on every save",
     ),
     (
         &["status", "ps", "ls", "list"],
@@ -193,8 +196,13 @@ const HABITS: &[(&[&str], &str)] = &[
          one",
     ),
     (
-        &["install", "add", "i", "ci", "restore"],
-        "cargo add <crate> adds a dependency, and every build fetches what Cargo.lock names",
+        &["install", "i"],
+        "giong add postgres, mysql or redis puts a store into the project, and cargo add <crate> \
+         any other dependency",
+    ),
+    (
+        &["ci", "restore"],
+        "every build fetches what Cargo.lock names, and cargo add <crate> adds a dependency",
     ),
     (
         &["uninstall", "remove", "rm"],
@@ -281,6 +289,7 @@ mod tests {
             ("ps", "giong dev status"),
             ("run", "giong dev"),
             ("start", "giong dev --background"),
+            ("restart", "giong dev restart"),
             ("build", "cargo build"),
             ("lint", "giong check"),
             ("fmt", "cargo fmt"),
@@ -303,6 +312,7 @@ mod tests {
             ("makemigrations", "giong db new"),
             ("migrate:rollback", "giong db reset"),
             ("route:list", "giong routes"),
+            ("i", "giong add postgres"),
             // A misspelled one as well.
             ("stauts", "giong dev status"),
             ("biuld", "cargo build"),

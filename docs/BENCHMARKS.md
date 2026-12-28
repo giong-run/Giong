@@ -157,11 +157,17 @@ of the process on io_uring and 242 on epoll
   HTTPS/1.1 connection parks out of its task with its record keys given back
   ([`bench/results/tls-park/`](../bench/results/tls-park/README.md)), and giong-tls keeps its
   own TLS 1.3 key schedule instead of rustls' connection state: 0.9 KiB of heap, and 8,000 of
-  them take 14.1 MiB, or 32.5 MiB over HTTP/2
-  ([`bench/results/tls-schedule/`](../bench/results/tls-schedule/README.md)).
+  them take 14.1 MiB
+  ([`bench/results/tls-schedule/`](../bench/results/tls-schedule/README.md)). Over HTTP/2 it was
+  32.5 MiB; since 1.6.38 those connections park as well, and of 8,000 that come one after another
+  each takes 1.6 KB instead of 3.6. When all come within about a second, as after a restart, 2,000
+  hold about as much as before and 500 up to a fifth more
+  ([`bench/results/h2-park/`](../bench/results/h2-park/README.md)).
 - **An idle HTTP/3 connection takes more**: 33.2 KB of resident memory on the default QUIC
   engine, most of it quinn-proto's own state, and 16.1 KB on Gióng's own engine, which is not
-  the default (`h3` on quinn and Tokio: 48.4 KB; `bench/h3-idle.sh`,
+  the default (`h3` on quinn and Tokio: 48.4 KB). Gióng's own engine puts a connection away
+  that has been silent for one to two seconds, and giong-http ends its tasks, which leaves
+  3.5 KB (`bench/h3-idle.sh`,
   [`bench/results/h3-idle/`](../bench/results/h3-idle/README.md)).
 - **A connection's future keeps across an `.await` only what waiting for the next request
   needs** (1.5.2). rustc gives every local that lives across more than one `.await` its own
@@ -190,6 +196,14 @@ of the process on io_uring and 242 on epoll
   ([`bench/results/h2-idle-memory/`](../bench/results/h2-idle-memory/README.md)).
 - **"Pending" is mostly the request buffer**: 4 KiB, held while the handler runs, because
   the `Request` it was given points into it.
+- **A quiet event stream holds no buffer either** (1.6.39). With 10,000 open `text/event-stream`
+  answers over HTTP/1.1 whose producers are silent, one costs 1,359 bytes of resident memory on
+  io_uring and 1,265 on epoll; it was 9,991 and 9,920, as the connection kept its read and write
+  buffers. With 1,500 streams, each on a connection of its own, it is 4,110 over TLS, 3,711 over
+  HTTP/2 and 6,261 over HTTP/2 with TLS (io_uring); fewer streams carry a larger share of what the
+  server allocates once, so the two counts are not to be compared. The kernel's memory for the
+  sockets is not in these numbers, and no other server was measured
+  ([`bench/results/quiet-streams/`](../bench/results/quiet-streams/README.md)).
 - **Receive buffers are a cost per worker, not per connection**, and only as many are
   touched as the traffic needs: a worker lends the kernel 16 at first and twice as many
   each time a turn of the event loop takes most of them, and reuses the most recently
@@ -756,6 +770,53 @@ runtime, without giong-http, uploads are level with Tokio, except 64 KiB uploads
 connections on io_uring, 5% behind in one run and level in another
 ([`bench/results/upload-own-buffer/`](../bench/results/upload-own-buffer/README.md)).
 
+Since 1.6.41 the buffers of large bodies are kept while uploads go on, and bodies over HTTPS and
+streamed ones are received where the handler gets them too. Measured against 1.6.39 ("before")
+and axum 0.8, HTTP/1.1 over loopback, one server CPU of a 4-vCPU VM, requests per second, medians
+of 5 rounds of 1 s. The rounds of a row lie 8% apart in the middle case and 57% in the worst, so a
+difference of less than about 10% says nothing
+([`bench/results/request-bodies/`](../bench/results/request-bodies/README.md)):
+
+| Driver | Body | Before | After | axum |
+|---|---|---:|---:|---:|
+| io_uring | 900 KB, read whole | 4,391 | **13,913** | 5,821 |
+| io_uring | 5 MB, read whole | 514 | **1,811** | 998 |
+| io_uring | 900 KB, read whole, HTTPS | 2,878 | 3,011 | 2,678 |
+| io_uring | 200 KB, streamed | 19,319 | 24,676 | **29,749** |
+| io_uring | 900 KB, streamed | 4,758 | 9,410 | 9,941 |
+| epoll | 900 KB, read whole | 9,983 | **10,061** | 5,345 |
+| epoll | 900 KB, streamed | 3,756 | 8,266 | **9,932** |
+
+- **HTTP/2 with 50 ms of round trip**: an upload of 16 MiB takes 0.89 s instead of 3.33 (axum:
+  0.89), one of 100 KB 51 ms instead of 102.
+- **The client** gets 5,082 answers of 900 KB a second instead of 3,393 and sends 6,598 bodies of
+  that size instead of 4,232; reqwest 5,713 and 6,070.
+
+**Losses:** streamed bodies are up to 17% behind axum over plain HTTP and up to 11% over TLS. Over
+HTTP/2 a body of 900 KB takes 104 ms on that path and 53 with axum, which gives every stream 1 MiB
+from the start. The client's GET of 900 KB is 11% behind reqwest, its POST over TLS 8%.
+
+## Large and streamed answers
+
+Since 1.6.40 the small rest of a large TLS write goes out with it, and small pieces of a streamed
+body that are ready one after the other leave in one write; a piece with nothing ready behind it is
+still written at once. Answers of 16 MiB over 16 connections, one server CPU of a 4-vCPU VM,
+io_uring, over loopback, against the code before and axum 0.8; MB/s, medians of 5 rounds of 1 s
+([`bench/results/downloads/`](../bench/results/downloads/README.md)):
+
+| Protocol | Body | Before | After | axum |
+|---|---|---:|---:|---:|
+| HTTP/2, TLS | from memory | 1,928 | **3,022** | 2,411 |
+| HTTP/2, TLS | from a file | 1,634 | **2,533** | 1,537 |
+| HTTP/2, TLS | streamed, 4 KiB pieces | 628 | **1,747** | 841 |
+| HTTP/1.1 | streamed, 4 KiB pieces | 717 | 2,752 | **2,837** |
+| HTTP/1.1 | streamed, 16 KiB pieces | 2,001 | 2,979 | **3,118** |
+| HTTP/1.1, TLS | streamed, 16 KiB pieces | 1,760 | 2,067 | **2,564** |
+
+**Loss:** streamed bodies over HTTP/1.1 are 3 to 22% behind axum on this machine, the most over one
+connection, and 38 to 51% on an M4 Mac without TLS. Part of it may be that giong copies small pieces
+into one buffer; that was not measured. HTTP/3 was not measured.
+
 ## File I/O
 
 `bench/fs.sh`: 200,000 operations per measurement, eleven rounds, all data in the page cache,
@@ -1224,6 +1285,7 @@ does nothing), and its parsers against the crates they replace:
 | `middleware::RateLimit` | 1,319 instructions and one allocation more per counted request | | |
 | `middleware::Otlp` (feature `otlp`) | 10,946 unsampled, 15,514 sampled | | |
 | `Req::multipart`, 100 MiB upload, parsing only | 4,059 MB/s | multer 3: 1,720 MB/s | **2.36×** ([results](../bench/results/web-multipart/README.md)) |
+| `files::Dir`, a file of 1 KiB / 64 KiB / 4 MiB, one CPU | 125,345 / 52,561 / 1,369 requests/s | tower-http 0.7 `ServeDir` on axum 0.8: 23,372 / 17,232 / 513 | **5.4× / 3.1× / 2.7×** ([results](../bench/results/static-files/README.md)) |
 | `middleware::Jwt`, HS256 / HS512 | 0.91 / 1.17 µs | jsonwebtoken 12 (aws-lc-rs): 1.30 / 1.95 µs | **1.43× / 1.67×** |
 | `middleware::Jwt`, ES384 (giong-tls's own P-384) | 141.4 µs | 175.9 µs | **1.24×** |
 | `middleware::Jwt`, EdDSA / ES256 / RS256 / PS256 (ring) | 38.6 / 54.5 / 21.0 / 21.5 µs | 39.8 / 53.8 / 20.0 / 19.6 µs | 1.03× / 0.99× / 0.95× / 0.91× |
@@ -1299,6 +1361,10 @@ Differences below 2 or 3% are within what the rounds differ by. Where giong is b
   1.3% fewer than giong 1.6.36. macOS runs giong's workers on the slow cores more often than
   Tokio's. With two workers the gap to Tokio is 1 to 2%.
 - **UDP from many clients**: 1 to 4% fewer datagrams.
+- **Large answers over plain HTTP/1.1**, one worker and 8 clients, measured for 1.6.40: 4,714 MB/s
+  against axum's 7,655 when the body is streamed in pieces of 4 KiB, 5,298 against 10,714 in pieces
+  of 16 KiB, and 11,636 against 12,706 from memory. From a file giong is ahead, 14,187 against 6,928
+  ([results](../bench/results/downloads/README.md#macos)).
 - **Sleeps shorter than a millisecond**: a loop that sleeps 200 µs turns 800 times a second,
   on Tokio 1,000. `Builder::precise_timers` (off by default) is there for them.
 

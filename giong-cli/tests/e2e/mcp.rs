@@ -17,6 +17,7 @@ const NOT_TOOLS: &[&str] = &[
     "help",
     "version",
     "new",
+    "add",
     "ai",
     "test",
     // They serve until stopped (giong-gateway's command).
@@ -797,11 +798,11 @@ fn the_tools_go_on_when_giong_is_replaced() {
         cmd
     };
     install();
-    let mut server = run(&["mcp", "--allow-writes"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut server = start_program(
+        run(&["mcp", "--allow-writes"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped()),
+    );
     let mut to = server.stdin.take().unwrap();
     let mut from = BufReader::new(server.stdout.take().unwrap());
     let mut tool = |name: &str, arguments: Value| {

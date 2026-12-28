@@ -43,9 +43,12 @@
 //! A handler is an `async fn(Req<S>) -> Result<Response, Error>`. It reads
 //! the request through [`Req`]: [`param`](Req::param) for path parameters,
 //! [`query_param`](Req::query_param) for the query string, [`Req::json`] for
-//! a JSON body (feature `serde`), [`state`](Req::state) for the router's
+//! a JSON body and `Req::form` for an HTML form (feature `serde`),
+//! [`cookie`](Req::cookie) for a cookie, [`state`](Req::state) for the router's
 //! state. It answers with a [`Response`], or [`json`] for a JSON one, which
-//! serializes a value ([`Response::json`] takes JSON already written). It uses
+//! serializes a value ([`Response::json`] takes JSON already written),
+//! [`Response::redirect`] sends the client elsewhere, and
+//! [`Response::cookie`] sets a cookie. [`files`] answers with files. It uses
 //! `?` on any error: what the client should know becomes an [`Error`] with a
 //! status, a stable code and a detail; anything else becomes a `500` whose
 //! cause goes to the log and never to the client.
@@ -92,7 +95,7 @@
 //!
 //! ## Features
 //!
-//! * `serde`: [`Req::json`], [`Req::query`] and [`json`], through serde and
+//! * `serde`: [`Req::json`], [`Req::form`], [`Req::query`] and [`json`], through serde and
 //!   giong-json.
 //! * `tls`: [`Server::serve_tls`], for HTTPS.
 //! * `tracing`: the `Trace` middleware, a [`tracing`](https://docs.rs/tracing)
@@ -109,6 +112,7 @@
 #[cfg(feature = "serde")]
 mod de;
 mod error;
+pub mod files;
 #[cfg(test)]
 mod fuzz_tests;
 /// Entry points for the fuzz targets in `giong-web/fuzz`, built only for them
@@ -134,7 +138,9 @@ mod router;
 mod routes;
 
 pub use error::Error;
-pub use giong_http::{Body, BodySender, BodyStream, Request, Response, Server};
+pub use giong_http::{
+    Body, BodySender, BodyStream, Request, Response, SameSite, Server, SetCookie,
+};
 #[cfg(feature = "serde")]
 pub use json::json;
 pub use log::{flush as flush_logs, Sink};

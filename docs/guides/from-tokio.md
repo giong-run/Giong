@@ -11,12 +11,12 @@ What changes when a Tokio service moves to giong: the runtime model, the names, 
 
 ## How a task starts, ends and is cancelled
 
-Runtimes that all say `async`/`await` still differ in what a task is promised. The nine choices below are the ones named in "A Design Space Exploration of Async/Await" (Gray, Krishnamurthi and Crichton, OOPSLA 2026, [arXiv 2608.20677](https://arxiv.org/abs/2608.20677)), with the paper's name for each answer in capitals. `giong::spawn` answers every one as `tokio::spawn` does, except that giong never makes a ready `.await` yield; `giong::task::Scope` and `TaskGroup` are where the answers differ, on purpose.
+Runtimes that all say `async`/`await` still differ in what a task is promised. The nine choices below are the ones named in "A Design Space Exploration of Async/Await" (Gray, Krishnamurthi and Crichton, OOPSLA 2026, [arXiv 2608.20677](https://arxiv.org/abs/2608.20677)), with the paper's name for each answer in capitals. `giong::spawn` answers every one as `tokio::spawn` does, except that a ready `.await` on a lock, a semaphore or a `oneshot` never yields; `giong::task::Scope` and `TaskGroup` are where the answers differ, on purpose.
 
 | Choice | `giong::spawn` | `task::Scope` and `TaskGroup` |
 |---|---|---|
 | Eagerness: does calling an `async fn` run it? | LAZY. The call builds a future and runs nothing. `spawn` queues the task: its first poll comes with the worker's next batch of tasks, never inside `spawn`. | The same. A scope's children are polled only while `scope.run(..)` is awaited. |
-| Suspension: does `.await` always yield? | DYNAMIC. An `.await` whose future is ready goes on without yielding, and giong has no budget that forces a yield, as Tokio's cooperative budget does. A loop that never waits holds its worker: call `giong::yield_now().await` in it. | The same. |
+| Suspension: does `.await` always yield? | DYNAMIC. An `.await` whose future is ready goes on without yielding, until the task has used up a budget of 128 for each poll, much as with Tokio's cooperative budget: then the next one that counts yields. What counts are the `mpsc`, `broadcast` and `watch` channels, sleeps that are already over, and I/O that a system call finishes at once. `Mutex`, `RwLock`, `Semaphore`, `Notify`, `oneshot` and futures of your own do not. A loop over those holds its worker: call `giong::yield_now().await` in it. | The same. |
 | Extent: how long may a task live? | INDEFINITE. Until its worker's main future ends, then for `Builder::shutdown_grace`. | DYNAMIC. No child of a `Scope` outlives `run`; no task of a `TaskGroup` outlives the group. |
 | Reference strength: does the runtime keep a task alive? | STRONG. Dropping the `JoinHandle` detaches the task; it keeps running. | The scope or the group owns its tasks. |
 | Destruction: what happens to a task at the end of its extent? | CANCELLED. Tasks still alive when the grace period ends are dropped. | `Scope::run` AWAITS: it returns once the body and every child have finished. A `TaskGroup` that is dropped CANCELS (aborts) what still runs. |
@@ -25,7 +25,7 @@ Runtimes that all say `async`/`await` still differ in what a task is promised. T
 | Direction: which way does cancelling travel? | TOP-DOWN. Dropping a future drops everything it awaits. A task started with `spawn` is not awaited by its spawner, so it is not cancelled with it: `JoinHandle::abort` cancels it. | Top-down through the whole tree: cancelling a scope drops its children, and their scopes with them. |
 | Persistence: does a cancellation last? | Nothing to choose: a dropped future is never polled again. `giong::is_shutting_down()` stays true once set. | The same; `Scope::is_cancelled` stays true. |
 
-What follows for a port: code that relied on Tokio's budget to interleave a busy loop needs a `yield_now`; cleanup belongs in `Drop`, or after a `shutdown_signal` for work that must finish; and work whose parts must all end together belongs in a `Scope`, not in detached tasks.
+What follows for a port: code that relied on Tokio's budget to interleave a busy loop over what giong's does not count (locks, semaphores, `Notify`, `oneshot`) needs a `yield_now`; cleanup belongs in `Drop`, or after a `shutdown_signal` for work that must finish; and work whose parts must all end together belongs in a `Scope`, not in detached tasks.
 
 ## Name for name
 
@@ -68,6 +68,7 @@ What follows for a port: code that relied on Tokio's budget to interleave a busy
 | Locks, semaphores, `watch`, `broadcast` | `tokio::sync` | `giong::sync` |
 | Metrics for Prometheus | prometheus, metrics | `giong::metrics`, giong-web's `middleware::Metrics` and `metrics::route` |
 | File uploads, JWT, rate limits, traces | multer, jsonwebtoken, tower_governor, opentelemetry-otlp | giong-web: `Req::multipart`, `middleware::Jwt` (feature `jwt`), `middleware::RateLimit`, `middleware::Otlp` (feature `otlp`) |
+| HTML forms, cookies, redirects | axum's `Form` and `Redirect`, axum-extra's `CookieJar` | giong-web: `Req::form` (feature `serde`), `Req::cookie` and `Response::cookie(SetCookie::new(..))`, `Response::redirect` |
 
 Crates that need no runtime (serde, rustls) work as they are. WebSocket is giong-http's `websocket` feature. For a protocol giong has no crate for, a crate generic over a Tokio or futures-io stream runs through [giong-compat](../../giong-compat/README.md) (`giong_compat::Compat::new(stream)`), at the cost of a copy per byte. Crates that need the Tokio runtime itself (sqlx, reqwest, tonic's transport, most cloud SDKs) panic on a giong worker with "there is no reactor running".
 

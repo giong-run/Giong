@@ -222,7 +222,9 @@ fn request(rng: &mut Rng) -> Vec<u8> {
         "",
         "a/b",
     ];
-    let (mut method, mut target) = match rng.below(10) {
+    let (mut method, mut target) = match rng.below(12) {
+        10 => (rng.pick(&["POST", "PUT"]), "/form".to_string()),
+        11 => ("GET", "/go".to_string()),
         0 | 1 => ("GET", format!("/users/{}", rng.pick(SLOTS))),
         2 => (
             "GET",
@@ -252,13 +254,14 @@ fn request(rng: &mut Rng) -> Vec<u8> {
         method = rng.pick(METHODS);
     }
     let json_route = target.starts_with("/api/json") || target == "/api/items";
-    if rng.below(3) == 0 {
-        target.push('?');
+    let form = target == "/form";
+    let mut pairs = String::new();
+    if form || rng.below(3) == 0 {
         for i in 0..rng.below(4) {
             if i > 0 {
-                target.push('&');
+                pairs.push('&');
             }
-            target.push_str(rng.pick(&[
+            pairs.push_str(rng.pick(&[
                 "q=caf%C3%A9+au+lait",
                 "q",
                 "q=%zz",
@@ -269,12 +272,16 @@ fn request(rng: &mut Rng) -> Vec<u8> {
                 "sort=up",
                 "exact=true",
                 "exact=1",
+                "exact=on",
                 "n=-7",
                 "n=99999999999",
                 "page=1&page=2",
                 "=",
                 "&&",
             ]));
+        }
+        if !form {
+            target = format!("{target}?{pairs}");
         }
     }
     let mut head = format!("{method} {target} HTTP/1.1\r\nHost: t\r\n");
@@ -301,6 +308,31 @@ fn request(rng: &mut Rng) -> Vec<u8> {
             "Accept-Encoding: br",
         ],
         &[
+            "Cookie: to=/a; echo=1",
+            "Cookie: to=//evil.example/\\ \u{e9}\"; echo=a b",
+            "Cookie: echo=\"q\"; to=",
+            "Cookie: ;=; to; echo=\u{e9}",
+        ],
+        &[
+            "Range: bytes=0-4",
+            "Range: bytes=5-",
+            "Range: bytes=-3",
+            "Range: bytes=18446744073709551615-18446744073709551616",
+            "Range: bytes=0-1,3-",
+        ],
+        &[
+            "If-None-Match: W/\"5-a\"",
+            "If-None-Match: \"x\",, *",
+            "If-Match: \"5-a\", \"",
+            "If-Range: \"5-a\"",
+        ],
+        &[
+            "If-Modified-Since: Sun, 06 Nov 1994 08:49:37 GMT",
+            "If-Unmodified-Since: Sun, 06 Nov 1994 08:49:36 GMT",
+            "If-Range: Sun, 06 Nov 1994 08:49:60 GMT",
+            "If-Modified-Since: Mon, 31 Feb 9999 00:00:00 GMT",
+        ],
+        &[
             "X-Request-Id: abc-123",
             "X-Request-Id: bad id with spaces",
             "X-Request-Id: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
@@ -310,9 +342,12 @@ fn request(rng: &mut Rng) -> Vec<u8> {
         "Content-Type: application/json",
         "Content-Type: application/problem+json; charset=utf-8",
         "Content-Type: text/plain",
+        "Content-Type: application/x-www-form-urlencoded",
     ];
     if json_route && rng.below(5) != 0 {
         head.push_str("Content-Type: application/json\r\n");
+    } else if form && rng.below(5) != 0 {
+        head.push_str("Content-Type: application/x-www-form-urlencoded\r\n");
     } else if rng.below(2) == 0 {
         head.push_str(rng.pick(&content_types));
         head.push_str("\r\n");
@@ -367,7 +402,7 @@ fn the_fuzz_seeds_are_valid_requests() {
         statuses.push(crate::fuzzing::app::check(req).status());
     }
     statuses.sort_unstable();
-    assert_eq!(statuses, [200, 200, 200, 200, 201, 204, 405]);
+    assert_eq!(statuses, [200, 200, 200, 200, 200, 201, 204, 405]);
 }
 
 /// Random tokens, and signed tokens changed at a random byte.

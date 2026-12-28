@@ -34,6 +34,7 @@ giong dev wait --json           # after each edit: returns once the files as the
 curl http://127.0.0.1:8080/health
 giong dev status --json         # is it up, where, and why not (failure: code, cause, compiler's text or last lines, fix); recent_errors: the last panics and 5xx, with route and cause
 giong dev logs --lines 50       # what the service printed
+giong dev restart               # starts the service again without a change to the code
 giong check --json              # compiler, clippy and giong's own checks: run before calling it done
 giong fix                       # applies the fixes that need no judgement
 giong test                      # the tests, on io_uring and on epoll
@@ -50,7 +51,7 @@ What the agent must not do while developing: `cargo run`, `cargo build --release
 claude mcp add giong -- giong mcp
 ```
 
-Every command that only reads is a tool: `check`, `doctor`, `explain`, `routes`, `top`, `dev` for `status`, `wait` and `logs`. Commands that change the project (`fix`, `dev --background`, `dev stop`, ...) are tools only when you start the server with `giong mcp --allow-writes`. Some are never tools, whatever the flag: emptying or removing a database, `clean --all`, reading a secret value, pushing an image, and `test`, which runs the project's own code (run `giong test` in the shell instead).
+Every command that only reads is a tool: `check`, `doctor`, `explain`, `routes`, `top`, `dev` for `status`, `wait` and `logs`. Commands that change the project (`fix`, `dev --background`, `dev stop`, ...) are tools only when you start the server with `giong mcp --allow-writes`. Some are never tools, whatever the flag: emptying or removing a database, `clean --all`, reading a secret value, pushing an image, `dev restart`, `add`, which ends with lines to put into the code by hand, and `test`, which runs the project's own code (run these last three in the shell instead).
 
 The tools take named parameters: `{"code": "GIONG-E5009"}` for `explain`, `{"action": "logs", "lines": 100}` for `dev`, an `action` for `db`, `env`, `record` and `cache`, and each command's flags by name. The older `{"words": [...]}` still works alone.
 

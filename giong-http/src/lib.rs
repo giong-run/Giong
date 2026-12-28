@@ -101,6 +101,7 @@ mod budget;
 mod chunked;
 #[cfg(feature = "client")]
 pub mod client;
+mod cookie;
 mod date;
 #[cfg(test)]
 mod fuzz_tests;
@@ -127,7 +128,6 @@ mod request;
 mod rescue;
 mod response;
 mod server;
-mod shelf;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/support/slow_reader.rs"]
 mod slow_reader;
@@ -138,6 +138,7 @@ mod trailers;
 pub mod websocket;
 
 pub use body::{BodySender, BodyStream, StreamBody};
+pub use cookie::{SameSite, SetCookie};
 #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
 pub use handoff::{handoff_stats, HandoffStats};
 pub use request::{Request, Version};

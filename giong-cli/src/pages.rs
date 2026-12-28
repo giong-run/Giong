@@ -1920,7 +1920,7 @@ A header block within that size whose fields decode to more than `max_head_size`
 "#),
     (1119, r#"# GIONG-E1119: invalid HTTP response
 
-Raised by giong-http's `Response::try_header` and `Response::try_new`, for a response a handler builds that cannot be sent as written. In code: `giong::error::Code::HttpInvalidResponse`.
+Raised by giong-http's `Response::try_header`, `Response::try_new` and `SetCookie::try_new`, for a response a handler builds that cannot be sent as written. In code: `giong::error::Code::HttpInvalidResponse`.
 
 ## What happened
 
@@ -1928,6 +1928,7 @@ One of these:
 
 - A header name is not a token: it is empty, or has a space, a colon or another character a header name cannot have.
 - A header value has a line break or another control character (a tab is allowed). A line break in a value would end the header and start another one of the client's choosing, which is how response splitting works.
+- A cookie's name is not a token, or its value has a space, a `"`, `,`, `;` or `\`, a control character or one that is not ASCII: a `;` would start an attribute of the client's choosing. Or the two are longer than 4,096 bytes, and browsers would drop the cookie without a word.
 - A status is outside `200..=599`. Interim responses (1xx) are sent by the server itself.
 
 The message names the header and where the bad byte is, without repeating the value.
@@ -1935,8 +1936,9 @@ The message names the header and where the bad byte is, without repeating the va
 ## How to fix it
 
 - Check values that come from the request or from outside the program (a redirect target from a query parameter, a file name for `Content-Disposition`, a status from a backend) before putting them in a response, and answer `400 Bad Request` when they are not valid. `try_header` and `try_new` do the check: answer with your own error when they fail.
+- For a cookie, encode the value (base64url, hexadecimal), or better keep the data on the server and send a random id.
 - For a status passed on from another service, map what is outside `200..=599` to `502 Bad Gateway`.
-- `Response::header` and `Response::new` panic on the same input: keep them for names, values and statuses written in the code.
+- `Response::header`, `Response::new` and `SetCookie::new` panic on the same input: keep them for names, values and statuses written in the code.
 
 [All error codes](README.md)
 "#),
@@ -2344,30 +2346,33 @@ The handler asked for a path parameter that the route which matched does not hav
 "#),
     (1207, r#"# GIONG-E1207: unreadable request body
 
-Raised by giong-web's `Req::json` (feature `serde`): answered with `400 Bad Request` for a body that is not valid JSON, and `422 Unprocessable Content` for valid JSON of the wrong shape. In code: `giong::error::Code::WebBadBody`.
+Raised by giong-web's `Req::json` and `Req::form` (feature `serde`): answered with `400 Bad Request` for a body that is not valid JSON, or a form that is not valid percent-encoding, and `422 Unprocessable Content` for one of the wrong shape. In code: `giong::error::Code::WebBadBody`.
 
 ## What happened
 
-The body could not be turned into the type the handler expects. The detail quotes serde_json with the line and column: a syntax error or a body cut short (`400`), or a missing field, an unknown variant, a string where a number belongs (`422`).
+The body could not be turned into the type the handler expects. The detail quotes serde_json with the line and column: a syntax error or a body cut short (`400`), or a missing field, an unknown variant, a string where a number belongs (`422`). For a form it names the field.
 
 ## How to fix it
 
-- For the client: send JSON that matches the API's schema: every required field, each with its type. An empty body is not valid JSON; send `{}` for an object with only optional fields.
-- For the service: make fields that may be absent `Option`, or give them `#[serde(default)]`. Bodies larger than the server's `max_body_size` (1 MiB by default) are refused with `413` before the handler runs.
+- For the client: send JSON that matches the API's schema: every required field, each with its type. An empty body is not valid JSON; send `{}` for an object with only optional fields. In a form, write a `%` as `%25`, a `&` as `%26` and a `+` as `%2B`; each field appears once.
+- For the service: make fields that may be absent `Option`, or give them `#[serde(default)]` (a checkbox that is not checked is not sent at all). A form whose fields may repeat is read as `Vec<(String, String)>`. Bodies larger than the server's `max_body_size` (1 MiB by default) are refused with `413` before the handler runs.
 
 [All error codes](README.md)
 "#),
     (1208, r#"# GIONG-E1208: unsupported Content-Type
 
-Raised by giong-web's `Req::json` (feature `serde`): answered with `415 Unsupported Media Type`. In code: `giong::error::Code::WebUnsupportedMediaType`.
+Raised by giong-web's `Req::json`, `Req::form` (feature `serde`) and `Req::multipart`: answered with `415 Unsupported Media Type`. In code: `giong::error::Code::WebUnsupportedMediaType`.
 
 ## What happened
 
 The handler reads the body as JSON, but the request's `Content-Type` is not a JSON type, or it has none. `application/json`, with or without parameters such as `charset=utf-8`, and `application/*+json` types (such as `application/merge-patch+json`) are accepted.
 
+Likewise `Req::form` takes only `application/x-www-form-urlencoded`, what an HTML form sends, and `Req::multipart` only `multipart/form-data`, what a form with files sends. The detail says which one was expected.
+
 ## How to fix it
 
 - For the client: send `Content-Type: application/json` with a JSON body. Some tools default to `application/x-www-form-urlencoded` (`curl -d`): add `-H 'Content-Type: application/json'`, or use `curl --json`.
+- For an HTML form with a file input: write `<form method="post" enctype="multipart/form-data">` and read it with `Req::multipart`; without the `enctype` the browser sends only the file's name, for `Req::form`.
 
 [All error codes](README.md)
 "#),
@@ -2433,7 +2438,7 @@ A browser asked, with an `OPTIONS` preflight, whether a page from another origin
 "#),
     (1213, r#"# GIONG-E1213: invalid giong-web setting
 
-Raised by giong-web as a panic, when a middleware is built with settings that cannot work: `Cors`, `Compression`, `Timeout`, `RequestId`. The panic points at the line. In code: `giong::error::Code::WebConfig`.
+Raised by giong-web as a panic, when a middleware is built with settings that cannot work: `Cors`, `Compression`, `Timeout`, `RequestId`. The panic points at the line. `files::Dir` raises it as the logged cause of a `500` when its directory cannot be opened. In code: `giong::error::Code::WebConfig`.
 
 ## What happened
 
@@ -2441,6 +2446,7 @@ A setting is out of range or contradicts another, so the middleware could never 
 
 ## How to fix it
 
+- For `files::Dir`: create the directory, or give `Dir::new` the right path. One that is not absolute starts at the directory the program runs in, which for a service is often `/`.
 - Follow the message's fix. For CORS with cookies, list the origins with `allow_origin` instead of `allow_any_origin`.
 - Write origins as the browser sends them: `https://app.example.com`, `http://localhost:5173`.
 
@@ -2615,6 +2621,59 @@ The message names the variable. Depending on which one:
 ## How to fix it
 
 Correct the variable as the OpenTelemetry specification describes it (<https://opentelemetry.io/docs/specs/otel/configuration/sdk-environment-variables/>). giong-web speaks OTLP over HTTP with protobuf only: set `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` or leave it unset, and point the endpoint at the collector's HTTP port (4318 by default).
+
+[All error codes](README.md)
+"#),
+    (1222, r#"# GIONG-E1222: no such file
+
+Raised by giong-web's `files`: answered with `404 Not Found`. In code: `giong::error::Code::WebNoSuchFile`.
+
+## What happened
+
+There is no file to answer with. The client learns no more than that; the error in the request's log line has the cause:
+
+- the file does not exist, or the program may not read it;
+- the path has a `..`, is absolute, or goes through a symbolic link (`GIONG-E0205`), which `files::Dir` refuses wherever it leads;
+- its name, or a directory's on the way, starts with a `.`, such as `.env` or `.git`;
+- it is a directory without an `index.html`, or no regular file.
+
+## How to fix it
+
+- For links: put the files themselves in the directory, or make the path given to `Dir::new` the link; that one is followed.
+- For names that start with a `.`: `Dir::hidden(true)` serves them. Look first at what the directory holds.
+- For a single-page application whose router handles the path: `Dir::fallback("index.html")`.
+
+[All error codes](README.md)
+"#),
+    (1223, r#"# GIONG-E1223: the range is past the end of the file
+
+Raised by giong-web's `files`: answered with `416 Range Not Satisfiable`. In code: `giong::error::Code::WebRangeNotSatisfiable`.
+
+## What happened
+
+The request's `Range` starts at or after the end of the file. `Content-Range: bytes */<length>` in the answer says how long the file is. A download tool gets this when it asks for the rest of a file it already has all of (`curl -C -`), or when the file has become shorter.
+
+## How to fix it
+
+- For the client: compare the length it has with the one in `Content-Range`. The same: the download is complete. Otherwise get the file again without `Range`.
+- Send `If-Range` with the `ETag` of the first answer: if the file has changed, the whole new one comes instead of a part that does not fit.
+
+[All error codes](README.md)
+"#),
+    (1224, r#"# GIONG-E1224: the file has changed
+
+Raised by giong-web's `files`: answered with `412 Precondition Failed`. In code: `giong::error::Code::WebFileChanged`.
+
+## What happened
+
+The request asks for one version of the file, by its `ETag` in `If-Match` or by its date in `If-Unmodified-Since`, and the file is another by now. Download managers that fetch a file in parts send these so that no part comes from another version.
+
+An `ETag` that starts with `W/` never matches in `If-Match`: it is that of an answer the `Compression` middleware compressed, whose bytes are not those of the file.
+
+## How to fix it
+
+- For the client: start again, with the `ETag` a request without these headers gives.
+- If the file did not change: several servers behind one address must have it with the same modification time, since the `ETag` is made of that and the length. Copy files with their times (`rsync -t`, `cp -p`).
 
 [All error codes](README.md)
 "#),
@@ -5198,7 +5257,7 @@ The command line names a command `giong` does not have, a flag the command does 
 "#),
     (5001, r#"# GIONG-E5001: no Cargo project here
 
-Raised by the `giong` command (giong-cli): commands that work on a project (`dev`, `check`, `doctor`, `clean`). In JSON output: `"code": "GIONG-E5001"`.
+Raised by the `giong` command (giong-cli): commands that work on a project (`dev`, `check`, `doctor`, `clean`, `add`). In JSON output: `"code": "GIONG-E5001"`.
 
 ## What happened
 
@@ -5502,6 +5561,7 @@ The command could not reach the giong-mcp server inside the service: the service
 
 - Keep `let _mcp = giong_mcp::start_from_env(&rt.handle());` in `main` (projects from `giong new` have it).
 - Check `GIONG_MCP` and `GIONG_MCP_TOKEN`; under `giong dev` they are set for you.
+- When `.giong` was deleted while `giong dev` runs, as `git clean -fdx` does, the socket went with it: `giong dev restart` starts the service again with a new one.
 
 [All error codes](README.md)
 "#),
@@ -5511,12 +5571,11 @@ Raised by the `giong` command (giong-cli): `giong dev`. In JSON output: `"code":
 
 ## What happened
 
-The project has more files than `giong dev` watches (a build directory or `node_modules` inside the source tree, for example). It watches the first ones and ignores the rest.
+The project has more files than `giong dev` watches (a build directory or `node_modules` inside the source tree, for example). It watches the first ones and every file that the last build read, and ignores the rest: a save of a template or a static file may not be seen.
 
 ## How to fix it
 
 - Keep build output out of the source tree, or list the directories to skip in `.gitignore`: `giong dev` skips what git ignores.
-- Watch only some directories: `giong dev --watch src --watch migrations`.
 
 [All error codes](README.md)
 "#),
@@ -5553,6 +5612,7 @@ It is also this error when the one that runs builds in the [build sandbox](E5089
 ## How to fix it
 
 - Use the one that runs: it rebuilds and restarts on every save. `giong dev status` says where it serves and how its last build went; `giong dev logs` prints the service's output (all of it is in `.giong/dev.log`).
+- To start the service again without a build: `giong dev restart`.
 - To start over, stop it first: `giong dev stop` (or Ctrl-C in its terminal), then `giong dev --background` or `giong dev`. When you asked for something else, the fix names both commands.
 - One `giong dev` serves one binary of a workspace, not two at once. Let it serve the one you work on.
 
@@ -5670,11 +5730,13 @@ Raised by the `giong` command (giong-cli): `giong sandbox check`. In JSON output
 "#),
     (5029, r#"# GIONG-E5029: the build of the files did not serve or fail in time
 
-Raised by the `giong` command (giong-cli): `giong dev wait`. In JSON output: `"code": "GIONG-E5029"`.
+Raised by the `giong` command (giong-cli): `giong dev wait` and `giong dev restart`. In JSON output: `"code": "GIONG-E5029"`.
 
 ## What happened
 
 `giong dev wait` returns once the build of the files as they were when it was run serves, or has failed. Neither happened within `--timeout` (120 seconds by default): the build or the service's start took longer, or files kept changing (a formatter or a generator writing in a loop), so each save started a new build. The message says what `giong dev` was doing when the time ran out.
+
+`giong dev restart` returns once the service that it asked for serves, or has failed. When the time runs out it still starts as soon as it can: `giong dev wait` then waits for it.
 
 ## How to fix it
 
@@ -5716,26 +5778,29 @@ Raised by the `giong` command (giong-cli): `giong new`. In JSON output: `"code":
 "#),
     (5032, r#"# GIONG-E5032: the template does not offer that choice
 
-Raised by the `giong` command (giong-cli): `giong new`. In JSON output: `"code": "GIONG-E5032"`.
+Raised by the `giong` command (giong-cli): `giong new` and `giong add`. In JSON output: `"code": "GIONG-E5032"`.
 
 ## What happened
 
 The template, a store in `--db`, or the combination asked for is not one `giong new` offers: the templates are `web`, `grpc` and `worker`; the stores `postgres`, `mysql` and `redis`. A project takes one SQL database (postgres or mysql, with redis besides it in `web`); the `worker` template takes its jobs from one store and serves nothing, so it has no `--tls`; the `grpc` template has no database example yet. Nothing was written.
 
+`giong add postgres` and `giong add mysql` say it in a project that is on another SQL database: its crate (`rusqlite`, `giong-postgres`, `giong-mysql`) is in `Cargo.toml`, or `DATABASE_URL` in `.env`, the workspace's included, or in its own `.env.example` is the address of another kind. `giong add redis` says it when `REDIS_URL` is the address of something else. Nothing was changed.
+
 ## How to fix it
 
 - Use one of the choices the message names; `giong new --help` lists them.
+- To move a project from SQLite to PostgreSQL, start one beside it with `giong new <name> --db postgres`: it has the same layout. Move your code there and write its SQL and `migrations/` for PostgreSQL. When an old `DATABASE_URL` is all that is left of the other database, take the line out and run `giong add` again. When the line is in a workspace's `.env` and is another member's, put this member's own address in the `.env` beside its `Cargo.toml` instead.
 - For a gRPC service with a database, start from `--template grpc` and add the pool to the service struct by hand, built in each worker as `src/main.rs` of the `web` template does.
 
 [All error codes](README.md)
 "#),
     (5033, r#"# GIONG-E5033: a file of the project could not be written
 
-Raised by the `giong` command (giong-cli): `giong new`, `giong ai init` and `giong upgrade`. In JSON output: `"code": "GIONG-E5033"`.
+Raised by the `giong` command (giong-cli): `giong new`, `giong add`, `giong ai init` and `giong upgrade`. In JSON output: `"code": "GIONG-E5033"`.
 
 ## What happened
 
-A directory or file could not be created: no permission, a full disk, a path that is too long, or a file where a directory has to go. `giong new` removes what it had written, so no half project is left behind; `giong ai init` reports the file and goes on with the others. `giong db reset` says it when the SQLite file cannot be moved aside, and nothing was changed: a program is using it (in WAL mode, or on Windows, as long as it has it open), or there is no room for the copy. The same code names a bug in giong-cli's own templates, which the message then says.
+A directory or file could not be created: no permission, a full disk, a path that is too long, or a file where a directory has to go. `giong new` removes what it had written, so no half project is left behind; `giong add` puts back what it had changed, and names a file that could not be put back; `giong ai init` reports the file and goes on with the others. `giong add` also says it when a file changed while it worked, or when `Cargo.toml` is a link to a file outside the project, which it does not write through. `giong db reset` says it when the SQLite file cannot be moved aside, and nothing was changed: a program is using it (in WAL mode, or on Windows, as long as it has it open), or there is no room for the copy. The same code names a bug in giong-cli's own templates, which the message then says.
 
 ## How to fix it
 
@@ -5762,15 +5827,18 @@ Up to giong 1.4, only the runtime crate (`giong`) built on Windows, so `giong ne
 "#),
     (5035, r#"# GIONG-E5035: --giong-path is not a giong checkout
 
-Raised by the `giong` command (giong-cli): `giong new`. In JSON output: `"code": "GIONG-E5035"`.
+Raised by the `giong` command (giong-cli): `giong new` and `giong add`. In JSON output: `"code": "GIONG-E5035"`.
 
 ## What happened
 
 `--giong-path` makes the new project depend on the giong crates of a checkout by path instead of crates.io (for working on giong itself, and for giong's own CI). The directory given does not exist or is not a checkout of giong: it has no root `Cargo.toml` for the `giong` package with `giong-web/` beside it. Nothing was written.
 
+`giong add` says it in a project that takes giong by path, when the crate to add is not in that checkout, or the path does not say where it is. Nothing was changed.
+
 ## How to fix it
 
 - Give the directory of a clone of https://github.com/giong-run/Giong (the one holding its root `Cargo.toml`).
+- For `giong add`, point the path in `Cargo.toml` at a checkout that has the crate, or add the crate by hand beside the others.
 - Leave the flag out to use the released crates.
 
 [All error codes](README.md)
@@ -5811,11 +5879,11 @@ Raised by the `giong` command (giong-cli): `giong ai init` (also run by `giong n
 "#),
     (5038, r#"# GIONG-E5038: the project uses another giong version than this command
 
-Raised by the `giong` command (giong-cli): `giong ai init`. In JSON output: `"code": "GIONG-E5038"`.
+Raised by the `giong` command (giong-cli): `giong ai init` and `giong add`. In JSON output: `"code": "GIONG-E5038"`.
 
 ## What happened
 
-The project depends on a giong `major.minor` other than the one this `giong` command comes with. The skill and the rules `giong ai init` writes describe the command's release, so an agent may use an API the project's version lacks, or miss one it has. The files were written anyway.
+The project depends on a giong `major.minor` other than the one this `giong` command comes with. The skill and the rules `giong ai init` writes describe the command's release, so an agent may use an API the project's version lacks, or miss one it has. The files were written anyway. `giong add` gives the crate it adds the project's version, and writes files and lines of the command's release, which may not fit an older one.
 
 ## How to fix it
 
@@ -5826,11 +5894,11 @@ The project depends on a giong `major.minor` other than the one this `giong` com
 "#),
     (5039, r#"# GIONG-E5039: the project does not depend on giong
 
-Raised by the `giong` command (giong-cli): `giong ai init` and `giong upgrade`. In JSON output: `"code": "GIONG-E5039"`.
+Raised by the `giong` command (giong-cli): `giong ai init`, `giong add` and `giong upgrade`. In JSON output: `"code": "GIONG-E5039"`.
 
 ## What happened
 
-No package of the workspace has `giong` in its `[dependencies]`, so the rules written for agents may not apply here. The files were written anyway, so a project about to move to giong can have them first.
+No package of the workspace has `giong` in its `[dependencies]`, so the rules written for agents may not apply here. `giong ai init` wrote the files anyway, so a project about to move to giong can have them first; `giong add` changed nothing.
 
 ## How to fix it
 
@@ -6150,7 +6218,7 @@ giong-mcp's `overview` listed a warning other than a stuck worker: workers that 
 "#),
     (5057, r#"# GIONG-E5057: no running service to ask
 
-Raised by the `giong` command (giong-cli): `giong routes`, `giong openapi`, `giong top`, `giong dashboard` and `giong dev wait`. In JSON output: `"code": "GIONG-E5057"`.
+Raised by the `giong` command (giong-cli): `giong routes`, `giong openapi`, `giong top`, `giong dashboard`, `giong dev wait` and `giong dev restart`. In JSON output: `"code": "GIONG-E5057"`.
 
 ## What happened
 
@@ -6158,11 +6226,11 @@ The command reads a running service through its giong-mcp server, and found none
 
 `giong dev` can run and still have no service to ask: its last build failed, or no build serves yet. The message says which, and `giong dev status` shows the errors. Or `GIONG_MCP` is set for the service, in `.env` or where `giong dev` was started: its giong-mcp then listens there, and not on the socket that `giong dev` gives a service and these commands find.
 
-`giong dev wait` waits for the build of `giong dev` and found no `giong dev` running in the project, or it stopped while waiting.
+`giong dev wait` waits for the build of `giong dev` and found no `giong dev` running in the project, or it stopped while waiting. `giong dev restart` has the service of `giong dev` started again, and says the same when there is none.
 
 ## How to fix it
 
-- For `giong dev wait`: start `giong dev --background` in the project, then wait.
+- For `giong dev wait`: start `giong dev --background` in the project, then wait. For `giong dev restart`: start it the same way, which is all there is to do.
 - When `giong dev` runs and its build failed: fix the code and save, run `giong dev wait`, then ask again.
 - When `GIONG_MCP` is set for the service: pass that address with `--mcp`, with the service's `GIONG_MCP_TOKEN`, or take `GIONG_MCP` out of `.env`.
 - Start the service with `giong dev` in the project and run the command from the same project.
@@ -6879,15 +6947,18 @@ giong upgrade asks crates.io for the newest giong release through `cargo info gi
 "#),
     (5098, r#"# GIONG-E5098: a giong dependency is written in a form giong upgrade cannot edit
 
-Raised by the `giong` command (giong-cli): `giong upgrade`. In JSON output: `"code": "GIONG-E5098"`.
+Raised by the `giong` command (giong-cli): `giong upgrade` and `giong add`. In JSON output: `"code": "GIONG-E5098"`.
 
 ## What happened
 
 giong upgrade edits only the version of each giong dependency and leaves every other byte of `Cargo.toml` as it is. It reads dependencies written on one line (`giong = "1.4"`, `giong = { version = "1.4", ... }`), as dotted keys (`giong.version = "1.4"`) and as tables of their own (`[dependencies.giong]`). After editing, it asks cargo for every requirement again; one that still does not allow the new release was written in a form it did not read, or the edited file no longer parses. Nothing was changed: the files were put back as they were.
 
+`giong add` writes the crate of a store beside giong in `[dependencies]`, in the same form, and then asks cargo too. It says this when giong is not in `[dependencies]` (only in a `[target.*]` table, for example), or when cargo does not see the new dependency; nothing was changed either.
+
 ## How to fix it
 
 - Change the version of the dependency reported by hand, or write it in one of the forms above, then `giong upgrade` again.
+- For `giong add`, write the crate into `[dependencies]` by hand, then run it again: it adds the rest.
 - `giong upgrade --dry-run` lists every edit it would make.
 
 [All error codes](README.md)

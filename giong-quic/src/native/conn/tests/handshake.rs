@@ -421,7 +421,7 @@ pub(super) fn made_initial(
         16,
     )
     .unwrap();
-    packet::seal(&mut out, pn_offset, pn, &keys.local).unwrap();
+    packet::seal(&mut out, pn_offset, pn, keys::pair(&keys.local)).unwrap();
     out
 }
 
@@ -686,7 +686,8 @@ fn an_id_below_the_one_in_use_is_retired_when_it_comes_again() {
     }
     // Asked for back once, however often the frame comes.
     assert_eq!(c.retires_due, [0, 1]);
-    assert_eq!(c.remote_cids.keys().collect::<Vec<_>>(), [&2, &3, &4, &5]);
+    let seqs: Vec<_> = c.remote_cids.iter().map(|x| x.0).collect();
+    assert_eq!(seqs, [2, 3, 4, 5]);
     // The ones below 2 wanted back, late: the one in use stays.
     let used = c.remote_cid;
     let late = new_cid_frame(5, 2, &ids[5], &[9; 16]);
