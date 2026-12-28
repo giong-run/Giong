@@ -2705,9 +2705,20 @@ fn a_look_for_few_workflows_reads_no_other() {
 /// What dead workers left of workflows that this worker does not run costs
 /// it next to nothing, however much it is and however often it looks: not
 /// while it takes over what it does run, 64 at a time, and not after that.
+///
+/// It has a server of its own, as `a_backlog_is_read_once` has: each look
+/// would read what was taken over again for as long as another test's
+/// transaction keeps its old rows.
 #[test]
 fn what_others_left_is_not_read_again_and_again() {
+    if !alone("what_others_left_is_not_read_again_and_again") {
+        return;
+    }
     let Some(at) = Pg::new("left") else { return };
+    // An ANALYZE by the server would keep them too.
+    at.sql(&format!(
+        "ALTER TABLE {WORKFLOWS} SET (autovacuum_enabled = false)"
+    ));
     // One with very many, and many with some, before and after the one that
     // had what is taken over.
     const TAKEN: i64 = 640;
