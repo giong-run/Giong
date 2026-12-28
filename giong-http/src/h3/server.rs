@@ -21,9 +21,9 @@ use std::future::{poll_fn, Future};
 use std::pin::{pin, Pin};
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use giong::time::{timeout, turn_clock, Alarm, Rang};
+use giong::time::{sleep_until, timeout, turn_clock, Alarm, Rang};
 use giong::JoinHandle;
 use giong_quic::{Connection, RecvStream, SendStream};
 
@@ -73,10 +73,10 @@ const MAX_PENDING_PRIORITIES: usize = 64;
 /// understand are.
 const MAX_PRIORITY_UPDATE: u64 = 256;
 
-/// The longest the round-trip time makes the first step of a shutdown:
-/// longer than `shutdown_linger` only on a slow path, and never by more
-/// than this.
-const MAX_LINGER_RTT: std::time::Duration = std::time::Duration::from_secs(1);
+/// The longest that a slow path holds up either step of a shutdown: the first
+/// lasts a round trip where that is longer than `shutdown_linger`, the second
+/// as long as the client may take to hear of it ([`hears_within`]).
+const MAX_LINGER_RTT: Duration = Duration::from_secs(1);
 
 /// Why work on a stream stops early.
 enum Stop {
@@ -893,6 +893,9 @@ impl Conn {
 /// those already on their way, sent before the client heard of it, are
 /// still taken for that long (at least a round trip) before the GOAWAY that
 /// names the first one refused, `Conn::next_id`.
+///
+/// The connection is closed once the last response has arrived and the client
+/// has had the time to hear of that GOAWAY.
 async fn finish<H: Handler>(conn: &Rc<Conn>, mut control: SendStream, handler: &Rc<H>) {
     let linger = conn.cfg.shutdown_linger;
     if !linger.is_zero() {
@@ -913,31 +916,61 @@ async fn finish<H: Handler>(conn: &Rc<Conn>, mut control: SendStream, handler: &
     if !goaway(conn, &mut control, conn.next_id.get()).await {
         return;
     }
+    let heard = Instant::now() + hears_within(conn.quic.stats().rtt);
+    let idle = poll_fn(|cx| {
+        if conn.active.get() == 0 {
+            Poll::Ready(())
+        } else {
+            conn.idle.set(Some(cx.waker().clone()));
+            Poll::Pending
+        }
+    });
+    if !refuse_until(conn, idle).await {
+        return;
+    }
+    // Closing drops what is still unsent or unacknowledged: the client gets
+    // the last responses first. Bounded as a write is, for a client that
+    // stops acknowledging. No request is refused meanwhile: a refusal is
+    // acknowledged too, and a client that goes on asking would hold the
+    // shutdown for all of that time.
+    let _ = timeout(conn.cfg.write_timeout, conn.quic.flushed()).await;
+    // And it hears which of its last requests it may send again. Nothing
+    // says when a stream that goes on is acknowledged, so this takes a time
+    // that is long enough.
+    if !refuse_until(conn, sleep_until(heard)).await {
+        return;
+    }
+    if !conn.closed.replace(true) {
+        conn.quic.close(Code::NoError as u32, b"");
+    }
+}
+
+/// Refuses every request that arrives until `over` is done. False when the
+/// connection ended first: a client closes it that has nothing left to ask.
+async fn refuse_until(conn: &Conn, over: impl Future<Output = ()>) -> bool {
+    let mut over = pin!(over);
     loop {
-        let idle = poll_fn(|cx| {
-            if conn.active.get() == 0 {
-                Poll::Ready(())
-            } else {
-                conn.idle.set(Some(cx.waker().clone()));
-                Poll::Pending
-            }
-        });
-        match race(idle, conn.quic.accept_bi()).await {
-            Either::Left(()) => break,
+        match race(over.as_mut(), conn.quic.accept_bi()).await {
+            Either::Left(()) => return true,
             Either::Right(Ok((mut send, mut recv))) => {
                 send.reset(Code::RequestRejected as u32);
                 recv.stop(Code::RequestRejected as u32);
             }
-            Either::Right(Err(_)) => return,
+            Either::Right(Err(_)) => return false,
         }
     }
-    // Closing drops what is still unsent or unacknowledged: the client gets
-    // the last responses first. Bounded as a write is, for a client that
-    // stops acknowledging.
-    let _ = timeout(conn.cfg.write_timeout, conn.quic.flushed()).await;
-    if !conn.closed.replace(true) {
-        conn.quic.close(Code::NoError as u32, b"");
-    }
+}
+
+/// How long a client with the round-trip time `rtt` may take to hear what was
+/// just sent to it, once lost on the way included. The probe that finds the
+/// loss goes out after `rtt`, four times its variation and the 25 ms that an
+/// acknowledgement may wait (RFC 9002, section 6.2.1); quinn-proto sends a
+/// PING and the lost data a round trip later, which is half of one on its way.
+/// The variation is half of `rtt` on a new connection. After a handshake that
+/// took long for its size it stays above that while `rtt` falls, but not above
+/// twice `rtt`: ten round trips are enough for all of it.
+pub(super) fn hears_within(rtt: Duration) -> Duration {
+    (rtt * 10 + Duration::from_millis(50)).min(MAX_LINGER_RTT)
 }
 
 /// Sends GOAWAY with `id` on the control stream. False when the connection

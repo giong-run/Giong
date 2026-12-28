@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::future::Future;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -26,10 +27,14 @@ struct Ends {
 }
 
 fn ends(server: TransportConfig, client: TransportConfig) -> Ends {
-    ends_at(any(), server, client)
+    ends_at(any(), server, client).unwrap()
 }
 
-fn ends_at(at: SocketAddr, server: TransportConfig, client: TransportConfig) -> Ends {
+fn ends_at(
+    at: SocketAddr,
+    server: TransportConfig,
+    client: TransportConfig,
+) -> std::io::Result<Ends> {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let pem = cert.cert.pem();
     let sc = ServerConfig::from_pem(pem.as_bytes(), cert.key_pair.serialize_pem().as_bytes())
@@ -40,15 +45,15 @@ fn ends_at(at: SocketAddr, server: TransportConfig, client: TransportConfig) -> 
         .unwrap()
         .alpn(&[ALPN])
         .transport(client);
-    let server = Endpoint::server(at, sc).unwrap();
+    let server = Endpoint::server(at, sc)?;
     let addr = server.local_addr().unwrap();
-    Ends {
+    Ok(Ends {
         server,
         client: Endpoint::client(any()).unwrap(),
         cfg,
         addr,
         ca: cert.cert.der().clone(),
-    }
+    })
 }
 
 impl Ends {
@@ -1005,6 +1010,26 @@ fn an_address_nobody_has_answered_from_is_not_the_peers() {
     });
 }
 
+/// What `bind` makes of `[::]` at a port that no IPv4 socket has. For port 0
+/// macOS looks only at IPv6 sockets: another test's server on `127.0.0.1`
+/// can have the port it gives, and gets what is sent there (#1316). A port
+/// asked for by number is refused then, there and on Linux; also when
+/// another test took it a moment ago, and then the next one is tried.
+fn on_both<T>(bind: impl Fn(SocketAddr) -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut tries = 0;
+    loop {
+        // Not one of giong's, which io_uring closes a little later.
+        let free = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        tries += 1;
+        match bind(SocketAddr::new("::".parse().unwrap(), port)) {
+            Err(e) if e.kind() == ErrorKind::AddrInUse && tries < 50 => {}
+            done => return done,
+        }
+    }
+}
+
 /// The two address families, through sockets of both: a server at `[::]`
 /// has IPv4 clients too (it sees their addresses mapped into IPv6) and
 /// answers each from the address it wrote to, and a client endpoint at
@@ -1020,20 +1045,14 @@ fn ipv4_and_ipv6_meet_on_sockets_of_both() {
     } else {
         "127.0.0.1"
     };
-    // `[::]` at a port that is free on `v4` as well. For port 0 macOS looks
-    // only at IPv6 sockets: another test's server on `127.0.0.1` can have
-    // the port it gives, and gets what is sent there (#1316). A port asked
-    // for by number it refuses then, and an IPv4 socket gets none that a
-    // socket on `[::]` has.
-    let both = || {
-        let free = giong::net::UdpSocket::bind(SocketAddr::new(v4.parse().unwrap(), 0));
-        let port = free.unwrap().local_addr().unwrap().port();
-        SocketAddr::new("::".parse().unwrap(), port)
-    };
     giong::block_on(async {
-        let Ok(probe) = giong::net::UdpSocket::bind(both()) else {
-            eprintln!("no IPv6 here; skipped");
-            return;
+        let probe = match on_both(giong::net::UdpSocket::bind) {
+            Ok(probe) => probe,
+            Err(e) if e.kind() == ErrorKind::AddrInUse => panic!("{e}"),
+            Err(_) => {
+                eprintln!("no IPv6 here; skipped");
+                return;
+            }
         };
         let to = SocketAddr::new(v4.parse().unwrap(), probe.local_addr().unwrap().port());
         let from = giong::net::UdpSocket::bind("0.0.0.0:0").unwrap();
@@ -1049,16 +1068,13 @@ fn ipv4_and_ipv6_meet_on_sockets_of_both() {
                 continue;
             }
             let what = format!("a client at {client} to {host}");
-            let mut e = ends_at(
-                both(),
-                TransportConfig::default(),
-                TransportConfig::default(),
-            );
-            let from = match client {
-                "::" => both(),
-                _ => SocketAddr::new(client.parse().unwrap(), 0),
-            };
-            e.client = Endpoint::client(from).unwrap();
+            let limits = TransportConfig::default;
+            let mut e = on_both(|at| ends_at(at, limits(), limits())).unwrap();
+            e.client = match client {
+                "::" => on_both(Endpoint::client),
+                _ => Endpoint::client(SocketAddr::new(client.parse().unwrap(), 0)),
+            }
+            .unwrap();
             e.addr = SocketAddr::new(host.parse().unwrap(), e.addr.port());
             let (c, s) = within(10, &what, e.pair()).await;
             assert_eq!(c.remote_addr().ip().to_canonical(), e.addr.ip(), "{what}");

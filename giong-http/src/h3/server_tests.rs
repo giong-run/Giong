@@ -2,7 +2,7 @@
 //! frames by hand (so that it can also write wrong ones) against
 //! `Server::serve_h3` on the same worker.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::net::SocketAddr;
 use std::rc::Rc;
@@ -177,13 +177,23 @@ async fn connect_bare_with(
     server: Server,
     transport: TransportConfig,
 ) -> (Rc<Connection>, Endpoint) {
+    connect_over(server, transport, |server| server).await
+}
+
+/// [`connect_bare_with`] by way of the address that `path` gives for the
+/// server's.
+async fn connect_over(
+    server: Server,
+    transport: TransportConfig,
+    path: impl FnOnce(SocketAddr) -> SocketAddr,
+) -> (Rc<Connection>, Endpoint) {
     let (server_tls, client_tls) = tls();
     let endpoint = Endpoint::server(
         "127.0.0.1:0".parse().unwrap(),
         ServerConfig::new(server_tls).unwrap(),
     )
     .unwrap();
-    let addr: SocketAddr = endpoint.local_addr().unwrap();
+    let addr = path(endpoint.local_addr().unwrap());
     drop(giong::spawn(
         async move { server.serve_h3(endpoint, App).await },
     ));
@@ -193,13 +203,57 @@ async fn connect_bare_with(
     (Rc::new(conn), client)
 }
 
+/// A way to `server` that takes `delay` in each direction and loses as many of
+/// the server's next datagrams as `lose` says.
+fn by_way_of(server: SocketAddr, delay: Duration, lose: Arc<AtomicUsize>) -> SocketAddr {
+    let front = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+    let back = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+    let addr = front.local_addr().unwrap();
+    let client = Arc::new(std::sync::Mutex::new(addr));
+    for to_server in [true, false] {
+        let (from, to) = match to_server {
+            true => (front.clone(), back.clone()),
+            false => (back.clone(), front.clone()),
+        };
+        let (client, lose) = (client.clone(), lose.clone());
+        let (put, take) = std::sync::mpsc::channel::<(Instant, SocketAddr, Vec<u8>)>();
+        std::thread::spawn(move || {
+            for (due, addr, datagram) in take {
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                let _ = to.send_to(&datagram, addr);
+            }
+        });
+        std::thread::spawn(move || {
+            let mut buf = [0; 65_536];
+            while let Ok((n, peer)) = from.recv_from(&mut buf) {
+                let mut seen = client.lock().unwrap();
+                let addr = if to_server {
+                    *seen = peer;
+                    server
+                } else if lose.load(Ordering::Relaxed) > 0 {
+                    lose.fetch_sub(1, Ordering::Relaxed);
+                    continue;
+                } else {
+                    *seen
+                };
+                let _ = put.send((Instant::now() + delay, addr, buf[..n].to_vec()));
+            }
+        });
+    }
+    addr
+}
+
 async fn connect_to(server: Server) -> Client {
     connect_with(server, TransportConfig::default()).await
 }
 
 /// [`connect_to`] with the client's transport settings.
 async fn connect_with(server: Server, transport: TransportConfig) -> Client {
-    let (conn, endpoint) = connect_bare_with(server, transport).await;
+    begin(connect_bare_with(server, transport).await).await
+}
+
+/// Opens the control stream of a client that [`connect_bare`] connected.
+async fn begin((conn, endpoint): (Rc<Connection>, Endpoint)) -> Client {
     let mut control = conn.open_uni().await.unwrap();
     let mut out = vec![0x00];
     Settings::write_frame(&mut out, 1 << 20, 0);
@@ -1207,6 +1261,11 @@ impl ControlStream {
 
     /// The stream ID the next GOAWAY announces.
     async fn goaway(&mut self) -> u64 {
+        self.next_goaway().await.unwrap()
+    }
+
+    /// [`goaway`](Self::goaway), or how the connection ended before it.
+    async fn next_goaway(&mut self) -> io::Result<u64> {
         loop {
             while let Some(rest) = self.bytes.get(self.at..) {
                 let Some((kind, a)) = read_varint(rest) else {
@@ -1221,10 +1280,10 @@ impl ControlStream {
                 self.at += a + b + len as usize;
                 if kind == kind::GOAWAY {
                     assert_eq!(self.bytes[0], 0x00, "the control stream");
-                    return read_varint(payload).expect("a stream ID").0;
+                    return Ok(read_varint(payload).expect("a stream ID").0);
                 }
             }
-            let piece = self.stream.read().await.unwrap().expect("a GOAWAY");
+            let piece = self.stream.read().await?.expect("a GOAWAY");
             self.bytes.extend_from_slice(&piece);
         }
     }
@@ -1259,6 +1318,146 @@ fn shutdown_finishes_accepted_requests_and_rejects_later_ones() {
         let end = closed_after_shutdown(&client).await;
         assert!(end.contains("closed by peer: 256"), "{end}");
     });
+}
+
+/// The GOAWAY is what tells a client which of its requests it may send again
+/// elsewhere: closing the connection at once would drop it unsent.
+#[test]
+fn an_idle_connection_hears_which_requests_were_refused_before_it_is_closed() {
+    for linger in [Duration::ZERO, Duration::from_millis(20)] {
+        run(|| async move {
+            let client = connect_to(Server::new().shutdown_linger(linger)).await;
+            let mut control = ControlStream::accept(&client.conn).await;
+            assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+            giong::handle().shutdown();
+            if !linger.is_zero() {
+                assert_eq!(control.goaway().await, (1 << 62) - 4);
+            }
+            assert_eq!(control.goaway().await, 4);
+            let end = closed_after_shutdown(&client).await;
+            assert!(end.contains("closed by peer: 256"), "{end}");
+        });
+    }
+}
+
+/// What arrives after that GOAWAY is refused as long as the connection is
+/// open, with a request in progress and without one, and a client that does
+/// not stop asking keeps it open no longer than one that does: each refusal is
+/// one more thing it has to acknowledge, and waiting for all of them took as
+/// long as a write may take.
+#[test]
+fn requests_after_the_last_goaway_are_refused_and_do_not_hold_the_shutdown() {
+    for in_progress in [true, false] {
+        run(move || async move {
+            let server = Server::new()
+                .shutdown_linger(Duration::ZERO)
+                .write_timeout(Duration::from_secs(600));
+            // The connection stays open for some 550 ms. Refusals are on their
+            // way all that time, as the client asks without waiting for them.
+            let path = |server| by_way_of(server, Duration::from_millis(25), Arc::default());
+            let client = connect_over(server, TransportConfig::default(), path).await;
+            let client = Rc::new(begin(client).await);
+            assert_eq!(roundtrip(&client, get("/")).await.unwrap().status(), 200);
+            let mut answer = None;
+            if in_progress {
+                let (mut send, recv) = client.conn.open_bi().await.unwrap();
+                send.write_all(&get("/sleep")).await.unwrap();
+                send.finish().unwrap();
+                // The server has it before the shutdown.
+                send.acknowledged().await.unwrap();
+                answer = Some(recv);
+            }
+            giong::handle().shutdown();
+            let (refused, end) = (Rc::new(Cell::new(0)), Rc::new(RefCell::new(None)));
+            let began = Instant::now();
+            while end.borrow().is_none() {
+                assert!(began.elapsed().as_secs() < 60, "refusals hold the shutdown");
+                let (client, refused, end) = (client.clone(), refused.clone(), end.clone());
+                drop(giong::spawn(async move {
+                    match roundtrip(&client, get("/")).await {
+                        Err(e) if text(&e).contains("code 267") => refused.set(refused.get() + 1),
+                        Err(e) => *end.borrow_mut() = Some(text(&e)),
+                        // It was on its way before the shutdown.
+                        Ok(answer) => assert_eq!(answer.status(), 200),
+                    }
+                }));
+                giong::time::sleep(Duration::from_millis(1)).await;
+            }
+            let end = end.take().unwrap();
+            assert!(end.contains("closed by peer: 256"), "{end}");
+            if let Some(mut recv) = answer {
+                let reply = parse(&recv.read_to_end(1 << 20).await.unwrap());
+                assert_eq!((reply.status(), &reply.body[..]), (200, &b"slept"[..]));
+            }
+            assert!(refused.get() > 0);
+        });
+    }
+}
+
+/// A GOAWAY that is lost arrives before the connection is closed also where
+/// the round-trip time still varies as much as it can: after a handshake that
+/// took far longer than the path does (RFC 9002, sections 5.3 and 6.2.1).
+#[test]
+fn a_connection_stays_open_for_as_long_as_a_lost_goaway_takes() {
+    let ms = |ms: f64| Duration::from_secs_f64(ms / 1_000.0);
+    for (path, handshake) in [
+        (0.05, 1.0),
+        (0.1, 20.0),
+        (1.0, 1.0),
+        (1.0, 200.0),
+        (20.0, 60.0),
+    ] {
+        let (mut rtt, mut varies): (f64, f64) = (handshake, handshake / 2.0);
+        for _ in 0..200 {
+            let probe = rtt + f64::max(4.0 * varies, 1.0) + 25.0;
+            let heard = probe + 1.5 * rtt;
+            assert!(
+                ms(heard) <= super::server::hears_within(ms(rtt)),
+                "{path} {handshake} {rtt} {varies}"
+            );
+            varies = 0.75 * varies + 0.25 * (rtt - path).abs();
+            rtt = 0.875 * rtt + 0.125 * path;
+        }
+    }
+    assert_eq!(
+        super::server::hears_within(Duration::from_secs(5)),
+        Duration::from_secs(1)
+    );
+}
+
+/// The same when the datagram with the GOAWAY is lost: the server is still
+/// there to send it again. A machine that stands still for longer than the
+/// server waits hides that, so the best of twenty tries counts.
+#[test]
+fn a_goaway_that_is_lost_is_sent_again_before_the_connection_is_closed() {
+    let heard = Arc::new(AtomicUsize::new(0));
+    for _ in 0..20 {
+        let tells = heard.clone();
+        run(move || async move {
+            let lose = Arc::new(AtomicUsize::new(0));
+            let path = |server| by_way_of(server, Duration::ZERO, lose.clone());
+            let server = Server::new().shutdown_linger(Duration::ZERO);
+            let client = connect_over(server, TransportConfig::default(), path).await;
+            let client = begin(client).await;
+            let mut from_server = ControlStream::accept(&client.conn).await;
+            // Until the server has nothing else to say: its acknowledgements
+            // wait 25 ms at most.
+            giong::time::sleep(Duration::from_millis(100)).await;
+            lose.store(1, Ordering::Relaxed);
+            giong::handle().shutdown();
+            // Only the idle timeout ends the connection if the close was lost.
+            let next = giong::time::timeout(Duration::from_secs(1), from_server.next_goaway());
+            if let Ok(Ok(id)) = next.await {
+                assert_eq!(id, 0);
+                assert_eq!(lose.load(Ordering::Relaxed), 0, "nothing was lost");
+                tells.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        if heard.load(Ordering::Relaxed) > 0 {
+            return;
+        }
+    }
+    panic!("the connection was closed twenty times before the GOAWAY was sent again");
 }
 
 #[test]
@@ -2306,6 +2505,19 @@ fn a_parked_connection_is_told_of_a_shutdown() {
         send.finish().unwrap();
         let reply = parse(&answer.read_to_end(1 << 20).await.unwrap());
         assert_eq!(&reply.body[..], b"0 0");
+        let end = closed_after_shutdown(&client).await;
+        assert!(end.contains("closed by peer: 256"), "{end}");
+    });
+}
+
+/// Also where nothing is left to wait for.
+#[test]
+fn a_parked_connection_hears_which_requests_were_refused_before_it_is_closed() {
+    run_parking(|| async {
+        let client = connect_parked(Server::new().shutdown_linger(Duration::ZERO)).await;
+        let mut control = ControlStream::accept(&client.conn).await;
+        giong::handle().shutdown();
+        assert_eq!(control.goaway().await, 4);
         let end = closed_after_shutdown(&client).await;
         assert!(end.contains("closed by peer: 256"), "{end}");
     });
