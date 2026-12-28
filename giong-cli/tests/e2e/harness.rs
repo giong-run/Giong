@@ -440,16 +440,21 @@ fn run_with_timeout(
 /// put first on `PATH`.
 pub fn fake_tool(dir: &Path, name: &str, unix: &str, windows: &str) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
-    if cfg!(windows) {
+    #[cfg(windows)]
+    let p = {
+        let _ = unix;
         let p = dir.join(format!("{name}.cmd"));
         std::fs::write(&p, format!("@echo off\r\n{windows}\r\n")).unwrap();
         p
-    } else {
+    };
+    #[cfg(unix)]
+    let p = {
+        let _ = windows;
         let p = dir.join(name);
-        #[cfg(unix)]
         write_program(&p, &format!("#!/bin/sh\n{unix}\n"));
         p
-    }
+    };
+    p
 }
 
 /// `PATH` with `dir` first.
