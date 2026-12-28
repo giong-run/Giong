@@ -772,8 +772,7 @@ fn a_change_that_leaves_the_binary_as_it_is_does_not_restart() {
     wait_for("the service to answer", Duration::from_secs(240), || {
         answers(port)
     });
-    let v = status(&dir, port);
-    let first = v["data"]["service_pid"].as_u64().expect("a service pid");
+    let first = Service::of(dir.path());
 
     dir.write("README.md", "# devctl\n\nNotes.\n");
     wait_built(&dir, port, 2);
@@ -781,7 +780,8 @@ fn a_change_that_leaves_the_binary_as_it_is_does_not_restart() {
     std::thread::sleep(Duration::from_millis(1500));
     let v = status(&dir, port);
     assert_eq!(v["data"]["state"], "serving", "{v:#}");
-    assert_eq!(v["data"]["service_pid"].as_u64(), Some(first), "{v:#}");
+    assert_eq!(Service::of(dir.path()), first);
+    assert_eq!(v["data"]["service_pid"].as_u64(), Some(first.pid), "{v:#}");
     assert_eq!(v["data"]["restarts"], 0, "{v:#}");
     assert!(answers(port));
     // Whoever follows the events after a save gets `ready` either way: the
@@ -806,7 +806,7 @@ fn a_change_that_leaves_the_binary_as_it_is_does_not_restart() {
     assert_eq!(ready[0]["kept"], false, "{log}");
     for kept in &ready[1..] {
         assert_eq!(kept["kept"], true, "{log}");
-        assert_eq!(kept["pid"].as_u64(), Some(first), "{log}");
+        assert_eq!(kept["pid"].as_u64(), Some(first.pid), "{log}");
     }
 
     // A file outside the code that the service could read when it starts.
@@ -815,8 +815,7 @@ fn a_change_that_leaves_the_binary_as_it_is_does_not_restart() {
     wait_for("the restart", Duration::from_secs(60), || {
         status(&dir, port)["data"]["restarts"] == 1
     });
-    let v = status(&dir, port);
-    assert_ne!(v["data"]["service_pid"].as_u64(), Some(first), "{v:#}");
+    assert_ne!(Service::of(dir.path()), first);
     assert!(answers(port));
 }
 
@@ -1157,7 +1156,13 @@ fn another_users_giong_dev_runs_and_is_left_alone() {
         std::fs::set_permissions(dir.join(shared), mode).unwrap();
     }
     let exe = dir.join("giong");
-    std::fs::copy(GIONG, &exe).unwrap();
+    // By a program of its own: what another test starts while this one has the
+    // copy open to write it holds it open too, and nobody can run it then.
+    let copied = std::process::Command::new("cp")
+        .arg(GIONG)
+        .arg(&exe)
+        .status();
+    assert!(copied.unwrap().success());
     let run = |words: &[&str]| {
         std::process::Command::new(&exe)
             .args(words)
@@ -3860,12 +3865,19 @@ fn db_in(dir: &TempDir, words: &[&str], code: i32) -> giong_json::Value {
 }
 
 /// What serves once the runner has taken every request made so far.
-fn served_by(dir: &TempDir, port: u16) -> u64 {
+fn served_by(dir: &TempDir, port: u16) -> Service {
     let out = dev(dir, &["wait"], port).run();
     out.report("dev");
     out.expect_code(0);
     assert!(answers(port), "{}", out.dump());
-    status(dir, port)["data"]["service_pid"].as_u64().unwrap()
+    let service = Service::of(dir.path());
+    let v = status(dir, port);
+    assert_eq!(
+        v["data"]["service_pid"].as_u64(),
+        Some(service.pid),
+        "{v:#}"
+    );
+    service
 }
 
 /// The service failed to start for want of its database: `giong db up` or
@@ -3988,7 +4000,7 @@ fn a_service_lets_go_of_its_database_for_a_reset() {
     let v = db_in(&dir, &["reset", "--yes"], 0);
     assert_eq!(v["data"]["restart_asked"], true, "{v:#}");
     let kept = std::fs::read(dir.join(v["data"]["moved"]["to"].as_str().unwrap())).unwrap();
-    assert_eq!(kept, format!("SQLite format 3\0{first}").as_bytes());
+    assert_eq!(kept, format!("SQLite format 3\0{}", first.pid).as_bytes());
     let second = served_by(&dir, port);
     assert_ne!(second, first);
     // What the new service wrote, or the tables of the `sqlite3` shell where

@@ -1904,7 +1904,13 @@ mod tests {
         for port in [one, two] {
             // (All of them are given out on a machine set up that way.)
             assert!(port < given_out_from() || given_out_from() <= PORTS.start);
-            assert!(TcpListener::bind(("127.0.0.1", port)).is_ok(), "{port}");
+            // Refused for a moment when another test starts a program just now:
+            // that has a copy of the listener of `free_port` until its exec.
+            let since = Instant::now();
+            while let Err(e) = TcpListener::bind(("127.0.0.1", port)) {
+                assert!(since.elapsed().as_secs() < 10, "{port}: {e}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 

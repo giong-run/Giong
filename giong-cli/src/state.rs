@@ -124,12 +124,16 @@ pub fn exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
-/// Takes the request that another giong left at `path` for the running `giong
-/// dev`, and says whether there was one. Only a plain file that could be
-/// removed is: anything else of that name (a repository can hold a folder)
-/// stays, and would be a new request at every look.
+/// Whether another giong left a request at `path` for the running `giong dev`:
+/// a plain file. A repository can hold a folder of that name.
+pub fn asked(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+/// Takes the request at `path`, and says whether there was one ([`asked`]).
+/// One that cannot be removed is none: it would be a new one at every look.
 pub fn take(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) && fs::remove_file(path).is_ok()
+    asked(path) && fs::remove_file(path).is_ok()
 }
 
 /// Opens `path` for reading.

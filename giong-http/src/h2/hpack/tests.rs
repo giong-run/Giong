@@ -512,3 +512,136 @@ fn tables_saved_and_loaded_go_on_the_same() {
         (encoder, decoder) = (loaded, decoder_loaded);
     }
 }
+
+thread_local! {
+    /// Entries of the dynamic table that the encoder looked at for a value.
+    pub(super) static LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A connection that lives: each second has a new `date`, and here an `etag`
+/// too. Each field of a response went past all of them.
+#[test]
+fn a_field_costs_the_same_on_a_connection_that_is_old() {
+    let mut encoder = Encoder::new();
+    let mut decoder = Decoder::new(TABLE_SIZE);
+    let mut most = 0;
+    // Enough of them to fill the table: Miri takes long for each.
+    let responses = if cfg!(miri) { 130 } else { 1000 };
+    for response in 0..responses {
+        let second = response / 2;
+        let date = format!("Tue, 01 Dec 2026 {second:06} GMT");
+        let etag = format!("\"{:x}\"", second / 3 * 7919);
+        let length = (1000 + response).to_string();
+        let fields = [
+            ("date", &date[..], Index::Yes),
+            ("content-length", &length[..], Index::No),
+            ("content-type", "application/json", Index::Yes),
+            ("etag", &etag[..], Index::Yes),
+            ("x-served-by", "one", Index::Yes),
+        ];
+        let mut block = Vec::new();
+        encoder.begin(&mut block);
+        LOOKED_AT.set(0);
+        for (name, value, index) in fields {
+            encoder.field(name.as_bytes(), value.as_bytes(), index, &mut block);
+        }
+        most = most.max(LOOKED_AT.get());
+        let want = fields.map(|(name, value, _)| (name.to_string(), value.to_string()));
+        assert_eq!(decode_all(&mut decoder, &block).unwrap(), want);
+        if !cfg!(miri) || response % 32 == 0 {
+            encoder.check();
+        }
+    }
+    encoder.check();
+    assert!(encoder.table.entries.len() > 50, "the table is full");
+    // Five fields: each has up to eight entries of a small table to look at,
+    // and in a large one those few that share its hash.
+    assert!(most <= 40, "{most}");
+}
+
+/// What the encoder finds in a table is what a look at each entry finds,
+/// whatever came into the table and went, with a table of any size.
+#[test]
+fn the_encoder_finds_what_a_look_at_each_entry_finds() {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % below as u64) as usize
+    };
+    let (mut found, mut large) = (0, 0);
+    // Each step looks at every entry, which takes long under Miri.
+    let (tables, steps) = if cfg!(miri) { (2, 60) } else { (100, 400) };
+    for _ in 0..tables {
+        let mut encoder = Encoder::new();
+        let mut decoder = Decoder::new(TABLE_SIZE);
+        // Few values that come again, or many; short ones, or up to 90 bytes.
+        let (values, width) = (random(300) + 1, random(90) + 1);
+        // Same start and end, for some of them the same hash.
+        let mut field = |encoder: &Encoder| {
+            let name = ["", "date", "etag", "x-name", "y-name", "content-type"][random(6)];
+            let value = random(values);
+            let value = match random(3) {
+                0 => value.to_string(),
+                1 => format!("{value:0width$}"),
+                _ => format!("{}{value:04}{}", "v".repeat(width), "w".repeat(8)),
+            };
+            let at = |want: &dyn Fn(&Entry) -> bool| encoder.table.entries.iter().position(want);
+            let (name, value) = (name.as_bytes(), value.as_bytes());
+            let whole = at(&|e| e.name() == name && e.value() == value);
+            let tag = tag(name, static_names(name));
+            assert_eq!(encoder.find(tag, name, value), whole);
+            found += usize::from(whole.is_some());
+            (name.to_vec(), value.to_vec(), random(400))
+        };
+        for _ in 0..steps {
+            let (name, value, what) = field(&encoder);
+            match what {
+                0 => encoder.set_limit([0, 90, 400, 2000][value.len() % 4]),
+                1 | 2 => encoder.set_limit(TABLE_SIZE),
+                3 => {
+                    let mut saved = Vec::new();
+                    encoder.save(&mut saved);
+                    encoder = Encoder::load(&mut &saved[..]);
+                }
+                _ => {}
+            }
+            let index = [Index::Yes, Index::Yes, Index::No, Index::Never][what % 4];
+            let mut block = Vec::new();
+            encoder.begin(&mut block);
+            encoder.field(&name, &value, index, &mut block);
+            let mut fields = Vec::new();
+            let field = |n: &[u8], v: &[u8]| fields.push((n.to_vec(), v.to_vec()));
+            decoder.decode(&block, field).unwrap();
+            assert_eq!(fields, [(name, value)]);
+            large += usize::from(encoder.places.is_some());
+        }
+        encoder.check();
+    }
+    if !cfg!(miri) {
+        assert!(found > 1000 && large > 10_000, "{found} {large}");
+    }
+}
+
+/// Values that differ in a few digits, as those of a counter or a clock do,
+/// do not share a hash, wherever the digits are.
+#[test]
+fn values_that_differ_in_a_few_digits_have_different_hashes() {
+    let step = if cfg!(miri) { 25 } else { 1 };
+    for length in (3..=80).step_by(step) {
+        for at in (0..=length - 3).step_by(step) {
+            // Between the first 64 bytes and the last eight nothing is read.
+            if at + 3 > 64 && at < length - 8 {
+                continue;
+            }
+            let mut hashes: Vec<_> = (0..60)
+                .map(|n| format!("{}{n:03}{}", "a".repeat(at), "z".repeat(length - 3 - at)))
+                .map(|value| Places::hash(33, value.as_bytes()))
+                .collect();
+            hashes.sort_unstable();
+            hashes.dedup();
+            assert!(hashes.len() >= 30, "{length} {at}: {}", hashes.len());
+        }
+    }
+}

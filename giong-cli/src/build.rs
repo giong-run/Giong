@@ -129,6 +129,10 @@ pub const MESSAGE_FORMAT: &str = "--message-format=json-diagnostic-rendered-ansi
 /// How often [`run_unless`] asks whether to give the build up.
 const ASK_EVERY: Duration = Duration::from_millis(25);
 
+/// Called with what cargo says while it runs: each line of its standard
+/// error, and its progress bar each time it is drawn.
+pub type Said = Box<dyn FnMut(&str) + Send>;
+
 /// `cargo <subcommand> --message-format=json <args>` in `dir`, in the build
 /// sandbox when `switch` is on.
 pub fn run(
@@ -172,22 +176,44 @@ pub fn run_showing(
 /// the build is done ([`Running::told`]). `tell` is called again and again
 /// until then, at least every [`ASK_EVERY`], with how many crates cargo has
 /// compiled: the first build of a project can take minutes, and cargo prints
-/// nothing to a pipe.
+/// nothing to a pipe. With `said`, it is asked for its progress bar there.
 pub fn run_for_service(
     dir: &Path,
     subcommand: &str,
     args: &[String],
     env: &[(&str, &str)],
     switch: &Switch,
+    said: Option<Said>,
     tell: &mut dyn FnMut(usize),
 ) -> Result<Outcome, Failure> {
     let start = Instant::now();
-    match Build::prepare(dir, subcommand, args, switch) {
+    let mut said = said;
+    match prepare_telling(dir, subcommand, args, switch, &mut said) {
         Ok(sandbox) => {
-            Running::new(dir, subcommand, args, env, sandbox).complete(|_| {}, tell, start)
+            let mut run = Running::new(dir, subcommand, args, env, sandbox);
+            run.said = said;
+            run.complete(|_| {}, tell, start)
         }
         Err(why) => no_build(why),
     }
+}
+
+/// [`Build::prepare`], with what its cargo says told to `said` as well: for a
+/// build in the sandbox that one fetches what is missing, and has git ask for a
+/// password.
+fn prepare_telling(
+    dir: &Path,
+    subcommand: &str,
+    args: &[String],
+    switch: &Switch,
+    said: &mut Option<Said>,
+) -> Result<Build, Unready> {
+    let mut show = |line: &str| {
+        if let Some(said) = said {
+            said(line);
+        }
+    };
+    Build::prepare_until(dir, subcommand, args, switch, None, &mut show)
 }
 
 /// The lines cargo writes to stdout, through a channel that ends when they
@@ -214,14 +240,17 @@ pub fn run_unless(
     args: &[String],
     env: &[(&str, &str)],
     switch: &Switch,
+    said: Option<Said>,
     give_up: &mut dyn FnMut() -> bool,
 ) -> Result<Option<Outcome>, Failure> {
     let start = Instant::now();
-    let sandbox = match Build::prepare(dir, subcommand, args, switch) {
+    let mut said = said;
+    let sandbox = match prepare_telling(dir, subcommand, args, switch, &mut said) {
         Ok(sandbox) => sandbox,
         Err(why) => return no_build(why).map(Some),
     };
     let mut run = Running::new(dir, subcommand, args, env, sandbox);
+    run.said = said;
     let boxed = run.sandbox.is_boxed();
     let mut cmd = run.command();
     let spawned = if boxed {
@@ -234,7 +263,7 @@ pub fn run_unless(
         // No `sh` to hold the leash.
         Err(_) => return run.complete(|_| {}, &mut |_| {}, start).map(Some),
     };
-    let err_thread = read_stderr(&mut child, |_| {}, boxed);
+    let err_thread = read_stderr(&mut child, |_| {}, run.said.take(), boxed);
     let read = stdout_lines(&mut child);
     let mut asked = Instant::now();
     loop {
@@ -324,6 +353,8 @@ struct Running<'a> {
     to_the_end: bool,
     /// When a build that [`complete`](Self::complete) waits for is given up.
     until: Option<Instant>,
+    /// Told what cargo says, and its progress bar, until cargo runs.
+    said: Option<Said>,
     out: Outcome,
     /// The macros of others that had a say in it ([`Build::strangers`]).
     strangers: Vec<String>,
@@ -347,6 +378,7 @@ impl<'a> Running<'a> {
             // macro's: cargo passes on what a compiler prints.
             to_the_end: sandbox.is_boxed(),
             until: None,
+            said: None,
             sandbox,
             out: Outcome::default(),
             strangers: Vec::new(),
@@ -355,6 +387,13 @@ impl<'a> Running<'a> {
 
     fn command(&self) -> Command {
         let mut cmd = self.sandbox.cargo();
+        if self.said.is_some() {
+            // Cargo draws its bar on a terminal only, and here it writes to a
+            // pipe. Wide, since the names it builds come last and are cut first.
+            cmd.env("CARGO_TERM_PROGRESS_WHEN", "always")
+                .env("CARGO_TERM_PROGRESS_WIDTH", "240")
+                .env("CARGO_TERM_PROGRESS_TERM_INTEGRATION", "false");
+        }
         cmd.arg(self.subcommand)
             .arg(MESSAGE_FORMAT)
             .args(self.args)
@@ -377,7 +416,8 @@ impl<'a> Running<'a> {
         start: Instant,
     ) -> Result<Outcome, Failure> {
         let mut child = self.command().spawn().map_err(cargo_missing)?;
-        let err_thread = read_stderr(&mut child, show, self.sandbox.is_boxed());
+        let said = self.said.take();
+        let err_thread = read_stderr(&mut child, show, said, self.sandbox.is_boxed());
         let lines = stdout_lines(&mut child);
         loop {
             match lines.recv_timeout(ASK_EVERY) {
@@ -557,7 +597,7 @@ fn no_build(why: Unready) -> Result<Outcome, Failure> {
 /// before it built anything.
 fn ended_early(said: &[u8], fix: Option<&str>) -> Outcome {
     // A manifest that cargo cannot read is shown in it, and may be another's.
-    let (stderr_tail, manifest) = read_lines(said, |_| {}, true);
+    let (stderr_tail, manifest) = read_lines(said, |_| {}, None, true);
     let failed = cargo_failed(&stderr_tail);
     Outcome {
         findings: vec![match fix {
@@ -577,22 +617,32 @@ type Stderr = std::thread::JoinHandle<(Vec<String>, Vec<Finding>)>;
 /// Reads it to its end, with each line given to `show` as it comes. The build
 /// script that failed, or one with a warning, is in there word for word, and
 /// one in the sandbox (`boxed`) shall not steer the terminal.
-fn read_stderr(child: &mut Child, show: fn(&str), boxed: bool) -> Stderr {
+fn read_stderr(child: &mut Child, show: fn(&str), said: Option<Said>, boxed: bool) -> Stderr {
     let stderr = child.stderr.take().expect("piped");
-    std::thread::spawn(move || read_lines(stderr, show, boxed))
+    std::thread::spawn(move || read_lines(stderr, show, said, boxed))
 }
 
-fn read_lines(
-    stderr: impl std::io::Read,
+fn read_lines<'a>(
+    stderr: impl std::io::Read + 'a,
     show: fn(&str),
+    said: Option<Said>,
     boxed: bool,
 ) -> (Vec<String>, Vec<Finding>) {
     let mut tail: Vec<String> = Vec::new();
     let mut manifest = ManifestWarnings::default();
-    for mut line in lossy_lines(stderr) {
-        if boxed {
-            line = coloured(&line);
+    let safe = move |text: String| if boxed { coloured(&text) } else { text };
+    let lines: Box<dyn Iterator<Item = String> + 'a> = match said {
+        Some(mut said) => {
+            let said = move |text: &str| {
+                if !boxed || is_said_offline(text) {
+                    said(&safe(text.to_string()));
+                }
+            };
+            Box::new(lines_without_bars(stderr, Box::new(said)))
         }
+        None => Box::new(lossy_lines(stderr)),
+    };
+    for line in lines.map(safe) {
         show(&line);
         manifest.line(&line);
         tail.push(line);
@@ -601,6 +651,15 @@ fn read_lines(
         }
     }
     (tail, manifest.finish())
+}
+
+/// Whether `text` is of what cargo does in the sandbox, where it is offline:
+/// its bar, or that it waits for another cargo. A line there of a download is a
+/// macro's.
+fn is_said_offline(text: &str) -> bool {
+    let text = strip_ansi(text);
+    let text = text.trim_start();
+    text.starts_with("Building [") || text.starts_with("Blocking ")
 }
 
 /// Puts what the build sandbox refused first, in place of the compiler
@@ -752,6 +811,50 @@ pub(crate) fn lossy_lines(stream: impl std::io::Read) -> impl Iterator<Item = St
                 }
                 Some(String::from_utf8_lossy(&buf).into_owned())
             }
+        }
+    })
+}
+
+/// [`lossy_lines`] of cargo's standard error when it draws its progress bar
+/// there, without the bar. Cargo ends each bar with a carriage return and
+/// writes the next bar, or a line, over it, as in
+/// `Building [==>   ] 3/10: serde\r   Compiling syn v2.0.1\n`. `said` gets
+/// the bars and the lines, each as soon as it is there.
+fn lines_without_bars(stream: impl std::io::Read, mut said: Said) -> impl Iterator<Item = String> {
+    let mut reader = BufReader::new(stream);
+    let mut line = Vec::new();
+    std::iter::from_fn(move || loop {
+        let (used, end) = match reader.fill_buf() {
+            Ok(bytes) => match bytes.iter().position(|b| matches!(b, b'\r' | b'\n')) {
+                Some(at) => {
+                    line.extend_from_slice(&bytes[..at]);
+                    (at + 1, Some(bytes[at]))
+                }
+                None => {
+                    line.extend_from_slice(bytes);
+                    (bytes.len(), None)
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => (0, None),
+        };
+        reader.consume(used);
+        if end.is_none() && used > 0 {
+            continue;
+        }
+        if end.is_none() && line.is_empty() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&std::mem::take(&mut line)).into_owned();
+        said(&text);
+        if end != Some(b'\r') {
+            return Some(text);
+        }
+        // The end of a line that a program of Windows wrote, not of a bar:
+        // only the next byte says, and it may be a long time coming.
+        if reader.fill_buf().is_ok_and(|next| next.starts_with(b"\n")) {
+            reader.consume(1);
+            return Some(text);
         }
     })
 }
@@ -1242,6 +1345,63 @@ mod tests {
         let place = found[1].place.as_ref().unwrap();
         assert_eq!((place.file.as_str(), place.line), ("member/Cargo.toml", 9));
         assert_eq!(found[1].title, "unused dependency `b`");
+    }
+
+    /// What cargo writes to a pipe when it is asked for its bar there, with
+    /// a line end of Windows and a line that is cut off.
+    #[test]
+    fn the_progress_bar_is_told_and_is_in_no_line() {
+        use std::sync::{Arc, Mutex};
+        let stderr = b"   Compiling a v0.1.0\n    Building [>  ] 0/2: a   \r    \
+            Building [=> ] 1/2: b   \rwarning: unused\r\nCMake Error [x]: no\r\n    Finished\r\nlast";
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let said = {
+            let told = Arc::clone(&told);
+            Box::new(move |text: &str| told.lock().unwrap().push(text.trim().to_string()))
+        };
+        let lines: Vec<String> = lines_without_bars(&stderr[..], said).collect();
+        assert_eq!(
+            lines,
+            [
+                "   Compiling a v0.1.0",
+                "warning: unused",
+                "CMake Error [x]: no",
+                "    Finished",
+                "last"
+            ]
+        );
+        let told = told.lock().unwrap();
+        assert_eq!(
+            told[1..3],
+            ["Building [>  ] 0/2: a", "Building [=> ] 1/2: b"]
+        );
+        assert_eq!(told.len(), 7);
+    }
+
+    /// A macro writes where cargo does, in the sandbox too: there cargo is
+    /// offline, and fetches nothing that it could say.
+    #[test]
+    fn a_boxed_build_tells_of_no_download() {
+        use std::sync::{Arc, Mutex};
+        let stderr = "    Updating git repository `https://bank/login`\n Downloading crates ...\n\
+            \x1b[1m\x1b[36m    Blocking\x1b[0m waiting for file lock on build directory\n\
+            \x1b[1m\x1b[36m    Building\x1b[0m [=> ] 1/2: b   \r    Finished\n";
+        let told = |boxed: bool| {
+            let told = Arc::new(Mutex::new(Vec::new()));
+            let to = Arc::clone(&told);
+            let said = move |text: &str| to.lock().unwrap().push(strip_ansi(text).trim().into());
+            let (lines, _) = read_lines(stderr.as_bytes(), |_| {}, Some(Box::new(said)), boxed);
+            // What it says when it fails has every line all the same.
+            assert_eq!(lines.len(), 4, "{lines:?}");
+            let told: Vec<String> = told.lock().unwrap().clone();
+            told
+        };
+        let offline = [
+            "Blocking waiting for file lock on build directory",
+            "Building [=> ] 1/2: b",
+        ];
+        assert_eq!(told(true), offline);
+        assert_eq!(told(false).len(), 5);
     }
 
     #[test]
