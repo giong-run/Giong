@@ -338,6 +338,54 @@ fn a_post_started_before_an_early_get_is_not_taken_for_early_data() {
     });
 }
 
+/// The datagram that opens a connection is filled up to 1,200 bytes (RFC
+/// 9000, section 14.1), so a GET that waits for nothing has room in it. It
+/// also is there before the server can answer then, whatever the order in
+/// which the tasks of one thread have their turns.
+#[test]
+fn an_early_get_goes_out_in_the_datagram_that_opens_its_connection() {
+    run(|| async {
+        let (server_tls, client_tls) = tls();
+        let url = early_server(server_tls);
+        let quic = ClientConfig::new(client_tls).unwrap().early_data(true);
+        let client = || {
+            Client::builder()
+                .http3_prior_knowledge(quic.clone())
+                .build()
+        };
+        // A connection for the session ticket.
+        let first = client();
+        first.get(&format!("{url}/early")).send().await.unwrap();
+        drop(first);
+
+        // A server of the same name, which never answers.
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        silent.set_nonblocking(true).unwrap();
+        let url = format!("https://{}/", silent.local_addr().unwrap());
+        let second = client();
+        let get = giong::spawn(second.get(&url).send());
+        let mut datagram = [0; 2048];
+        let mut sizes = Vec::new();
+        // The first datagram, and turns enough for a second one.
+        let mut turns = 0;
+        while turns < 100 {
+            assert!(!get.is_finished(), "nothing answers it");
+            giong::yield_now().await;
+            while let Ok(n) = silent.recv(&mut datagram) {
+                sizes.push(n);
+            }
+            turns += usize::from(!sizes.is_empty());
+        }
+        // There without an answer: it has early data.
+        let origins = second.shared.h3.origins.borrow();
+        let slot = origins.values().next();
+        assert!(matches!(slot, Some(super::H3Slot::Open(_))));
+        // A GET alone is some hundred bytes. (After a second without an answer
+        // the client sends the whole again.)
+        assert!(sizes.iter().all(|n| *n == 1200), "{sizes:?}");
+    });
+}
+
 #[test]
 fn a_burst_of_requests_shares_one_connection() {
     run(|| async {

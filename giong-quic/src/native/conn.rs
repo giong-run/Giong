@@ -1307,6 +1307,13 @@ impl Connection {
         self.early_accepted
     }
 
+    /// Client: whether the server refused the early data. It is gone then,
+    /// with its streams, and their numbers are given out again.
+    pub(crate) fn refused_0rtt(&self) -> bool {
+        let offered = self.early && self.side == Initiator::Client;
+        offered && self.remembered.is_none() && !self.early_accepted
+    }
+
     /// A server connection for a client's first Initial packet, whose
     /// Destination and Source Connection IDs are `client_dcid` and
     /// `client_scid`. `local_cid` is the ID we pick. The Initial itself is

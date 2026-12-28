@@ -44,7 +44,7 @@ use std::io;
 use std::net::SocketAddr;
 
 use bytes::Bytes;
-use engine::{Dir, Engine, Sid};
+use engine::{Current, Dir, Engine, Sid};
 
 mod common;
 mod config;
@@ -78,8 +78,14 @@ pub use rustls;
 /// connections on it. Dropping it refuses new connections, or leaves them
 /// to another open endpoint on its address if there is one; existing ones
 /// carry on until they close.
+///
+/// One task drives the endpoint and all of its connections. Should it end
+/// with a panic, the connections are lost (`GIONG-E3603`), and the endpoint
+/// goes on after a pause of 50 ms: `accept` and `connect` work as before, on
+/// the same socket. The peers of the lost connections are not told: one that
+/// only waits for an answer learns of it when its idle timeout is over.
 pub struct Endpoint {
-    sh: Engine,
+    sh: Current,
 }
 
 impl Endpoint {
@@ -87,7 +93,7 @@ impl Endpoint {
     /// worker (for instance in `Runtime::run`) to use every core.
     pub fn server(addr: SocketAddr, config: ServerConfig) -> io::Result<Self> {
         Ok(Self {
-            sh: Engine::server(addr, &config)?,
+            sh: Engine::bind(addr, Some(&config))?,
         })
     }
 
@@ -97,8 +103,13 @@ impl Endpoint {
     /// set there; not Windows).
     pub fn client(addr: SocketAddr) -> io::Result<Self> {
         Ok(Self {
-            sh: Engine::client(addr)?,
+            sh: Engine::bind(addr, None)?,
         })
+    }
+
+    /// The endpoint that is driven now.
+    fn engine(&self) -> Engine {
+        self.sh.borrow().clone()
     }
 
     /// The next connection whose handshake has completed, or, when the
@@ -109,11 +120,16 @@ impl Endpoint {
     /// completes; one that arrives after it was dropped waits for the next
     /// call.
     pub async fn accept(&self) -> Option<Connection> {
-        let h = self.sh.accept().await?;
-        Some(Connection {
-            sh: self.sh.clone(),
-            h,
-        })
+        loop {
+            let sh = self.engine();
+            if let Some(h) = sh.accept().await {
+                return Some(Connection { sh, h });
+            }
+            // The task that drove it panicked: another drives a new one.
+            if sh.is(&self.sh.borrow()) {
+                return None;
+            }
+        }
     }
 
     /// Connects to `to`, checking its certificate against `server_name`.
@@ -127,11 +143,9 @@ impl Endpoint {
         server_name: &str,
         config: &ClientConfig,
     ) -> io::Result<Connection> {
-        let h = self.sh.connect(config, to, server_name, false).await?;
-        Ok(Connection {
-            sh: self.sh.clone(),
-            h,
-        })
+        let sh = self.engine();
+        let h = sh.connect(config, to, server_name, false).await?;
+        Ok(Connection { sh, h })
     }
 
     /// Connects as [`connect`](Self::connect) does, but returns at once
@@ -154,26 +168,24 @@ impl Endpoint {
         server_name: &str,
         config: &ClientConfig,
     ) -> io::Result<Connection> {
-        let h = self.sh.connect(config, to, server_name, true).await?;
-        Ok(Connection {
-            sh: self.sh.clone(),
-            h,
-        })
+        let sh = self.engine();
+        let h = sh.connect(config, to, server_name, true).await?;
+        Ok(Connection { sh, h })
     }
 
     /// Connections this endpoint still holds: open, closing or draining.
     pub fn connections(&self) -> usize {
-        self.sh.connections()
+        self.sh.borrow().connections()
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.sh.local_addr()
+        self.sh.borrow().local_addr()
     }
 }
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        self.sh.close();
+        self.sh.borrow().close();
     }
 }
 
@@ -347,7 +359,7 @@ impl Endpoint {
     /// own engine.
     #[doc(hidden)]
     pub fn can_park(&self) -> bool {
-        self.sh.can_park()
+        self.sh.borrow().can_park()
     }
 }
 
@@ -385,12 +397,9 @@ impl Parked {
     pub fn unpark(mut self, send: u64, recv: &[u64]) -> (Connection, SendStream, Vec<RecvStream>) {
         let h = std::mem::replace(&mut self.h, PUT_AWAY);
         let ids = recv.iter().copied().chain([send]);
-        let epoch = self.sh.unpark(h, ids);
-        let sid = |id| Sid {
-            id,
-            epoch,
-            early: false,
-        };
+        self.sh.unpark(h, ids);
+        // A server's: only a client has early data that was refused.
+        let sid = |id| Sid { id, early: false };
         let conn = Connection {
             sh: self.sh.clone(),
             h,

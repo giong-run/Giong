@@ -6,6 +6,8 @@ use std::net::SocketAddr;
 
 use giong::error::{Code, Error};
 
+use crate::crypto::PANICKED;
+
 fn raise(code: Code, message: String, fix: String) -> io::Error {
     Error::new(code, message, fix).into()
 }
@@ -15,13 +17,7 @@ pub(crate) fn config(what: impl std::fmt::Display, fix: impl std::fmt::Display) 
 }
 
 pub(crate) fn connect(e: impl std::fmt::Display) -> io::Error {
-    raise(
-        Code::QuicConnect,
-        format!("the QUIC connection could not be set up: {e}"),
-        "check that the server listens on that address over UDP, that its certificate is valid \
-         for the server name, and that both sides offer a common ALPN protocol."
-            .to_string(),
-    )
+    connect_failed(Why::Other, e)
 }
 
 /// The error of a client endpoint bound to `local`, whose socket cannot
@@ -47,21 +43,33 @@ pub(crate) enum Why {
     /// The peer refused the handshake with `handshake_failure` while
     /// `GIONG_TLS_KX=post-quantum-only` offered only post-quantum hybrids.
     NotPostQuantum,
+    /// The endpoint's driver ended with a panic ([`DRIVER_PANICKED`]).
+    DriverPanicked,
+    /// The application's part of the TLS configuration panicked
+    /// ([`PANICKED`]), here or at the peer.
+    TlsPanicked,
+    PeerTlsPanicked,
     Other,
 }
+
+/// What is said of an endpoint whose driver ended with a panic, and of its
+/// connections.
+pub(crate) const DRIVER_PANICKED: &str = "the task that drives the endpoint panicked";
 
 /// The transport error code of the TLS alert `handshake_failure` (40):
 /// CRYPTO_ERROR plus the alert (RFC 9001, section 4.8).
 pub(crate) const HANDSHAKE_FAILURE: u64 = 0x100 + 40;
 
-/// [`Why::NotPostQuantum`] for a connection the peer closed with transport
-/// error `code` in the handshake, under `GIONG_TLS_KX=post-quantum-only`;
-/// `other` otherwise.
-pub(crate) fn refused_by_peer(code: u64, other: Why) -> Why {
+/// Why the peer closed a connection with transport error `code` and `reason`:
+/// [`Why::NotPostQuantum`] for a handshake it refused under
+/// `GIONG_TLS_KX=post-quantum-only`.
+pub(crate) fn refused_by_peer(code: u64, reason: &[u8]) -> Why {
     if code == HANDSHAKE_FAILURE && crate::pq::kx() == crate::pq::Kx::PostQuantumOnly {
         Why::NotPostQuantum
+    } else if reason == PANICKED.as_bytes() {
+        Why::PeerTlsPanicked
     } else {
-        other
+        Why::Other
     }
 }
 
@@ -69,8 +77,12 @@ fn why(e: &quinn_proto::ConnectionError) -> Why {
     match e {
         quinn_proto::ConnectionError::TimedOut => Why::TimedOut,
         quinn_proto::ConnectionError::LocallyClosed => Why::LocallyClosed,
+        quinn_proto::ConnectionError::TransportError(e) if e.reason == DRIVER_PANICKED => {
+            Why::DriverPanicked
+        }
+        quinn_proto::ConnectionError::TransportError(e) if e.reason == PANICKED => Why::TlsPanicked,
         quinn_proto::ConnectionError::ConnectionClosed(c) => {
-            refused_by_peer(u64::from(c.error_code), Why::Other)
+            refused_by_peer(u64::from(c.error_code), &c.reason)
         }
         _ => Why::Other,
     }
@@ -87,11 +99,33 @@ pub(crate) fn connect_lost(e: &quinn_proto::ConnectionError) -> io::Error {
 
 /// The error of a connection that could not be set up because of `e`.
 pub(crate) fn connect_failed(why: Why, e: impl std::fmt::Display) -> io::Error {
-    match why {
-        Why::NotPostQuantum => lost_because(why, e),
-        _ => connect(e),
-    }
+    let fix = match why {
+        Why::NotPostQuantum => return not_post_quantum(e),
+        Why::DriverPanicked => DRIVER_FIX,
+        Why::TlsPanicked => TLS_FIX,
+        Why::PeerTlsPanicked => PEER_TLS_FIX,
+        _ => {
+            "check that the server listens on that address over UDP, that its certificate is \
+             valid for the server name, and that both sides offer a common ALPN protocol."
+        }
+    };
+    raise(
+        Code::QuicConnect,
+        format!("the QUIC connection could not be set up: {e}"),
+        fix.to_string(),
+    )
 }
+
+const DRIVER_FIX: &str = "the endpoint goes on without the connections it had: connect again. The \
+                          panic hook has printed the panic and where it was; that is the fault to \
+                          fix.";
+
+const TLS_FIX: &str = "this program's own code in the rustls configuration panicked (what chooses \
+                       or checks a certificate, logs secrets or keeps sessions). The panic hook \
+                       has printed the panic and where it was; that is the fault to fix.";
+
+const PEER_TLS_FIX: &str = "the peer's own code in its rustls configuration panicked: its output \
+                            says where. The fault is there.";
 
 /// `GIONG-E2016`: the peer refused a ClientHello offering only
 /// post-quantum hybrids with `handshake_failure`, `e`.
@@ -119,6 +153,9 @@ pub(crate) fn lost_because(why: Why, e: impl std::fmt::Display) -> io::Error {
              TransportConfig::idle_timeout."
         }
         Why::LocallyClosed => "this side closed the connection; open a new one.",
+        Why::DriverPanicked => DRIVER_FIX,
+        Why::TlsPanicked => TLS_FIX,
+        Why::PeerTlsPanicked => PEER_TLS_FIX,
         Why::Other => {
             "the connection is gone; open a new one, and see the peer's logs for its reason."
         }

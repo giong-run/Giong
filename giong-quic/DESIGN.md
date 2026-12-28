@@ -75,6 +75,15 @@ win and GSO/GRO either way.
   `CAP_BPF`/`CAP_SYS_ADMIN` to attach and is unavailable in some containers,
   so forwarding stays as the fallback, and Initial packets (whose DCID the
   client picked) keep the address hash.
+- **A panic ends as little as it can.** One task drives an endpoint with all
+  of its connections. What it calls of the application's runs with the panic
+  caught (`engine::quietly`): the code rustls asks (certificates, verifiers,
+  key logs, session stores), wakers, and what goes with a connection. That
+  costs one connection, or one wake-up. After any other panic, one of the
+  engine's own, nobody knows what state the endpoint is in: its connections
+  are lost with an error, and another task drives a new endpoint on the same
+  socket (`engine::start`). The runtime catches that panic, as it does any
+  task's, so it costs nothing while there is none.
 - **Encryption in place.** The native engine writes frames straight into
   the send buffer of a GSO batch, then seals each packet there
   (`native::packet::write_long` + `seal`): no copy between a protocol buffer

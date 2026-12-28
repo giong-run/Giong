@@ -350,6 +350,16 @@ impl Depth {
         }
     }
 
+    /// Another endpoint gets the socket, or nobody. It has the buffer then that
+    /// it had at first, which is what the next one takes for its own, and
+    /// this one no longer counts among the sockets of the address.
+    pub(crate) fn leave(&mut self, sock: &UdpSocket) {
+        let last = std::mem::replace(self, Depth::of(0, Arc::default()));
+        if last.size != last.most {
+            resize(sock, last.most);
+        }
+    }
+
     /// Bytes after which a turn of the driver, and a batch, ends.
     pub(crate) fn at_once(&self) -> usize {
         if self.size < self.most {
@@ -675,6 +685,19 @@ impl Depth {
         (state.phase, state.best) = (Phase::Little, 1);
         drop(state);
         depth
+    }
+
+    /// The socket is to hold `size` from now on.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn holds_less(&mut self, sock: &UdpSocket, size: usize) {
+        self.size = size;
+        resize(sock, size);
+    }
+
+    /// What it holds, and what its own buffer does.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn sizes(&self) -> (usize, usize) {
+        (self.size, self.most)
     }
 
     /// Another socket was stuck.

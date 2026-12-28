@@ -1,5 +1,7 @@
-//! The server's TLS session, with the one check of RFC 9001 that rustls
-//! leaves open: see [`crate::native::hello`].
+//! The TLS sessions quinn-proto runs, with what it and rustls leave open:
+//! the check of a client's transport parameters that RFC 9001 asks of a
+//! server (see [`crate::native::hello`]), and a panic in the application's
+//! part of the TLS configuration, which ends the one connection.
 
 use std::any::Any;
 use std::sync::Arc;
@@ -9,8 +11,9 @@ use quinn_proto::crypto::{
     UnsupportedVersion,
 };
 use quinn_proto::transport_parameters::TransportParameters;
-use quinn_proto::{ConnectionId, Side, TransportError, TransportErrorCode};
+use quinn_proto::{ConnectError, ConnectionId, Side, TransportError, TransportErrorCode};
 
+use crate::engine::quietly;
 use crate::native::hello::{self, Params};
 
 /// QUIC version 1 (RFC 9000). The drafts quinn-proto also speaks carry
@@ -19,6 +22,14 @@ const VERSION_1: u32 = 1;
 
 /// The `missing_extension` alert (RFC 8446, section 6.2).
 const MISSING_EXTENSION: u8 = 109;
+
+/// The `internal_error` alert.
+const INTERNAL_ERROR: u8 = 80;
+
+/// Why a connection ends whose handshake ran into a panic: the message of
+/// the panic is for the operator, who has it from the panic hook, and not
+/// for the peer.
+pub(crate) const PANICKED: &str = "code of the TLS configuration panicked";
 
 /// A server's TLS configuration whose sessions refuse a version 1
 /// ClientHello that has its transport parameters only under the codepoint
@@ -43,18 +54,138 @@ impl<C: crypto::ServerConfig + 'static> crypto::ServerConfig for ServerCrypto<C>
         version: u32,
         params: &TransportParameters,
     ) -> Box<dyn Session> {
-        let inner = self.0.clone().start_session(version, params);
-        if version != VERSION_1 {
-            return inner;
-        }
+        // rustls asks the application here already, whether a client is to
+        // show a certificate.
+        let config = self.0.clone();
+        let made = quietly(|| config.clone().start_session(version, params));
+        let checking = version == VERSION_1 && made.is_some();
+        let inner = made.unwrap_or_else(|| {
+            Box::new(Unmade {
+                config,
+                version,
+                hello: Vec::new(),
+            })
+        });
         Box::new(Checked {
             inner,
-            checking: true,
+            checking,
             held: Vec::new(),
         })
     }
 }
 
+/// Stands for the session of a server that a panic kept from being made:
+/// enough for quinn-proto to take the client's first message and to answer it
+/// with the error of a panic.
+struct Unmade<C> {
+    config: Arc<C>,
+    version: u32,
+    /// The ClientHello as far as it has come.
+    hello: Vec<u8>,
+}
+
+impl<C: crypto::ServerConfig + 'static> Session for Unmade<C> {
+    fn initial_keys(&self, dst_cid: &ConnectionId, _side: Side) -> Keys {
+        self.config
+            .initial_keys(self.version, dst_cid)
+            .unwrap_or_else(|_| unreachable!("the client's packet was opened with these"))
+    }
+
+    fn handshake_data(&self) -> Option<Box<dyn Any>> {
+        None
+    }
+
+    fn peer_identity(&self) -> Option<Box<dyn Any>> {
+        None
+    }
+
+    fn early_crypto(&self) -> Option<(Box<dyn HeaderKey>, Box<dyn PacketKey>)> {
+        None
+    }
+
+    fn early_data_accepted(&self) -> Option<bool> {
+        None
+    }
+
+    fn is_handshaking(&self) -> bool {
+        true
+    }
+
+    /// Fails once the ClientHello is whole, as a session does. A connection
+    /// whose first packet fails is forgotten by quinn-proto at once, which
+    /// would take the packet with the rest of the ClientHello for a new
+    /// client.
+    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
+        self.hello.extend_from_slice(buf);
+        match hello::params(&self.hello) {
+            Params::Incomplete => Ok(false),
+            _ => Err(panicked()),
+        }
+    }
+
+    fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
+        Ok(None)
+    }
+
+    fn write_handshake(&mut self, _buf: &mut Vec<u8>) -> Option<Keys> {
+        None
+    }
+
+    fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn PacketKey>>> {
+        None
+    }
+
+    fn is_valid_retry(&self, _: &ConnectionId, _header: &[u8], _payload: &[u8]) -> bool {
+        false
+    }
+
+    fn export_keying_material(
+        &self,
+        _output: &mut [u8],
+        _label: &[u8],
+        _context: &[u8],
+    ) -> Result<(), ExportKeyingMaterialError> {
+        Err(ExportKeyingMaterialError)
+    }
+}
+
+/// The error a connection ends with when code of the TLS configuration
+/// panicked.
+fn panicked() -> TransportError {
+    TransportError {
+        code: TransportErrorCode::crypto(INTERNAL_ERROR),
+        frame: None,
+        reason: PANICKED.into(),
+    }
+}
+
+/// A client's TLS configuration whose sessions stand a panic.
+pub(crate) struct ClientCrypto<C>(pub(crate) Arc<C>);
+
+impl<C: crypto::ClientConfig + 'static> crypto::ClientConfig for ClientCrypto<C> {
+    /// Runs in the task that connects: a panic here is that task's.
+    fn start_session(
+        self: Arc<Self>,
+        version: u32,
+        server_name: &str,
+        params: &TransportParameters,
+    ) -> Result<Box<dyn Session>, ConnectError> {
+        let inner = self.0.clone().start_session(version, server_name, params)?;
+        Ok(Box::new(Checked {
+            inner,
+            checking: false,
+            held: Vec::new(),
+        }))
+    }
+}
+
+/// A session as quinn-proto calls it, from the driver of its endpoint.
+///
+/// rustls runs the application's code while it reads the peer's messages:
+/// what chooses the certificate and signs with its key, checks the peer's,
+/// logs the secrets and keeps the sessions and tickets. A panic there would
+/// unwind through quinn-proto, out of the driver, and take every connection
+/// of the endpoint along. Caught here, it is a handshake that failed.
 struct Checked {
     inner: Box<dyn Session>,
     /// The ClientHello has not been seen whole yet.
@@ -128,7 +259,9 @@ impl Session for Checked {
         if self.checking {
             self.check(buf)?;
         }
-        self.inner.read_handshake(buf)
+        // A panic leaves the session half way. The error ends the connection:
+        // nothing drives it any more.
+        quietly(|| self.inner.read_handshake(buf)).unwrap_or_else(|| Err(panicked()))
     }
 
     fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
