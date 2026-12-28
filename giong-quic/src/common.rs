@@ -400,9 +400,13 @@ pub(crate) mod slow {
 
     /// What is still in it.
     pub(crate) fn queued(sock: &giong::net::UdpSocket) -> Option<usize> {
-        let left = busy(sock)?.saturating_duration_since(Instant::now());
-        let left = (left.as_nanos() as u64 * RATE / 1_000_000_000) as usize;
+        let left = leaves(busy(sock)?.saturating_duration_since(Instant::now()));
         Some(SAYS.get().unwrap_or(left))
+    }
+
+    /// Bytes that leave it in that time.
+    pub(crate) fn leaves(time: Duration) -> usize {
+        (time.as_nanos() as u64 * RATE / 1_000_000_000) as usize
     }
 
     /// It holds `bytes` from now on.
@@ -684,7 +688,10 @@ mod tests {
     /// time. Nothing is lost on the way, so nothing may count as lost, and
     /// what cannot go yet is not built. The window grows to what the socket
     /// and one turn of the driver hold, and no further: that much is on its
-    /// way at once when something behind the interface becomes narrower.
+    /// way at once when something behind the interface becomes narrower. The
+    /// socket holds what goes out in 4 ms, and more only for a worker that is
+    /// kept from its processor. If that is for long, the client's socket gets
+    /// more at once than it has room for, and the kernel drops the rest.
     #[test]
     #[cfg(feature = "unstable-native-quic")]
     fn a_full_socket_neither_reorders_nor_piles_up() {
@@ -705,15 +712,17 @@ mod tests {
         };
         on_both(|listener, ours, theirs| async move {
             let watch = giong::spawn(async move {
-                let mut most = 0;
+                let (mut most, mut away, ms) = (0, 0, Duration::from_millis(1));
                 while slow::is_on() {
                     most = most.max(match &listener.sh {
                         Engine::Native(sh) => sh.waiting(),
                         Engine::Quinn(sh) => sh.waiting(),
                     });
-                    giong::time::sleep(Duration::from_millis(1)).await;
+                    let at = Instant::now();
+                    giong::time::sleep(ms).await;
+                    away = away.max(slow::leaves(at.elapsed().saturating_sub(ms)));
                 }
-                most
+                (most, away)
             });
             let sent = giong::spawn(async move {
                 give(&theirs, SIZE).await;
@@ -724,14 +733,14 @@ mod tests {
             let holds = slow::held_least();
             slow::socket(None);
             assert!(most > 0, "the socket was never full");
-            let built = watch.await.unwrap();
+            let (built, away) = watch.await.unwrap();
             let window = stats.congestion_window;
-            let good = (stats.lost_packets, stats.congestion_events, most) == (0, 0, 1)
-                && built <= 64
+            let good = (stats.lost_packets, stats.congestion_events) == (0, 0)
                 && (80_000..WINDOW).contains(&window)
                 // What goes out in 4 ms, or a little more.
-                && (holds < 20_000 || cfg!(not(target_os = "linux")));
-            let what = format!("{most} sends and {built} batches waited, {holds}, {stats:?}");
+                && (holds < 20_000 + away || cfg!(not(target_os = "linux")));
+            let good = (good || away > 100_000) && most == 1 && built <= 64;
+            let what = format!("{most} sends, {built} batches, {holds}, {away}, {stats:?}");
             good.then_some(()).ok_or(what)
         });
     }

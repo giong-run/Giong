@@ -1,0 +1,473 @@
+# rates.py, 17 minutes a run, WORKERS=4; one line a phase of 20 s. The same seed is the same phases.
+== version=main engine=native driver=io_uring seed=11
+server_rss_kb=6556
+phase=0 mbit=100 downloads=20 small_n=71 small_ms=57 small_max_ms=169 mb_n=0 mb_max_ms=- connect_max_ms=55 downloads_mbit=94.8 failed=0 hung=0 panics=0
+phase=1 mbit=200 downloads=1 small_n=113 small_ms=7 small_max_ms=8 mb_n=0 mb_max_ms=- connect_max_ms=7 downloads_mbit=189.6 failed=0 hung=0 panics=0
+phase=2 mbit=200 downloads=20 small_n=98 small_ms=22 small_max_ms=96 mb_n=3 mb_max_ms=983 connect_max_ms=30 downloads_mbit=187.8 failed=0 hung=0 panics=0
+phase=3 mbit=200 downloads=1 small_n=111 small_ms=7 small_max_ms=57 mb_n=0 mb_max_ms=- connect_max_ms=7 downloads_mbit=189.3 failed=0 hung=0 panics=0
+phase=4 mbit=100 downloads=3 small_n=82 small_ms=41 small_max_ms=272 mb_n=0 mb_max_ms=- connect_max_ms=41 downloads_mbit=94.7 failed=0 hung=0 panics=0
+phase=5 mbit=5 downloads=0 small_n=74 small_ms=0 small_max_ms=482 mb_n=3 mb_max_ms=3638 connect_max_ms=684 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=6 mbit=100 downloads=20 small_n=76 small_ms=56 small_max_ms=144 mb_n=3 mb_max_ms=3294 connect_max_ms=57 downloads_mbit=93.2 failed=0 hung=0 panics=0
+phase=7 mbit=200 downloads=1 small_n=113 small_ms=7 small_max_ms=16 mb_n=3 mb_max_ms=115 connect_max_ms=8 downloads_mbit=187.4 failed=0 hung=0 panics=0
+phase=8 mbit=5 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=1 downloads_mbit=0.0 failed=0 hung=0 panics=0
+server_rss_kb=18696
+phase=9 mbit=5 downloads=1 small_n=32 small_ms=274 small_max_ms=299 mb_n=0 mb_max_ms=- connect_max_ms=255 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=10 mbit=200 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=1 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=11 mbit=50 downloads=20 small_n=50 small_ms=111 small_max_ms=294 mb_n=3 mb_max_ms=3806 connect_max_ms=1109 downloads_mbit=45.8 failed=0 hung=0 panics=0
+phase=12 mbit=20 downloads=1 small_n=76 small_ms=55 small_max_ms=131 mb_n=3 mb_max_ms=1266 connect_max_ms=123 downloads_mbit=16.9 failed=0 hung=0 panics=0
+phase=13 mbit=50 downloads=20 small_n=53 small_ms=114 small_max_ms=345 mb_n=0 mb_max_ms=- connect_max_ms=115 downloads_mbit=47.4 failed=0 hung=0 panics=0
+phase=14 mbit=5 downloads=20 small_n=9 small_ms=1082 small_max_ms=2672 mb_n=0 mb_max_ms=- connect_max_ms=1058 downloads_mbit=4.3 failed=3 hung=1 panics=0
+phase=15 mbit=50 downloads=20 small_n=49 small_ms=107 small_max_ms=289 mb_n=3 mb_max_ms=6301 connect_max_ms=116 downloads_mbit=45.5 failed=0 hung=0 panics=0
+phase=16 mbit=5 downloads=3 small_n=20 small_ms=512 small_max_ms=572 mb_n=0 mb_max_ms=- connect_max_ms=405 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=17 mbit=20 downloads=3 small_n=52 small_ms=132 small_max_ms=141 mb_n=0 mb_max_ms=- connect_max_ms=130 downloads_mbit=19.0 failed=0 hung=0 panics=0
+server_rss_kb=19368
+phase=18 mbit=5 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=1 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=19 mbit=5 downloads=3 small_n=8 small_ms=749 small_max_ms=1777 mb_n=0 mb_max_ms=- connect_max_ms=4436 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=20 mbit=5 downloads=0 small_n=86 small_ms=0 small_max_ms=332 mb_n=3 mb_max_ms=3118 connect_max_ms=2366 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=21 mbit=5 downloads=1 small_n=34 small_ms=260 small_max_ms=311 mb_n=0 mb_max_ms=- connect_max_ms=256 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=22 mbit=5 downloads=20 small_n=5 small_ms=1063 small_max_ms=5252 mb_n=0 mb_max_ms=- connect_max_ms=1002 downloads_mbit=4.6 failed=0 hung=0 panics=0
+phase=23 mbit=100 downloads=20 small_n=72 small_ms=57 small_max_ms=174 mb_n=0 mb_max_ms=- connect_max_ms=54 downloads_mbit=94.8 failed=0 hung=0 panics=0
+phase=24 mbit=200 downloads=1 small_n=113 small_ms=7 small_max_ms=14 mb_n=3 mb_max_ms=381 connect_max_ms=10 downloads_mbit=187.4 failed=0 hung=0 panics=0
+phase=25 mbit=50 downloads=3 small_n=74 small_ms=56 small_max_ms=345 mb_n=0 mb_max_ms=- connect_max_ms=57 downloads_mbit=47.4 failed=0 hung=0 panics=0
+phase=26 mbit=50 downloads=3 small_n=95 small_ms=27 small_max_ms=31 mb_n=0 mb_max_ms=- connect_max_ms=31 downloads_mbit=47.4 failed=0 hung=0 panics=0
+server_rss_kb=19472
+phase=27 mbit=100 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=28 mbit=20 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=29 mbit=5 downloads=20 small_n=0 small_ms=- small_max_ms=- mb_n=0 mb_max_ms=- connect_max_ms=13252 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=30 mbit=20 downloads=1 small_n=72 small_ms=69 small_max_ms=80 mb_n=0 mb_max_ms=- connect_max_ms=69 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=31 mbit=200 downloads=1 small_n=109 small_ms=7 small_max_ms=109 mb_n=3 mb_max_ms=116 connect_max_ms=10 downloads_mbit=187.5 failed=0 hung=0 panics=0
+phase=32 mbit=20 downloads=20 small_n=25 small_ms=276 small_max_ms=1237 mb_n=3 mb_max_ms=13019 connect_max_ms=1264 downloads_mbit=17.5 failed=0 hung=0 panics=0
+phase=33 mbit=100 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=34 mbit=100 downloads=1 small_n=103 small_ms=14 small_max_ms=99 mb_n=0 mb_max_ms=- connect_max_ms=15 downloads_mbit=94.8 failed=0 hung=0 panics=0
+phase=35 mbit=50 downloads=3 small_n=73 small_ms=54 small_max_ms=362 mb_n=0 mb_max_ms=- connect_max_ms=57 downloads_mbit=47.4 failed=0 hung=0 panics=0
+server_rss_kb=19612
+phase=36 mbit=20 downloads=1 small_n=72 small_ms=69 small_max_ms=78 mb_n=0 mb_max_ms=- connect_max_ms=68 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=37 mbit=200 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=38 mbit=20 downloads=1 small_n=60 small_ms=69 small_max_ms=905 mb_n=0 mb_max_ms=- connect_max_ms=74 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=39 mbit=50 downloads=0 small_n=119 small_ms=0 small_max_ms=33 mb_n=3 mb_max_ms=167 connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=40 mbit=50 downloads=3 small_n=77 small_ms=55 small_max_ms=141 mb_n=0 mb_max_ms=- connect_max_ms=54 downloads_mbit=47.4 failed=0 hung=0 panics=0
+phase=41 mbit=5 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=42 mbit=20 downloads=1 small_n=72 small_ms=69 small_max_ms=77 mb_n=0 mb_max_ms=- connect_max_ms=68 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=43 mbit=200 downloads=3 small_n=96 small_ms=21 small_max_ms=171 mb_n=0 mb_max_ms=- connect_max_ms=20 downloads_mbit=189.6 failed=0 hung=0 panics=0
+phase=44 mbit=200 downloads=20 small_n=88 small_ms=28 small_max_ms=146 mb_n=0 mb_max_ms=- connect_max_ms=30 downloads_mbit=189.7 failed=0 hung=0 panics=0
+server_rss_kb=21240
+phase=45 mbit=200 downloads=20 small_n=81 small_ms=28 small_max_ms=372 mb_n=3 mb_max_ms=1375 connect_max_ms=1029 downloads_mbit=188.1 failed=0 hung=0 panics=0
+phase=46 mbit=20 downloads=20 small_n=26 small_ms=280 small_max_ms=1712 mb_n=0 mb_max_ms=- connect_max_ms=261 downloads_mbit=18.9 failed=0 hung=0 panics=0
+phase=47 mbit=20 downloads=3 small_n=54 small_ms=122 small_max_ms=139 mb_n=0 mb_max_ms=- connect_max_ms=103 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=48 mbit=200 downloads=1 small_n=110 small_ms=7 small_max_ms=48 mb_n=3 mb_max_ms=114 connect_max_ms=9 downloads_mbit=187.4 failed=0 hung=0 panics=0
+phase=49 mbit=20 downloads=1 small_n=68 small_ms=64 small_max_ms=397 mb_n=3 mb_max_ms=2797 connect_max_ms=105 downloads_mbit=17.1 failed=0 hung=0 panics=0
+phase=50 mbit=200 downloads=1 small_n=112 small_ms=7 small_max_ms=84 mb_n=3 mb_max_ms=116 connect_max_ms=9 downloads_mbit=187.3 failed=0 hung=0 panics=0
+connections=427 sent=4209165 lost=36993 panics=0
+== version=this engine=native driver=io_uring seed=11
+server_rss_kb=6488
+phase=0 mbit=100 downloads=20 small_n=111 small_ms=7 small_max_ms=21 mb_n=0 mb_max_ms=- connect_max_ms=39 downloads_mbit=94.9 failed=0 hung=0 panics=0
+phase=1 mbit=200 downloads=1 small_n=117 small_ms=3 small_max_ms=3 mb_n=0 mb_max_ms=- connect_max_ms=3 downloads_mbit=189.7 failed=0 hung=0 panics=0
+phase=2 mbit=200 downloads=20 small_n=113 small_ms=6 small_max_ms=15 mb_n=3 mb_max_ms=131 connect_max_ms=30 downloads_mbit=188.3 failed=0 hung=0 panics=0
+phase=3 mbit=200 downloads=1 small_n=114 small_ms=7 small_max_ms=7 mb_n=0 mb_max_ms=- connect_max_ms=6 downloads_mbit=189.6 failed=0 hung=0 panics=0
+phase=4 mbit=100 downloads=3 small_n=117 small_ms=3 small_max_ms=4 mb_n=0 mb_max_ms=- connect_max_ms=5 downloads_mbit=94.9 failed=0 hung=0 panics=0
+phase=5 mbit=5 downloads=0 small_n=88 small_ms=0 small_max_ms=310 mb_n=3 mb_max_ms=2988 connect_max_ms=332 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=6 mbit=100 downloads=20 small_n=112 small_ms=8 small_max_ms=9 mb_n=3 mb_max_ms=207 connect_max_ms=28 downloads_mbit=93.3 failed=0 hung=0 panics=0
+phase=7 mbit=200 downloads=1 small_n=114 small_ms=6 small_max_ms=8 mb_n=3 mb_max_ms=90 connect_max_ms=11 downloads_mbit=188.1 failed=0 hung=0 panics=0
+phase=8 mbit=5 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+server_rss_kb=14864
+phase=9 mbit=5 downloads=1 small_n=65 small_ms=68 small_max_ms=137 mb_n=0 mb_max_ms=- connect_max_ms=106 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=10 mbit=200 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=1 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=11 mbit=50 downloads=20 small_n=90 small_ms=40 small_max_ms=42 mb_n=3 mb_max_ms=1780 connect_max_ms=56 downloads_mbit=45.8 failed=0 hung=0 panics=0
+phase=12 mbit=20 downloads=1 small_n=74 small_ms=58 small_max_ms=120 mb_n=3 mb_max_ms=986 connect_max_ms=67 downloads_mbit=17.4 failed=0 hung=0 panics=0
+phase=13 mbit=50 downloads=20 small_n=106 small_ms=12 small_max_ms=20 mb_n=0 mb_max_ms=- connect_max_ms=35 downloads_mbit=47.4 failed=0 hung=0 panics=0
+phase=14 mbit=5 downloads=20 small_n=43 small_ms=137 small_max_ms=883 mb_n=1 mb_max_ms=13657 connect_max_ms=1087 downloads_mbit=4.1 failed=2 hung=0 panics=0
+phase=15 mbit=50 downloads=20 small_n=106 small_ms=14 small_max_ms=33 mb_n=3 mb_max_ms=1731 connect_max_ms=40 downloads_mbit=45.8 failed=0 hung=0 panics=0
+phase=16 mbit=5 downloads=3 small_n=26 small_ms=296 small_max_ms=581 mb_n=0 mb_max_ms=- connect_max_ms=574 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=17 mbit=20 downloads=3 small_n=102 small_ms=18 small_max_ms=21 mb_n=0 mb_max_ms=- connect_max_ms=11 downloads_mbit=19.0 failed=0 hung=0 panics=0
+server_rss_kb=29716
+phase=18 mbit=5 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=19 mbit=5 downloads=3 small_n=63 small_ms=68 small_max_ms=417 mb_n=0 mb_max_ms=- connect_max_ms=374 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=20 mbit=5 downloads=0 small_n=93 small_ms=0 small_max_ms=398 mb_n=3 mb_max_ms=3854 connect_max_ms=327 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=21 mbit=5 downloads=1 small_n=93 small_ms=29 small_max_ms=30 mb_n=0 mb_max_ms=- connect_max_ms=20 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=22 mbit=5 downloads=20 small_n=42 small_ms=137 small_max_ms=945 mb_n=0 mb_max_ms=- connect_max_ms=155 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=23 mbit=100 downloads=20 small_n=106 small_ms=8 small_max_ms=35 mb_n=0 mb_max_ms=- connect_max_ms=53 downloads_mbit=95.0 failed=0 hung=0 panics=0
+phase=24 mbit=200 downloads=1 small_n=117 small_ms=3 small_max_ms=5 mb_n=3 mb_max_ms=66 connect_max_ms=5 downloads_mbit=187.9 failed=0 hung=0 panics=0
+phase=25 mbit=50 downloads=3 small_n=117 small_ms=3 small_max_ms=8 mb_n=0 mb_max_ms=- connect_max_ms=4 downloads_mbit=47.4 failed=0 hung=0 panics=0
+phase=26 mbit=50 downloads=3 small_n=109 small_ms=7 small_max_ms=22 mb_n=0 mb_max_ms=- connect_max_ms=24 downloads_mbit=47.4 failed=0 hung=0 panics=0
+server_rss_kb=13232
+phase=27 mbit=100 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=28 mbit=20 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=29 mbit=5 downloads=20 small_n=48 small_ms=99 small_max_ms=1062 mb_n=0 mb_max_ms=- connect_max_ms=485 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=30 mbit=20 downloads=1 small_n=116 small_ms=3 small_max_ms=5 mb_n=0 mb_max_ms=- connect_max_ms=5 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=31 mbit=200 downloads=1 small_n=115 small_ms=5 small_max_ms=11 mb_n=3 mb_max_ms=78 connect_max_ms=10 downloads_mbit=188.0 failed=0 hung=0 panics=0
+phase=32 mbit=20 downloads=20 small_n=89 small_ms=45 small_max_ms=72 mb_n=3 mb_max_ms=8421 connect_max_ms=59 downloads_mbit=17.3 failed=0 hung=0 panics=0
+phase=33 mbit=100 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=34 mbit=100 downloads=1 small_n=116 small_ms=3 small_max_ms=5 mb_n=0 mb_max_ms=- connect_max_ms=5 downloads_mbit=94.8 failed=0 hung=0 panics=0
+phase=35 mbit=50 downloads=3 small_n=114 small_ms=6 small_max_ms=9 mb_n=0 mb_max_ms=- connect_max_ms=7 downloads_mbit=47.4 failed=0 hung=0 panics=0
+server_rss_kb=18324
+phase=36 mbit=20 downloads=1 small_n=115 small_ms=5 small_max_ms=5 mb_n=0 mb_max_ms=- connect_max_ms=5 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=37 mbit=200 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=38 mbit=20 downloads=1 small_n=114 small_ms=5 small_max_ms=5 mb_n=0 mb_max_ms=- connect_max_ms=9 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=39 mbit=50 downloads=0 small_n=119 small_ms=0 small_max_ms=34 mb_n=3 mb_max_ms=166 connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=40 mbit=50 downloads=3 small_n=111 small_ms=8 small_max_ms=22 mb_n=0 mb_max_ms=- connect_max_ms=6 downloads_mbit=47.4 failed=0 hung=0 panics=0
+phase=41 mbit=5 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=42 mbit=20 downloads=1 small_n=85 small_ms=32 small_max_ms=67 mb_n=0 mb_max_ms=- connect_max_ms=60 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=43 mbit=200 downloads=3 small_n=115 small_ms=4 small_max_ms=10 mb_n=0 mb_max_ms=- connect_max_ms=6 downloads_mbit=189.7 failed=0 hung=0 panics=0
+phase=44 mbit=200 downloads=20 small_n=107 small_ms=14 small_max_ms=17 mb_n=0 mb_max_ms=- connect_max_ms=24 downloads_mbit=189.8 failed=0 hung=0 panics=0
+server_rss_kb=20968
+phase=45 mbit=200 downloads=20 small_n=112 small_ms=8 small_max_ms=11 mb_n=3 mb_max_ms=121 connect_max_ms=23 downloads_mbit=188.2 failed=0 hung=0 panics=0
+phase=46 mbit=20 downloads=20 small_n=91 small_ms=36 small_max_ms=57 mb_n=0 mb_max_ms=- connect_max_ms=73 downloads_mbit=18.9 failed=0 hung=0 panics=0
+phase=47 mbit=20 downloads=3 small_n=105 small_ms=14 small_max_ms=17 mb_n=0 mb_max_ms=- connect_max_ms=11 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=48 mbit=200 downloads=1 small_n=116 small_ms=4 small_max_ms=6 mb_n=3 mb_max_ms=70 connect_max_ms=5 downloads_mbit=188.0 failed=0 hung=0 panics=0
+phase=49 mbit=20 downloads=1 small_n=107 small_ms=3 small_max_ms=103 mb_n=3 mb_max_ms=914 connect_max_ms=62 downloads_mbit=17.4 failed=0 hung=0 panics=0
+phase=50 mbit=200 downloads=1 small_n=117 small_ms=3 small_max_ms=6 mb_n=3 mb_max_ms=68 connect_max_ms=5 downloads_mbit=188.0 failed=0 hung=0 panics=0
+connections=428 sent=4140434 lost=10 panics=0
+== version=main engine=quinn driver=io_uring seed=12
+server_rss_kb=6492
+phase=0 mbit=100 downloads=3 small_n=86 small_ms=39 small_max_ms=45 mb_n=3 mb_max_ms=1296 connect_max_ms=44 downloads_mbit=93.1 failed=0 hung=0 panics=0
+phase=1 mbit=200 downloads=3 small_n=100 small_ms=21 small_max_ms=24 mb_n=0 mb_max_ms=- connect_max_ms=19 downloads_mbit=189.5 failed=0 hung=0 panics=0
+phase=2 mbit=100 downloads=0 small_n=120 small_ms=0 small_max_ms=2 mb_n=0 mb_max_ms=- connect_max_ms=1 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=3 mbit=100 downloads=3 small_n=92 small_ms=28 small_max_ms=110 mb_n=3 mb_max_ms=384 connect_max_ms=32 downloads_mbit=92.9 failed=0 hung=0 panics=0
+phase=4 mbit=100 downloads=1 small_n=106 small_ms=14 small_max_ms=30 mb_n=3 mb_max_ms=214 connect_max_ms=15 downloads_mbit=92.7 failed=0 hung=0 panics=0
+phase=5 mbit=5 downloads=1 small_n=32 small_ms=283 small_max_ms=309 mb_n=0 mb_max_ms=- connect_max_ms=242 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=6 mbit=50 downloads=1 small_n=94 small_ms=28 small_max_ms=33 mb_n=0 mb_max_ms=- connect_max_ms=30 downloads_mbit=47.5 failed=0 hung=0 panics=0
+phase=7 mbit=20 downloads=0 small_n=113 small_ms=0 small_max_ms=83 mb_n=3 mb_max_ms=419 connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=8 mbit=20 downloads=0 small_n=114 small_ms=0 small_max_ms=83 mb_n=3 mb_max_ms=420 connect_max_ms=3 downloads_mbit=0.0 failed=0 hung=0 panics=0
+server_rss_kb=14892
+phase=9 mbit=50 downloads=20 small_n=41 small_ms=122 small_max_ms=994 mb_n=0 mb_max_ms=- connect_max_ms=125 downloads_mbit=47.4 failed=0 hung=0 panics=0
+phase=10 mbit=5 downloads=0 small_n=69 small_ms=0 small_max_ms=615 mb_n=3 mb_max_ms=3793 connect_max_ms=330 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=11 mbit=200 downloads=1 small_n=112 small_ms=7 small_max_ms=48 mb_n=0 mb_max_ms=- connect_max_ms=6 downloads_mbit=189.6 failed=0 hung=0 panics=0
+phase=12 mbit=100 downloads=20 small_n=33 small_ms=62 small_max_ms=3461 mb_n=0 mb_max_ms=- connect_max_ms=64 downloads_mbit=94.9 failed=0 hung=0 panics=0
+phase=13 mbit=100 downloads=1 small_n=103 small_ms=14 small_max_ms=102 mb_n=3 mb_max_ms=276 connect_max_ms=16 downloads_mbit=92.8 failed=0 hung=0 panics=0
+phase=14 mbit=50 downloads=1 small_n=92 small_ms=28 small_max_ms=125 mb_n=3 mb_max_ms=462 connect_max_ms=30 downloads_mbit=45.4 failed=0 hung=0 panics=0
+phase=15 mbit=5 downloads=1 small_n=21 small_ms=336 small_max_ms=1042 mb_n=3 mb_max_ms=10884 connect_max_ms=638 downloads_mbit=2.6 failed=0 hung=0 panics=0
+phase=16 mbit=5 downloads=20 small_n=3 small_ms=1234 small_max_ms=3335 mb_n=0 mb_max_ms=- connect_max_ms=10357 downloads_mbit=4.5 failed=0 hung=3 panics=0
+phase=17 mbit=100 downloads=20 small_n=51 small_ms=62 small_max_ms=797 mb_n=0 mb_max_ms=- connect_max_ms=64 downloads_mbit=94.9 failed=0 hung=0 panics=0
+server_rss_kb=18212
+phase=18 mbit=200 downloads=20 small_n=79 small_ms=30 small_max_ms=369 mb_n=3 mb_max_ms=1422 connect_max_ms=1062 downloads_mbit=188.4 failed=0 hung=0 panics=0
+phase=19 mbit=5 downloads=0 small_n=120 small_ms=0 small_max_ms=2 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=20 mbit=50 downloads=3 small_n=66 small_ms=58 small_max_ms=787 mb_n=0 mb_max_ms=- connect_max_ms=58 downloads_mbit=47.5 failed=0 hung=0 panics=0
+phase=21 mbit=100 downloads=3 small_n=94 small_ms=29 small_max_ms=32 mb_n=0 mb_max_ms=- connect_max_ms=30 downloads_mbit=94.9 failed=0 hung=0 panics=0
+phase=22 mbit=50 downloads=1 small_n=90 small_ms=28 small_max_ms=238 mb_n=0 mb_max_ms=- connect_max_ms=28 downloads_mbit=47.5 failed=0 hung=0 panics=0
+phase=23 mbit=50 downloads=3 small_n=58 small_ms=60 small_max_ms=755 mb_n=3 mb_max_ms=1755 connect_max_ms=58 downloads_mbit=45.5 failed=0 hung=0 panics=0
+phase=24 mbit=200 downloads=1 small_n=113 small_ms=7 small_max_ms=8 mb_n=0 mb_max_ms=- connect_max_ms=8 downloads_mbit=189.3 failed=0 hung=0 panics=0
+phase=25 mbit=100 downloads=20 small_n=59 small_ms=62 small_max_ms=828 mb_n=0 mb_max_ms=- connect_max_ms=58 downloads_mbit=94.8 failed=0 hung=0 panics=0
+phase=26 mbit=200 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+server_rss_kb=13720
+phase=27 mbit=100 downloads=0 small_n=120 small_ms=0 small_max_ms=4 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=28 mbit=20 downloads=0 small_n=111 small_ms=0 small_max_ms=331 mb_n=3 mb_max_ms=419 connect_max_ms=3 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=29 mbit=20 downloads=1 small_n=71 small_ms=68 small_max_ms=80 mb_n=0 mb_max_ms=- connect_max_ms=64 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=30 mbit=50 downloads=0 small_n=120 small_ms=0 small_max_ms=2 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=31 mbit=50 downloads=20 small_n=30 small_ms=124 small_max_ms=1332 mb_n=0 mb_max_ms=- connect_max_ms=119 downloads_mbit=47.4 failed=0 hung=0 panics=0
+phase=32 mbit=200 downloads=0 small_n=120 small_ms=0 small_max_ms=8 mb_n=3 mb_max_ms=42 connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=33 mbit=100 downloads=3 small_n=84 small_ms=43 small_max_ms=48 mb_n=0 mb_max_ms=- connect_max_ms=45 downloads_mbit=94.8 failed=0 hung=0 panics=0
+phase=34 mbit=50 downloads=3 small_n=65 small_ms=79 small_max_ms=526 mb_n=0 mb_max_ms=- connect_max_ms=70 downloads_mbit=47.2 failed=0 hung=0 panics=0
+phase=35 mbit=100 downloads=20 small_n=63 small_ms=61 small_max_ms=459 mb_n=0 mb_max_ms=- connect_max_ms=62 downloads_mbit=94.9 failed=0 hung=0 panics=0
+server_rss_kb=14904
+phase=36 mbit=20 downloads=20 small_n=22 small_ms=303 small_max_ms=963 mb_n=3 mb_max_ms=13486 connect_max_ms=1608 downloads_mbit=17.6 failed=0 hung=0 panics=0
+phase=37 mbit=50 downloads=1 small_n=90 small_ms=28 small_max_ms=253 mb_n=0 mb_max_ms=- connect_max_ms=30 downloads_mbit=47.5 failed=0 hung=0 panics=0
+phase=38 mbit=20 downloads=0 small_n=120 small_ms=0 small_max_ms=2 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=39 mbit=50 downloads=1 small_n=94 small_ms=29 small_max_ms=32 mb_n=0 mb_max_ms=- connect_max_ms=30 downloads_mbit=47.5 failed=0 hung=0 panics=0
+phase=40 mbit=5 downloads=0 small_n=120 small_ms=1 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=41 mbit=200 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=42 mbit=200 downloads=1 small_n=112 small_ms=7 small_max_ms=47 mb_n=0 mb_max_ms=- connect_max_ms=7 downloads_mbit=189.6 failed=0 hung=0 panics=0
+phase=43 mbit=50 downloads=3 small_n=79 small_ms=51 small_max_ms=75 mb_n=3 mb_max_ms=1046 connect_max_ms=61 downloads_mbit=45.4 failed=0 hung=0 panics=0
+phase=44 mbit=5 downloads=1 small_n=18 small_ms=367 small_max_ms=3163 mb_n=3 mb_max_ms=12214 connect_max_ms=627 downloads_mbit=2.8 failed=0 hung=0 panics=0
+server_rss_kb=16812
+phase=45 mbit=200 downloads=20 small_n=79 small_ms=31 small_max_ms=255 mb_n=0 mb_max_ms=- connect_max_ms=1251 downloads_mbit=189.9 failed=0 hung=0 panics=0
+phase=46 mbit=50 downloads=3 small_n=77 small_ms=31 small_max_ms=396 mb_n=3 mb_max_ms=461 connect_max_ms=32 downloads_mbit=45.4 failed=0 hung=0 panics=0
+phase=47 mbit=100 downloads=1 small_n=104 small_ms=14 small_max_ms=163 mb_n=0 mb_max_ms=- connect_max_ms=14 downloads_mbit=94.9 failed=0 hung=0 panics=0
+phase=48 mbit=50 downloads=0 small_n=120 small_ms=0 small_max_ms=3 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=49 mbit=50 downloads=20 small_n=42 small_ms=121 small_max_ms=1307 mb_n=3 mb_max_ms=6545 connect_max_ms=1249 downloads_mbit=45.8 failed=0 hung=0 panics=0
+phase=50 mbit=20 downloads=3 small_n=47 small_ms=150 small_max_ms=238 mb_n=3 mb_max_ms=6374 connect_max_ms=1247 downloads_mbit=17.2 failed=0 hung=0 panics=0
+connections=379 sent=3864045 lost=36237 panics=0
+== version=this engine=quinn driver=io_uring seed=12
+server_rss_kb=6552
+phase=0 mbit=100 downloads=3 small_n=109 small_ms=8 small_max_ms=20 mb_n=3 mb_max_ms=242 connect_max_ms=15 downloads_mbit=93.4 failed=0 hung=0 panics=0
+phase=1 mbit=200 downloads=3 small_n=114 small_ms=4 small_max_ms=11 mb_n=0 mb_max_ms=- connect_max_ms=7 downloads_mbit=189.9 failed=0 hung=0 panics=0
+phase=2 mbit=100 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=1 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=3 mbit=100 downloads=3 small_n=114 small_ms=6 small_max_ms=12 mb_n=3 mb_max_ms=173 connect_max_ms=10 downloads_mbit=93.4 failed=0 hung=0 panics=0
+phase=4 mbit=100 downloads=1 small_n=116 small_ms=4 small_max_ms=18 mb_n=3 mb_max_ms=126 connect_max_ms=6 downloads_mbit=93.4 failed=0 hung=0 panics=0
+phase=5 mbit=5 downloads=1 small_n=70 small_ms=72 small_max_ms=80 mb_n=0 mb_max_ms=- connect_max_ms=70 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=6 mbit=50 downloads=1 small_n=92 small_ms=32 small_max_ms=42 mb_n=0 mb_max_ms=- connect_max_ms=21 downloads_mbit=47.5 failed=0 hung=0 panics=0
+phase=7 mbit=20 downloads=0 small_n=116 small_ms=0 small_max_ms=70 mb_n=3 mb_max_ms=420 connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=8 mbit=20 downloads=0 small_n=115 small_ms=0 small_max_ms=93 mb_n=3 mb_max_ms=419 connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+server_rss_kb=17032
+phase=9 mbit=50 downloads=20 small_n=102 small_ms=16 small_max_ms=37 mb_n=0 mb_max_ms=- connect_max_ms=37 downloads_mbit=47.4 failed=0 hung=0 panics=0
+phase=10 mbit=5 downloads=0 small_n=85 small_ms=0 small_max_ms=535 mb_n=3 mb_max_ms=2998 connect_max_ms=84 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=11 mbit=200 downloads=1 small_n=117 small_ms=3 small_max_ms=5 mb_n=0 mb_max_ms=- connect_max_ms=4 downloads_mbit=189.8 failed=0 hung=0 panics=0
+phase=12 mbit=100 downloads=20 small_n=108 small_ms=6 small_max_ms=19 mb_n=0 mb_max_ms=- connect_max_ms=28 downloads_mbit=94.9 failed=0 hung=0 panics=0
+phase=13 mbit=100 downloads=1 small_n=115 small_ms=4 small_max_ms=30 mb_n=3 mb_max_ms=185 connect_max_ms=16 downloads_mbit=93.4 failed=0 hung=0 panics=0
+phase=14 mbit=50 downloads=1 small_n=100 small_ms=19 small_max_ms=52 mb_n=3 mb_max_ms=381 connect_max_ms=29 downloads_mbit=45.9 failed=0 hung=0 panics=0
+phase=15 mbit=5 downloads=1 small_n=42 small_ms=115 small_max_ms=568 mb_n=3 mb_max_ms=4232 connect_max_ms=523 downloads_mbit=3.1 failed=0 hung=0 panics=0
+phase=16 mbit=5 downloads=20 small_n=43 small_ms=167 small_max_ms=266 mb_n=1 mb_max_ms=13450 connect_max_ms=508 downloads_mbit=4.1 failed=2 hung=0 panics=0
+phase=17 mbit=100 downloads=20 small_n=109 small_ms=8 small_max_ms=21 mb_n=0 mb_max_ms=- connect_max_ms=29 downloads_mbit=94.8 failed=0 hung=0 panics=0
+server_rss_kb=11960
+phase=18 mbit=200 downloads=20 small_n=106 small_ms=15 small_max_ms=19 mb_n=3 mb_max_ms=198 connect_max_ms=18 downloads_mbit=188.3 failed=0 hung=0 panics=0
+phase=19 mbit=5 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=20 mbit=50 downloads=3 small_n=112 small_ms=5 small_max_ms=13 mb_n=0 mb_max_ms=- connect_max_ms=14 downloads_mbit=47.5 failed=0 hung=0 panics=0
+phase=21 mbit=100 downloads=3 small_n=102 small_ms=18 small_max_ms=21 mb_n=0 mb_max_ms=- connect_max_ms=20 downloads_mbit=94.8 failed=0 hung=0 panics=0
+phase=22 mbit=50 downloads=1 small_n=96 small_ms=26 small_max_ms=31 mb_n=0 mb_max_ms=- connect_max_ms=31 downloads_mbit=47.5 failed=0 hung=0 panics=0
+phase=23 mbit=50 downloads=3 small_n=101 small_ms=12 small_max_ms=36 mb_n=3 mb_max_ms=299 connect_max_ms=11 downloads_mbit=45.8 failed=0 hung=0 panics=0
+phase=24 mbit=200 downloads=1 small_n=116 small_ms=3 small_max_ms=7 mb_n=0 mb_max_ms=- connect_max_ms=5 downloads_mbit=189.6 failed=0 hung=0 panics=0
+phase=25 mbit=100 downloads=20 small_n=96 small_ms=30 small_max_ms=44 mb_n=0 mb_max_ms=- connect_max_ms=28 downloads_mbit=94.7 failed=0 hung=0 panics=0
+phase=26 mbit=200 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+server_rss_kb=16192
+phase=27 mbit=100 downloads=0 small_n=120 small_ms=0 small_max_ms=2 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=28 mbit=20 downloads=0 small_n=116 small_ms=0 small_max_ms=61 mb_n=3 mb_max_ms=420 connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=29 mbit=20 downloads=1 small_n=110 small_ms=5 small_max_ms=79 mb_n=0 mb_max_ms=- connect_max_ms=15 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=30 mbit=50 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=1 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=31 mbit=50 downloads=20 small_n=94 small_ms=37 small_max_ms=41 mb_n=0 mb_max_ms=- connect_max_ms=40 downloads_mbit=47.4 failed=0 hung=0 panics=0
+phase=32 mbit=200 downloads=0 small_n=120 small_ms=0 small_max_ms=8 mb_n=3 mb_max_ms=42 connect_max_ms=3 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=33 mbit=100 downloads=3 small_n=117 small_ms=3 small_max_ms=5 mb_n=0 mb_max_ms=- connect_max_ms=4 downloads_mbit=95.0 failed=0 hung=0 panics=0
+phase=34 mbit=50 downloads=3 small_n=108 small_ms=13 small_max_ms=15 mb_n=0 mb_max_ms=- connect_max_ms=5 downloads_mbit=47.5 failed=0 hung=0 panics=0
+phase=35 mbit=100 downloads=20 small_n=106 small_ms=12 small_max_ms=24 mb_n=0 mb_max_ms=- connect_max_ms=32 downloads_mbit=94.8 failed=0 hung=0 panics=0
+server_rss_kb=29616
+phase=36 mbit=20 downloads=20 small_n=69 small_ms=68 small_max_ms=96 mb_n=3 mb_max_ms=9008 connect_max_ms=66 downloads_mbit=17.3 failed=0 hung=0 panics=0
+phase=37 mbit=50 downloads=1 small_n=96 small_ms=26 small_max_ms=30 mb_n=0 mb_max_ms=- connect_max_ms=26 downloads_mbit=47.5 failed=0 hung=0 panics=0
+phase=38 mbit=20 downloads=0 small_n=120 small_ms=0 small_max_ms=2 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=39 mbit=50 downloads=1 small_n=115 small_ms=4 small_max_ms=12 mb_n=0 mb_max_ms=- connect_max_ms=9 downloads_mbit=47.5 failed=0 hung=0 panics=0
+phase=40 mbit=5 downloads=0 small_n=120 small_ms=1 small_max_ms=2 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=41 mbit=200 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=42 mbit=200 downloads=1 small_n=115 small_ms=4 small_max_ms=10 mb_n=0 mb_max_ms=- connect_max_ms=10 downloads_mbit=189.7 failed=0 hung=0 panics=0
+phase=43 mbit=50 downloads=3 small_n=108 small_ms=14 small_max_ms=34 mb_n=3 mb_max_ms=383 connect_max_ms=10 downloads_mbit=45.9 failed=0 hung=0 panics=0
+phase=44 mbit=5 downloads=1 small_n=61 small_ms=15 small_max_ms=753 mb_n=3 mb_max_ms=6937 connect_max_ms=760 downloads_mbit=3.1 failed=0 hung=0 panics=0
+server_rss_kb=23400
+phase=45 mbit=200 downloads=20 small_n=111 small_ms=9 small_max_ms=10 mb_n=0 mb_max_ms=- connect_max_ms=22 downloads_mbit=189.6 failed=0 hung=0 panics=0
+phase=46 mbit=50 downloads=3 small_n=115 small_ms=5 small_max_ms=25 mb_n=3 mb_max_ms=295 connect_max_ms=12 downloads_mbit=45.9 failed=0 hung=0 panics=0
+phase=47 mbit=100 downloads=1 small_n=115 small_ms=5 small_max_ms=8 mb_n=0 mb_max_ms=- connect_max_ms=6 downloads_mbit=95.0 failed=0 hung=0 panics=0
+phase=48 mbit=50 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=49 mbit=50 downloads=20 small_n=91 small_ms=37 small_max_ms=39 mb_n=3 mb_max_ms=1865 connect_max_ms=38 downloads_mbit=45.8 failed=0 hung=0 panics=0
+phase=50 mbit=20 downloads=3 small_n=100 small_ms=16 small_max_ms=64 mb_n=3 mb_max_ms=815 connect_max_ms=134 downloads_mbit=17.4 failed=0 hung=0 panics=0
+connections=379 sent=3859204 lost=0 panics=0
+== version=main engine=native driver=epoll seed=13
+server_rss_kb=5932
+phase=0 mbit=50 downloads=3 small_n=71 small_ms=67 small_max_ms=206 mb_n=3 mb_max_ms=1394 connect_max_ms=84 downloads_mbit=45.3 failed=0 hung=0 panics=0
+phase=1 mbit=20 downloads=1 small_n=74 small_ms=53 small_max_ms=338 mb_n=3 mb_max_ms=1518 connect_max_ms=104 downloads_mbit=16.9 failed=0 hung=0 panics=0
+phase=2 mbit=20 downloads=1 small_n=76 small_ms=54 small_max_ms=132 mb_n=3 mb_max_ms=2518 connect_max_ms=114 downloads_mbit=17.0 failed=0 hung=0 panics=0
+phase=3 mbit=20 downloads=1 small_n=72 small_ms=69 small_max_ms=78 mb_n=0 mb_max_ms=- connect_max_ms=69 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=4 mbit=200 downloads=1 small_n=109 small_ms=7 small_max_ms=69 mb_n=3 mb_max_ms=315 connect_max_ms=32 downloads_mbit=187.5 failed=0 hung=0 panics=0
+phase=5 mbit=50 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=1 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=6 mbit=20 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=1 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=7 mbit=20 downloads=0 small_n=120 small_ms=0 small_max_ms=3 mb_n=0 mb_max_ms=- connect_max_ms=1 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=8 mbit=100 downloads=20 small_n=69 small_ms=56 small_max_ms=432 mb_n=0 mb_max_ms=- connect_max_ms=55 downloads_mbit=94.8 failed=0 hung=0 panics=0
+server_rss_kb=14740
+phase=9 mbit=50 downloads=3 small_n=78 small_ms=56 small_max_ms=60 mb_n=0 mb_max_ms=- connect_max_ms=55 downloads_mbit=47.4 failed=0 hung=0 panics=0
+phase=10 mbit=100 downloads=20 small_n=70 small_ms=57 small_max_ms=318 mb_n=3 mb_max_ms=3433 connect_max_ms=1222 downloads_mbit=93.2 failed=0 hung=0 panics=0
+phase=11 mbit=50 downloads=20 small_n=44 small_ms=113 small_max_ms=1456 mb_n=3 mb_max_ms=4004 connect_max_ms=118 downloads_mbit=45.6 failed=0 hung=0 panics=0
+phase=12 mbit=50 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=13 mbit=200 downloads=3 small_n=103 small_ms=14 small_max_ms=120 mb_n=3 mb_max_ms=374 connect_max_ms=16 downloads_mbit=187.8 failed=0 hung=0 panics=0
+phase=14 mbit=100 downloads=1 small_n=106 small_ms=14 small_max_ms=17 mb_n=0 mb_max_ms=- connect_max_ms=15 downloads_mbit=94.8 failed=0 hung=0 panics=0
+phase=15 mbit=100 downloads=1 small_n=106 small_ms=14 small_max_ms=17 mb_n=0 mb_max_ms=- connect_max_ms=16 downloads_mbit=94.8 failed=0 hung=0 panics=0
+phase=16 mbit=20 downloads=1 small_n=75 small_ms=55 small_max_ms=133 mb_n=3 mb_max_ms=1550 connect_max_ms=100 downloads_mbit=16.9 failed=0 hung=0 panics=0
+phase=17 mbit=50 downloads=3 small_n=79 small_ms=53 small_max_ms=59 mb_n=0 mb_max_ms=- connect_max_ms=54 downloads_mbit=47.4 failed=0 hung=0 panics=0
+server_rss_kb=16844
+phase=18 mbit=100 downloads=3 small_n=94 small_ms=28 small_max_ms=45 mb_n=3 mb_max_ms=1495 connect_max_ms=136 downloads_mbit=92.9 failed=0 hung=0 panics=0
+phase=19 mbit=50 downloads=20 small_n=41 small_ms=114 small_max_ms=1145 mb_n=0 mb_max_ms=- connect_max_ms=108 downloads_mbit=47.4 failed=0 hung=0 panics=0
+phase=20 mbit=200 downloads=20 small_n=85 small_ms=28 small_max_ms=139 mb_n=3 mb_max_ms=1352 connect_max_ms=1050 downloads_mbit=188.1 failed=0 hung=0 panics=0
+phase=21 mbit=20 downloads=1 small_n=72 small_ms=68 small_max_ms=78 mb_n=0 mb_max_ms=- connect_max_ms=70 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=22 mbit=50 downloads=1 small_n=94 small_ms=28 small_max_ms=33 mb_n=0 mb_max_ms=- connect_max_ms=32 downloads_mbit=47.4 failed=0 hung=0 panics=0
+phase=23 mbit=100 downloads=20 small_n=66 small_ms=56 small_max_ms=808 mb_n=0 mb_max_ms=- connect_max_ms=3124 downloads_mbit=94.8 failed=0 hung=0 panics=0
+phase=24 mbit=5 downloads=20 small_n=3 small_ms=2748 small_max_ms=7975 mb_n=0 mb_max_ms=- connect_max_ms=2076 downloads_mbit=4.6 failed=0 hung=0 panics=0
+phase=25 mbit=20 downloads=1 small_n=63 small_ms=69 small_max_ms=821 mb_n=0 mb_max_ms=- connect_max_ms=70 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=26 mbit=100 downloads=3 small_n=95 small_ms=26 small_max_ms=31 mb_n=0 mb_max_ms=- connect_max_ms=21 downloads_mbit=94.8 failed=0 hung=0 panics=0
+server_rss_kb=16604
+phase=27 mbit=100 downloads=3 small_n=85 small_ms=42 small_max_ms=48 mb_n=0 mb_max_ms=- connect_max_ms=45 downloads_mbit=94.6 failed=0 hung=0 panics=0
+phase=28 mbit=20 downloads=3 small_n=53 small_ms=122 small_max_ms=220 mb_n=3 mb_max_ms=2687 connect_max_ms=186 downloads_mbit=16.7 failed=0 hung=0 panics=0
+phase=29 mbit=20 downloads=1 small_n=73 small_ms=56 small_max_ms=638 mb_n=3 mb_max_ms=1477 connect_max_ms=127 downloads_mbit=16.9 failed=0 hung=0 panics=0
+phase=30 mbit=100 downloads=1 small_n=104 small_ms=14 small_max_ms=111 mb_n=3 mb_max_ms=262 connect_max_ms=16 downloads_mbit=92.5 failed=0 hung=0 panics=0
+phase=31 mbit=5 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=32 mbit=200 downloads=3 small_n=105 small_ms=14 small_max_ms=16 mb_n=0 mb_max_ms=- connect_max_ms=15 downloads_mbit=189.6 failed=0 hung=0 panics=0
+phase=33 mbit=50 downloads=1 small_n=94 small_ms=28 small_max_ms=32 mb_n=0 mb_max_ms=- connect_max_ms=31 downloads_mbit=47.4 failed=0 hung=0 panics=0
+phase=34 mbit=200 downloads=0 small_n=120 small_ms=0 small_max_ms=4 mb_n=0 mb_max_ms=- connect_max_ms=1 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=35 mbit=20 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+server_rss_kb=16192
+phase=36 mbit=200 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=37 mbit=50 downloads=0 small_n=118 small_ms=0 small_max_ms=34 mb_n=3 mb_max_ms=167 connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=38 mbit=5 downloads=1 small_n=32 small_ms=273 small_max_ms=304 mb_n=0 mb_max_ms=- connect_max_ms=251 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=39 mbit=5 downloads=20 small_n=5 small_ms=1049 small_max_ms=6925 mb_n=0 mb_max_ms=- connect_max_ms=1131 downloads_mbit=4.6 failed=0 hung=0 panics=0
+phase=40 mbit=50 downloads=0 small_n=120 small_ms=1 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=41 mbit=200 downloads=3 small_n=100 small_ms=20 small_max_ms=24 mb_n=0 mb_max_ms=- connect_max_ms=19 downloads_mbit=189.5 failed=0 hung=0 panics=0
+phase=42 mbit=5 downloads=3 small_n=15 small_ms=486 small_max_ms=2534 mb_n=0 mb_max_ms=- connect_max_ms=496 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=43 mbit=20 downloads=20 small_n=16 small_ms=270 small_max_ms=5369 mb_n=3 mb_max_ms=12518 connect_max_ms=1252 downloads_mbit=17.5 failed=0 hung=0 panics=0
+phase=44 mbit=200 downloads=20 small_n=85 small_ms=28 small_max_ms=98 mb_n=0 mb_max_ms=- connect_max_ms=1055 downloads_mbit=189.8 failed=0 hung=0 panics=0
+server_rss_kb=18076
+phase=45 mbit=20 downloads=3 small_n=51 small_ms=137 small_max_ms=147 mb_n=0 mb_max_ms=- connect_max_ms=139 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=46 mbit=100 downloads=1 small_n=106 small_ms=14 small_max_ms=27 mb_n=3 mb_max_ms=366 connect_max_ms=16 downloads_mbit=92.8 failed=0 hung=0 panics=0
+phase=47 mbit=20 downloads=3 small_n=49 small_ms=125 small_max_ms=693 mb_n=0 mb_max_ms=- connect_max_ms=134 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=48 mbit=20 downloads=3 small_n=51 small_ms=129 small_max_ms=317 mb_n=0 mb_max_ms=- connect_max_ms=121 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=49 mbit=200 downloads=1 small_n=110 small_ms=7 small_max_ms=52 mb_n=0 mb_max_ms=- connect_max_ms=8 downloads_mbit=189.3 failed=0 hung=0 panics=0
+phase=50 mbit=20 downloads=3 small_n=62 small_ms=68 small_max_ms=395 mb_n=0 mb_max_ms=- connect_max_ms=1138 downloads_mbit=19.0 failed=0 hung=0 panics=0
+connections=360 sent=3874331 lost=32177 panics=0
+== version=this engine=native driver=epoll seed=13
+server_rss_kb=5848
+phase=0 mbit=50 downloads=3 small_n=103 small_ms=11 small_max_ms=87 mb_n=3 mb_max_ms=739 connect_max_ms=53 downloads_mbit=45.8 failed=0 hung=0 panics=0
+phase=1 mbit=20 downloads=1 small_n=114 small_ms=3 small_max_ms=70 mb_n=3 mb_max_ms=741 connect_max_ms=37 downloads_mbit=17.4 failed=0 hung=0 panics=0
+phase=2 mbit=20 downloads=1 small_n=113 small_ms=5 small_max_ms=73 mb_n=3 mb_max_ms=534 connect_max_ms=6 downloads_mbit=17.4 failed=0 hung=0 panics=0
+phase=3 mbit=20 downloads=1 small_n=116 small_ms=3 small_max_ms=5 mb_n=0 mb_max_ms=- connect_max_ms=7 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=4 mbit=200 downloads=1 small_n=115 small_ms=4 small_max_ms=10 mb_n=3 mb_max_ms=75 connect_max_ms=7 downloads_mbit=188.0 failed=0 hung=0 panics=0
+phase=5 mbit=50 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=1 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=6 mbit=20 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=1 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=7 mbit=20 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=1 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=8 mbit=100 downloads=20 small_n=111 small_ms=8 small_max_ms=21 mb_n=0 mb_max_ms=- connect_max_ms=27 downloads_mbit=95.0 failed=0 hung=0 panics=0
+server_rss_kb=14536
+phase=9 mbit=50 downloads=3 small_n=102 small_ms=18 small_max_ms=19 mb_n=0 mb_max_ms=- connect_max_ms=18 downloads_mbit=47.4 failed=0 hung=0 panics=0
+phase=10 mbit=100 downloads=20 small_n=104 small_ms=16 small_max_ms=25 mb_n=3 mb_max_ms=318 connect_max_ms=32 downloads_mbit=93.3 failed=0 hung=0 panics=0
+phase=11 mbit=50 downloads=20 small_n=87 small_ms=41 small_max_ms=68 mb_n=3 mb_max_ms=2262 connect_max_ms=58 downloads_mbit=45.8 failed=0 hung=0 panics=0
+phase=12 mbit=50 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=13 mbit=200 downloads=3 small_n=114 small_ms=5 small_max_ms=15 mb_n=3 mb_max_ms=103 connect_max_ms=10 downloads_mbit=188.1 failed=0 hung=0 panics=0
+phase=14 mbit=100 downloads=1 small_n=117 small_ms=3 small_max_ms=5 mb_n=0 mb_max_ms=- connect_max_ms=4 downloads_mbit=94.9 failed=0 hung=0 panics=0
+phase=15 mbit=100 downloads=1 small_n=117 small_ms=3 small_max_ms=8 mb_n=0 mb_max_ms=- connect_max_ms=5 downloads_mbit=94.9 failed=0 hung=0 panics=0
+phase=16 mbit=20 downloads=1 small_n=100 small_ms=17 small_max_ms=104 mb_n=3 mb_max_ms=851 connect_max_ms=78 downloads_mbit=17.4 failed=0 hung=0 panics=0
+phase=17 mbit=50 downloads=3 small_n=113 small_ms=5 small_max_ms=11 mb_n=0 mb_max_ms=- connect_max_ms=8 downloads_mbit=47.4 failed=0 hung=0 panics=0
+server_rss_kb=16520
+phase=18 mbit=100 downloads=3 small_n=115 small_ms=3 small_max_ms=12 mb_n=3 mb_max_ms=152 connect_max_ms=12 downloads_mbit=93.2 failed=0 hung=0 panics=0
+phase=19 mbit=50 downloads=20 small_n=102 small_ms=12 small_max_ms=43 mb_n=0 mb_max_ms=- connect_max_ms=44 downloads_mbit=47.4 failed=0 hung=0 panics=0
+phase=20 mbit=200 downloads=20 small_n=109 small_ms=8 small_max_ms=32 mb_n=3 mb_max_ms=131 connect_max_ms=26 downloads_mbit=188.3 failed=0 hung=0 panics=0
+phase=21 mbit=20 downloads=1 small_n=102 small_ms=24 small_max_ms=28 mb_n=0 mb_max_ms=- connect_max_ms=19 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=22 mbit=50 downloads=1 small_n=116 small_ms=3 small_max_ms=7 mb_n=0 mb_max_ms=- connect_max_ms=5 downloads_mbit=47.4 failed=0 hung=0 panics=0
+phase=23 mbit=100 downloads=20 small_n=95 small_ms=32 small_max_ms=75 mb_n=0 mb_max_ms=- connect_max_ms=33 downloads_mbit=94.6 failed=0 hung=0 panics=0
+phase=24 mbit=5 downloads=20 small_n=21 small_ms=290 small_max_ms=2080 mb_n=0 mb_max_ms=- connect_max_ms=1960 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=25 mbit=20 downloads=1 small_n=114 small_ms=5 small_max_ms=16 mb_n=0 mb_max_ms=- connect_max_ms=16 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=26 mbit=100 downloads=3 small_n=111 small_ms=10 small_max_ms=11 mb_n=0 mb_max_ms=- connect_max_ms=5 downloads_mbit=94.8 failed=0 hung=0 panics=0
+server_rss_kb=24568
+phase=27 mbit=100 downloads=3 small_n=87 small_ms=43 small_max_ms=78 mb_n=0 mb_max_ms=- connect_max_ms=14 downloads_mbit=94.7 failed=0 hung=0 panics=0
+phase=28 mbit=20 downloads=3 small_n=92 small_ms=28 small_max_ms=152 mb_n=3 mb_max_ms=854 connect_max_ms=31 downloads_mbit=17.4 failed=0 hung=0 panics=0
+phase=29 mbit=20 downloads=1 small_n=94 small_ms=25 small_max_ms=95 mb_n=3 mb_max_ms=785 connect_max_ms=31 downloads_mbit=17.4 failed=0 hung=0 panics=0
+phase=30 mbit=100 downloads=1 small_n=116 small_ms=3 small_max_ms=11 mb_n=3 mb_max_ms=130 connect_max_ms=9 downloads_mbit=93.1 failed=0 hung=0 panics=0
+phase=31 mbit=5 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=32 mbit=200 downloads=3 small_n=116 small_ms=3 small_max_ms=9 mb_n=0 mb_max_ms=- connect_max_ms=4 downloads_mbit=189.6 failed=0 hung=0 panics=0
+phase=33 mbit=50 downloads=1 small_n=115 small_ms=5 small_max_ms=7 mb_n=0 mb_max_ms=- connect_max_ms=3 downloads_mbit=47.4 failed=0 hung=0 panics=0
+phase=34 mbit=200 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=35 mbit=20 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+server_rss_kb=12276
+phase=36 mbit=200 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=37 mbit=50 downloads=0 small_n=119 small_ms=0 small_max_ms=24 mb_n=3 mb_max_ms=166 connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=38 mbit=5 downloads=1 small_n=105 small_ms=15 small_max_ms=15 mb_n=0 mb_max_ms=- connect_max_ms=13 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=39 mbit=5 downloads=20 small_n=33 small_ms=271 small_max_ms=309 mb_n=0 mb_max_ms=- connect_max_ms=283 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=40 mbit=50 downloads=0 small_n=120 small_ms=0 small_max_ms=2 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=41 mbit=200 downloads=3 small_n=114 small_ms=7 small_max_ms=9 mb_n=0 mb_max_ms=- connect_max_ms=10 downloads_mbit=189.7 failed=0 hung=0 panics=0
+phase=42 mbit=5 downloads=3 small_n=64 small_ms=34 small_max_ms=849 mb_n=0 mb_max_ms=- connect_max_ms=905 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=43 mbit=20 downloads=20 small_n=87 small_ms=39 small_max_ms=69 mb_n=3 mb_max_ms=8173 connect_max_ms=80 downloads_mbit=17.3 failed=0 hung=0 panics=0
+phase=44 mbit=200 downloads=20 small_n=108 small_ms=10 small_max_ms=29 mb_n=0 mb_max_ms=- connect_max_ms=19 downloads_mbit=189.8 failed=0 hung=0 panics=0
+server_rss_kb=12388
+phase=45 mbit=20 downloads=3 small_n=90 small_ms=33 small_max_ms=59 mb_n=0 mb_max_ms=- connect_max_ms=11 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=46 mbit=100 downloads=1 small_n=115 small_ms=4 small_max_ms=30 mb_n=3 mb_max_ms=124 connect_max_ms=7 downloads_mbit=93.2 failed=0 hung=0 panics=0
+phase=47 mbit=20 downloads=3 small_n=109 small_ms=10 small_max_ms=16 mb_n=0 mb_max_ms=- connect_max_ms=8 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=48 mbit=20 downloads=3 small_n=102 small_ms=18 small_max_ms=21 mb_n=0 mb_max_ms=- connect_max_ms=18 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=49 mbit=200 downloads=1 small_n=117 small_ms=3 small_max_ms=6 mb_n=0 mb_max_ms=- connect_max_ms=4 downloads_mbit=189.6 failed=0 hung=0 panics=0
+phase=50 mbit=20 downloads=3 small_n=114 small_ms=5 small_max_ms=6 mb_n=0 mb_max_ms=- connect_max_ms=24 downloads_mbit=19.0 failed=0 hung=0 panics=0
+connections=360 sent=3814416 lost=2 panics=0
+== version=main engine=quinn driver=epoll seed=14
+server_rss_kb=5836
+phase=0 mbit=5 downloads=1 small_n=32 small_ms=279 small_max_ms=323 mb_n=0 mb_max_ms=- connect_max_ms=230 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=1 mbit=50 downloads=3 small_n=93 small_ms=30 small_max_ms=52 mb_n=3 mb_max_ms=1130 connect_max_ms=33 downloads_mbit=45.5 failed=0 hung=0 panics=0
+phase=2 mbit=5 downloads=20 small_n=0 small_ms=- small_max_ms=- mb_n=0 mb_max_ms=- connect_max_ms=14287 downloads_mbit=4.6 failed=0 hung=0 panics=0
+phase=3 mbit=100 downloads=20 small_n=56 small_ms=61 small_max_ms=394 mb_n=0 mb_max_ms=- connect_max_ms=1122 downloads_mbit=94.9 failed=0 hung=0 panics=0
+phase=4 mbit=5 downloads=3 small_n=11 small_ms=562 small_max_ms=2725 mb_n=0 mb_max_ms=- connect_max_ms=619 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=5 mbit=50 downloads=3 small_n=70 small_ms=71 small_max_ms=95 mb_n=0 mb_max_ms=- connect_max_ms=54 downloads_mbit=47.1 failed=0 hung=0 panics=0
+phase=6 mbit=50 downloads=1 small_n=94 small_ms=28 small_max_ms=32 mb_n=0 mb_max_ms=- connect_max_ms=31 downloads_mbit=47.5 failed=0 hung=0 panics=0
+phase=7 mbit=200 downloads=3 small_n=98 small_ms=15 small_max_ms=259 mb_n=0 mb_max_ms=- connect_max_ms=16 downloads_mbit=190.0 failed=0 hung=0 panics=0
+phase=8 mbit=5 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+server_rss_kb=12568
+phase=9 mbit=200 downloads=3 small_n=101 small_ms=14 small_max_ms=113 mb_n=0 mb_max_ms=- connect_max_ms=16 downloads_mbit=190.0 failed=0 hung=0 panics=0
+phase=10 mbit=5 downloads=3 small_n=5 small_ms=842 small_max_ms=871 mb_n=0 mb_max_ms=- connect_max_ms=7672 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=11 mbit=100 downloads=20 small_n=47 small_ms=62 small_max_ms=996 mb_n=3 mb_max_ms=2979 connect_max_ms=65 downloads_mbit=93.3 failed=0 hung=0 panics=0
+phase=12 mbit=100 downloads=0 small_n=119 small_ms=0 small_max_ms=17 mb_n=3 mb_max_ms=84 connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=13 mbit=5 downloads=3 small_n=12 small_ms=575 small_max_ms=3484 mb_n=0 mb_max_ms=- connect_max_ms=586 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=14 mbit=5 downloads=20 small_n=3 small_ms=4413 small_max_ms=6559 mb_n=0 mb_max_ms=- connect_max_ms=10438 downloads_mbit=4.3 failed=2 hung=1 panics=0
+phase=15 mbit=20 downloads=3 small_n=69 small_ms=74 small_max_ms=82 mb_n=0 mb_max_ms=- connect_max_ms=81 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=16 mbit=200 downloads=1 small_n=110 small_ms=7 small_max_ms=108 mb_n=0 mb_max_ms=- connect_max_ms=9 downloads_mbit=190.0 failed=0 hung=0 panics=0
+phase=17 mbit=50 downloads=3 small_n=67 small_ms=77 small_max_ms=93 mb_n=0 mb_max_ms=- connect_max_ms=69 downloads_mbit=47.3 failed=0 hung=0 panics=0
+server_rss_kb=14696
+phase=18 mbit=5 downloads=0 small_n=120 small_ms=0 small_max_ms=3 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=19 mbit=50 downloads=0 small_n=120 small_ms=0 small_max_ms=2 mb_n=0 mb_max_ms=- connect_max_ms=1 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=20 mbit=20 downloads=20 small_n=20 small_ms=303 small_max_ms=1676 mb_n=0 mb_max_ms=- connect_max_ms=1599 downloads_mbit=18.8 failed=0 hung=0 panics=0
+phase=21 mbit=200 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=1 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=22 mbit=100 downloads=1 small_n=104 small_ms=14 small_max_ms=68 mb_n=3 mb_max_ms=293 connect_max_ms=15 downloads_mbit=93.0 failed=0 hung=0 panics=0
+phase=23 mbit=100 downloads=20 small_n=67 small_ms=61 small_max_ms=401 mb_n=0 mb_max_ms=- connect_max_ms=5142 downloads_mbit=95.0 failed=0 hung=0 panics=0
+phase=24 mbit=100 downloads=20 small_n=26 small_ms=61 small_max_ms=1073 mb_n=0 mb_max_ms=- connect_max_ms=5123 downloads_mbit=94.9 failed=0 hung=0 panics=0
+phase=25 mbit=100 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=26 mbit=100 downloads=20 small_n=54 small_ms=62 small_max_ms=429 mb_n=0 mb_max_ms=- connect_max_ms=62 downloads_mbit=94.9 failed=0 hung=0 panics=0
+server_rss_kb=15052
+phase=27 mbit=100 downloads=20 small_n=62 small_ms=47 small_max_ms=641 mb_n=0 mb_max_ms=- connect_max_ms=5086 downloads_mbit=94.9 failed=0 hung=0 panics=0
+phase=28 mbit=200 downloads=1 small_n=113 small_ms=7 small_max_ms=8 mb_n=0 mb_max_ms=- connect_max_ms=6 downloads_mbit=189.7 failed=0 hung=0 panics=0
+phase=29 mbit=50 downloads=20 small_n=21 small_ms=122 small_max_ms=776 mb_n=0 mb_max_ms=- connect_max_ms=5235 downloads_mbit=47.4 failed=0 hung=0 panics=0
+phase=30 mbit=100 downloads=20 small_n=49 small_ms=62 small_max_ms=841 mb_n=0 mb_max_ms=- connect_max_ms=63 downloads_mbit=94.9 failed=0 hung=0 panics=0
+phase=31 mbit=50 downloads=3 small_n=61 small_ms=60 small_max_ms=590 mb_n=0 mb_max_ms=- connect_max_ms=59 downloads_mbit=47.5 failed=0 hung=0 panics=0
+phase=32 mbit=50 downloads=3 small_n=77 small_ms=56 small_max_ms=63 mb_n=0 mb_max_ms=- connect_max_ms=59 downloads_mbit=47.5 failed=0 hung=0 panics=0
+phase=33 mbit=200 downloads=1 small_n=112 small_ms=7 small_max_ms=8 mb_n=0 mb_max_ms=- connect_max_ms=11 downloads_mbit=190.0 failed=0 hung=0 panics=0
+phase=34 mbit=200 downloads=20 small_n=0 small_ms=- small_max_ms=- mb_n=0 mb_max_ms=- connect_max_ms=13095 downloads_mbit=190.0 failed=0 hung=0 panics=0
+phase=35 mbit=5 downloads=20 small_n=0 small_ms=- small_max_ms=- mb_n=0 mb_max_ms=- connect_max_ms=14742 downloads_mbit=4.5 failed=0 hung=0 panics=0
+server_rss_kb=17824
+phase=36 mbit=5 downloads=1 small_n=31 small_ms=290 small_max_ms=330 mb_n=0 mb_max_ms=- connect_max_ms=240 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=37 mbit=5 downloads=0 small_n=66 small_ms=0 small_max_ms=2113 mb_n=3 mb_max_ms=4219 connect_max_ms=320 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=38 mbit=200 downloads=3 small_n=100 small_ms=14 small_max_ms=165 mb_n=3 mb_max_ms=392 connect_max_ms=16 downloads_mbit=188.0 failed=0 hung=0 panics=0
+phase=39 mbit=50 downloads=3 small_n=76 small_ms=58 small_max_ms=65 mb_n=0 mb_max_ms=- connect_max_ms=52 downloads_mbit=47.5 failed=0 hung=0 panics=0
+phase=40 mbit=5 downloads=1 small_n=31 small_ms=297 small_max_ms=331 mb_n=0 mb_max_ms=- connect_max_ms=251 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=41 mbit=5 downloads=1 small_n=32 small_ms=285 small_max_ms=316 mb_n=0 mb_max_ms=- connect_max_ms=246 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=42 mbit=200 downloads=3 small_n=99 small_ms=14 small_max_ms=121 mb_n=0 mb_max_ms=- connect_max_ms=15 downloads_mbit=189.6 failed=0 hung=0 panics=0
+phase=43 mbit=20 downloads=1 small_n=62 small_ms=76 small_max_ms=657 mb_n=3 mb_max_ms=1364 connect_max_ms=150 downloads_mbit=16.8 failed=0 hung=0 panics=0
+phase=44 mbit=50 downloads=3 small_n=65 small_ms=74 small_max_ms=265 mb_n=3 mb_max_ms=1663 connect_max_ms=106 downloads_mbit=45.5 failed=0 hung=0 panics=0
+server_rss_kb=16224
+phase=45 mbit=50 downloads=0 small_n=118 small_ms=0 small_max_ms=36 mb_n=3 mb_max_ms=220 connect_max_ms=3 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=46 mbit=200 downloads=1 small_n=109 small_ms=7 small_max_ms=127 mb_n=3 mb_max_ms=156 connect_max_ms=10 downloads_mbit=187.7 failed=0 hung=0 panics=0
+phase=47 mbit=20 downloads=3 small_n=47 small_ms=150 small_max_ms=449 mb_n=0 mb_max_ms=- connect_max_ms=134 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=48 mbit=100 downloads=1 small_n=106 small_ms=14 small_max_ms=17 mb_n=0 mb_max_ms=- connect_max_ms=14 downloads_mbit=94.9 failed=0 hung=0 panics=0
+phase=49 mbit=200 downloads=3 small_n=103 small_ms=14 small_max_ms=101 mb_n=0 mb_max_ms=- connect_max_ms=16 downloads_mbit=189.8 failed=0 hung=0 panics=0
+phase=50 mbit=200 downloads=0 small_n=120 small_ms=0 small_max_ms=2 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+connections=404 sent=4431261 lost=37095 panics=0
+== version=this engine=quinn driver=epoll seed=14
+server_rss_kb=5968
+phase=0 mbit=5 downloads=1 small_n=103 small_ms=12 small_max_ms=194 mb_n=0 mb_max_ms=- connect_max_ms=318 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=1 mbit=50 downloads=3 small_n=115 small_ms=5 small_max_ms=30 mb_n=3 mb_max_ms=297 connect_max_ms=17 downloads_mbit=45.9 failed=0 hung=0 panics=0
+phase=2 mbit=5 downloads=20 small_n=23 small_ms=327 small_max_ms=1262 mb_n=0 mb_max_ms=- connect_max_ms=943 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=3 mbit=100 downloads=20 small_n=109 small_ms=8 small_max_ms=20 mb_n=0 mb_max_ms=- connect_max_ms=32 downloads_mbit=94.8 failed=0 hung=0 panics=0
+phase=4 mbit=5 downloads=3 small_n=59 small_ms=72 small_max_ms=674 mb_n=0 mb_max_ms=- connect_max_ms=1202 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=5 mbit=50 downloads=3 small_n=115 small_ms=5 small_max_ms=6 mb_n=0 mb_max_ms=- connect_max_ms=6 downloads_mbit=47.5 failed=0 hung=0 panics=0
+phase=6 mbit=50 downloads=1 small_n=112 small_ms=8 small_max_ms=20 mb_n=0 mb_max_ms=- connect_max_ms=15 downloads_mbit=47.5 failed=0 hung=0 panics=0
+phase=7 mbit=200 downloads=3 small_n=115 small_ms=5 small_max_ms=10 mb_n=0 mb_max_ms=- connect_max_ms=6 downloads_mbit=190.0 failed=0 hung=0 panics=0
+phase=8 mbit=5 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+server_rss_kb=13688
+phase=9 mbit=200 downloads=3 small_n=110 small_ms=11 small_max_ms=15 mb_n=0 mb_max_ms=- connect_max_ms=20 downloads_mbit=190.0 failed=0 hung=0 panics=0
+phase=10 mbit=5 downloads=3 small_n=52 small_ms=68 small_max_ms=966 mb_n=0 mb_max_ms=- connect_max_ms=1662 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=11 mbit=100 downloads=20 small_n=109 small_ms=7 small_max_ms=20 mb_n=3 mb_max_ms=250 connect_max_ms=34 downloads_mbit=93.3 failed=0 hung=0 panics=0
+phase=12 mbit=100 downloads=0 small_n=120 small_ms=0 small_max_ms=16 mb_n=3 mb_max_ms=84 connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=13 mbit=5 downloads=3 small_n=58 small_ms=72 small_max_ms=650 mb_n=0 mb_max_ms=- connect_max_ms=1000 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=14 mbit=5 downloads=20 small_n=28 small_ms=337 small_max_ms=363 mb_n=1 mb_max_ms=13311 connect_max_ms=549 downloads_mbit=4.1 failed=2 hung=0 panics=0
+phase=15 mbit=20 downloads=3 small_n=112 small_ms=7 small_max_ms=14 mb_n=0 mb_max_ms=- connect_max_ms=8 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=16 mbit=200 downloads=1 small_n=117 small_ms=3 small_max_ms=5 mb_n=0 mb_max_ms=- connect_max_ms=4 downloads_mbit=190.0 failed=0 hung=0 panics=0
+phase=17 mbit=50 downloads=3 small_n=114 small_ms=4 small_max_ms=9 mb_n=0 mb_max_ms=- connect_max_ms=10 downloads_mbit=47.5 failed=0 hung=0 panics=0
+server_rss_kb=14028
+phase=18 mbit=5 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=19 mbit=50 downloads=0 small_n=120 small_ms=0 small_max_ms=2 mb_n=0 mb_max_ms=- connect_max_ms=1 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=20 mbit=20 downloads=20 small_n=89 small_ms=30 small_max_ms=90 mb_n=0 mb_max_ms=- connect_max_ms=51 downloads_mbit=18.9 failed=0 hung=0 panics=0
+phase=21 mbit=200 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=1 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=22 mbit=100 downloads=1 small_n=117 small_ms=3 small_max_ms=7 mb_n=3 mb_max_ms=120 connect_max_ms=5 downloads_mbit=93.4 failed=0 hung=0 panics=0
+phase=23 mbit=100 downloads=20 small_n=110 small_ms=7 small_max_ms=34 mb_n=0 mb_max_ms=- connect_max_ms=116 downloads_mbit=94.9 failed=0 hung=0 panics=0
+phase=24 mbit=100 downloads=20 small_n=98 small_ms=28 small_max_ms=33 mb_n=0 mb_max_ms=- connect_max_ms=32 downloads_mbit=94.9 failed=0 hung=0 panics=0
+phase=25 mbit=100 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=26 mbit=100 downloads=20 small_n=95 small_ms=26 small_max_ms=31 mb_n=0 mb_max_ms=- connect_max_ms=34 downloads_mbit=94.8 failed=0 hung=0 panics=0
+server_rss_kb=17724
+phase=27 mbit=100 downloads=20 small_n=98 small_ms=20 small_max_ms=34 mb_n=0 mb_max_ms=- connect_max_ms=30 downloads_mbit=94.9 failed=0 hung=0 panics=0
+phase=28 mbit=200 downloads=1 small_n=117 small_ms=3 small_max_ms=4 mb_n=0 mb_max_ms=- connect_max_ms=5 downloads_mbit=189.9 failed=0 hung=0 panics=0
+phase=29 mbit=50 downloads=20 small_n=103 small_ms=11 small_max_ms=92 mb_n=0 mb_max_ms=- connect_max_ms=39 downloads_mbit=47.4 failed=0 hung=0 panics=0
+phase=30 mbit=100 downloads=20 small_n=94 small_ms=32 small_max_ms=43 mb_n=0 mb_max_ms=- connect_max_ms=38 downloads_mbit=94.8 failed=0 hung=0 panics=0
+phase=31 mbit=50 downloads=3 small_n=110 small_ms=10 small_max_ms=14 mb_n=0 mb_max_ms=- connect_max_ms=7 downloads_mbit=47.5 failed=0 hung=0 panics=0
+phase=32 mbit=50 downloads=3 small_n=108 small_ms=14 small_max_ms=23 mb_n=0 mb_max_ms=- connect_max_ms=6 downloads_mbit=47.5 failed=0 hung=0 panics=0
+phase=33 mbit=200 downloads=1 small_n=117 small_ms=3 small_max_ms=4 mb_n=0 mb_max_ms=- connect_max_ms=3 downloads_mbit=190.0 failed=0 hung=0 panics=0
+phase=34 mbit=200 downloads=20 small_n=109 small_ms=9 small_max_ms=22 mb_n=0 mb_max_ms=- connect_max_ms=25 downloads_mbit=189.8 failed=0 hung=0 panics=0
+phase=35 mbit=5 downloads=20 small_n=20 small_ms=301 small_max_ms=2260 mb_n=0 mb_max_ms=- connect_max_ms=1653 downloads_mbit=4.7 failed=0 hung=0 panics=0
+server_rss_kb=10756
+phase=36 mbit=5 downloads=1 small_n=104 small_ms=15 small_max_ms=20 mb_n=0 mb_max_ms=- connect_max_ms=22 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=37 mbit=5 downloads=0 small_n=93 small_ms=1 small_max_ms=373 mb_n=3 mb_max_ms=3647 connect_max_ms=108 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=38 mbit=200 downloads=3 small_n=96 small_ms=19 small_max_ms=67 mb_n=3 mb_max_ms=125 connect_max_ms=10 downloads_mbit=188.3 failed=0 hung=0 panics=0
+phase=39 mbit=50 downloads=3 small_n=108 small_ms=14 small_max_ms=15 mb_n=0 mb_max_ms=- connect_max_ms=12 downloads_mbit=47.5 failed=0 hung=0 panics=0
+phase=40 mbit=5 downloads=1 small_n=106 small_ms=15 small_max_ms=18 mb_n=0 mb_max_ms=- connect_max_ms=12 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=41 mbit=5 downloads=1 small_n=106 small_ms=15 small_max_ms=15 mb_n=0 mb_max_ms=- connect_max_ms=17 downloads_mbit=4.7 failed=0 hung=0 panics=0
+phase=42 mbit=200 downloads=3 small_n=110 small_ms=10 small_max_ms=19 mb_n=0 mb_max_ms=- connect_max_ms=4 downloads_mbit=189.8 failed=0 hung=0 panics=0
+phase=43 mbit=20 downloads=1 small_n=106 small_ms=7 small_max_ms=166 mb_n=3 mb_max_ms=794 connect_max_ms=73 downloads_mbit=17.4 failed=0 hung=0 panics=0
+phase=44 mbit=50 downloads=3 small_n=113 small_ms=6 small_max_ms=8 mb_n=3 mb_max_ms=311 connect_max_ms=8 downloads_mbit=45.9 failed=0 hung=0 panics=0
+server_rss_kb=21712
+phase=45 mbit=50 downloads=0 small_n=119 small_ms=0 small_max_ms=33 mb_n=3 mb_max_ms=167 connect_max_ms=2 downloads_mbit=0.0 failed=0 hung=0 panics=0
+phase=46 mbit=200 downloads=1 small_n=117 small_ms=2 small_max_ms=9 mb_n=3 mb_max_ms=66 connect_max_ms=5 downloads_mbit=188.3 failed=0 hung=0 panics=0
+phase=47 mbit=20 downloads=3 small_n=111 small_ms=9 small_max_ms=16 mb_n=0 mb_max_ms=- connect_max_ms=14 downloads_mbit=19.0 failed=0 hung=0 panics=0
+phase=48 mbit=100 downloads=1 small_n=117 small_ms=3 small_max_ms=7 mb_n=0 mb_max_ms=- connect_max_ms=4 downloads_mbit=95.0 failed=0 hung=0 panics=0
+phase=49 mbit=200 downloads=3 small_n=116 small_ms=3 small_max_ms=7 mb_n=0 mb_max_ms=- connect_max_ms=4 downloads_mbit=190.0 failed=0 hung=0 panics=0
+phase=50 mbit=200 downloads=0 small_n=120 small_ms=0 small_max_ms=1 mb_n=0 mb_max_ms=- connect_max_ms=1 downloads_mbit=0.0 failed=0 hung=0 panics=0
+connections=407 sent=4421557 lost=4 panics=0

@@ -868,8 +868,9 @@ fn fd_num<T: Copy>(fd: T) -> i64 {
 
 /// Runs a non-blocking send for [`Driver::try_send_to`]: its result, or
 /// `None` when the socket is full or the task's budget is spent.
-// Inlined into the send as without recording, which calls it once more.
-#[cfg_attr(feature = "unstable-record", inline(always))]
+// Always inlined: left to itself the compiler makes it a call or not by what
+// else a program holds, and the call costs each small send 24 instructions.
+#[inline(always)]
 fn send_now(mut send: impl FnMut() -> isize) -> Option<i32> {
     if !budget::spend_budget() {
         return None;

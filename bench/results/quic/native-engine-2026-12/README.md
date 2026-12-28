@@ -331,7 +331,7 @@ drops nothing, so that its sockets, one a worker, are full most of the time. For
 - `mid20` and `mid3`: 20 or 3 downloads with 100 ms on the way, and from the fourth second on six
   new clients, one a second, that ask for 1 MB each.
 
-`main` is `83191752`, on which each batch waited for the socket in a task of its own. Medians, the
+`main` is `56d46ea7`, on which each batch waited for the socket in a task of its own. Medians, the
 lowest and the highest round in brackets; the order of the versions, engines and scenarios was
 rotated and turned round from round to round ([`raw.txt`](full-socket/raw.txt),
 [`env.txt`](full-socket/env.txt)). The times of an answer are counted from when its client is
@@ -341,86 +341,149 @@ Four workers, 5 rounds at 50 Mbit/s (10 of `mid3`) and 4 at 200 and at 10:
 
 | Mbit/s | | engine | | answer, median ms | answer, longest ms | longest connect, ms | packets declared lost | downloads, MB |
 |---|---|---|---|---|---|---|---|---|
-| 50 | small | quinn-proto | main | 122 (122-124) | 764 (711-2,760) | 123 (116-127) | 1,318 (1,170-1,420) | 71.1 (71.0-71.1) |
-| 50 | small | quinn-proto | this | 8 (7-9) | 21 (17-40) | 35 (34-36) | 0 (0-0) | 71.1 (71.1-71.1) |
-| 50 | small | native | main | 115 (114-116) | 579 (318-1,147) | 114 (110-1,458) | 1,242 (1,224-1,297) | 71.1 (71.0-71.1) |
-| 50 | small | native | this | 11 (9-14) | 21 (15-36) | 33 (29-46) | 0 (0-0) | 71.1 (71.1-71.1) |
-| 50 | mid20 | quinn-proto | main | 1,573 (1,400-1,958) | 6,673 (1,641-7,412) | 184 (178-204) | 3,224 (3,008-3,775) | 59.1 (58.1-60.1) |
-| 50 | mid20 | quinn-proto | this | 935 (928-938) | 951 (942-968) | 117 (116-124) | 0 (0-0) | 63.4 (63.4-63.4) |
-| 50 | mid20 | native | main | 1,863 (1,502-3,019) | 6,145 (1,714-7,439) | 711 (184-2,652) | 2,627 (2,525-3,128) | 60.2 (59.0-60.6) |
-| 50 | mid20 | native | this | 947 (943-949) | 954 (946-957) | 113 (112-120) | 0 (0-0) | 63.4 (63.4-63.4) |
-| 50 | mid3 | quinn-proto | main | 916 (835-1,114) | 1,007 (928-1,379) | 146 (103-216) | 1,904 (1,582-2,467) | 53.3 (46.5-58.7) |
-| 50 | mid3 | quinn-proto | this | 824 (810-879) | 876 (828-1,044) | 109 (107-130) | 0 (0-0) | 62.0 (62.0-62.0) |
-| 50 | mid3 | native | main | 846 (791-865) | 892 (865-961) | 104 (103-407) | 1,735 (1,235-2,109) | 49.2 (40.2-53.6) |
-| 50 | mid3 | native | this | 828 (809-886) | 866 (833-1,119) | 110 (107-138) | 0 (0-0) | 62.0 (62.0-62.0) |
-| 200 | small | quinn-proto | main | 31 (30-31) | 253 (141-368) | 1,058 (32-1,061) | 1,801 (1,644-2,210) | 284.9 (284.8-285.0) |
-| 200 | small | quinn-proto | this | 7 (6-17) | 17 (14-50) | 21 (20-32) | 0 (0-8) | 284.9 (284.8-285.0) |
-| 200 | mid3 | quinn-proto | main | 784 (777-785) | 811 (789-1,036) | 108 (106-109) | 640 (342-1,063) | 239.2 (231.7-242.9) |
-| 200 | mid3 | quinn-proto | this | 796 (783-835) | 799 (788-849) | 110 (106-115) | 6 (0-20) | 261.0 (260.9-261.0) |
-| 10 | small | quinn-proto | main | 596 (585-612) | 2,363 (1,988-3,699) | 2,191 (657-6,147) | 1,372 (1,280-1,460) | 13.9 (13.7-14.0) |
-| 10 | small | quinn-proto | this | 86 (81-89) | 128 (121-131) | 122 (87-262) | 0 (0-0) | 14.1 (14.1-14.1) |
-| 10 | mid3 | quinn-proto | main | 4,496 (4,241-5,429) | 7,844 (6,865-8,104) | 740 (434-2,021) | 1,920 (1,499-2,153) | 7.4 (7.3-7.8) |
-| 10 | mid3 | quinn-proto | this | 3,396 (2,942-3,536) | 4,589 (4,156-4,938) | 492 (177-661) | 0 (0-0) | 8.1 (8.0-8.5) |
+| 50 | small | quinn-proto | main | 122 (119-126) | 759 (441-1,803) | 128 (120-5,546) | 1,272 (1,159-1,340) | 71.1 (71.0-71.1) |
+| 50 | small | quinn-proto | this | 11 (10-11) | 36 (33-42) | 35 (30-37) | 0 (0-0) | 71.1 (71.1-71.1) |
+| 50 | small | native | main | 113 (109-114) | 575 (299-665) | 114 (107-117) | 1,322 (1,152-1,340) | 71.1 (71.0-71.1) |
+| 50 | small | native | this | 12 (11-18) | 41 (18-42) | 34 (32-37) | 0 (0-0) | 71.1 (71.1-71.2) |
+| 50 | mid20 | quinn-proto | main | 1,406 (1,349-1,601) | 2,072 (1,473-4,513) | 203 (177-941) | 3,563 (2,968-3,745) | 58.4 (58.2-59.8) |
+| 50 | mid20 | quinn-proto | this | 940 (927-945) | 944 (939-1,122) | 128 (114-141) | 0 (0-0) | 63.4 (63.4-63.4) |
+| 50 | mid20 | native | main | 1,779 (1,428-2,417) | 4,617 (2,066-7,002) | 287 (173-768) | 2,906 (2,588-3,011) | 59.6 (59.2-60.2) |
+| 50 | mid20 | native | this | 961 (941-970) | 999 (951-1,146) | 126 (117-134) | 0 (0-0) | 63.4 (63.4-63.4) |
+| 50 | mid3 | quinn-proto | main | 884 (821-1,007) | 946 (920-1,215) | 110 (103-181) | 1,734 (1,650-2,295) | 50.5 (45.4-57.7) |
+| 50 | mid3 | quinn-proto | this | 869 (798-1,223) | 1,040 (804-1,346) | 139 (107-200) | 0 (0-0) | 62.0 (62.0-62.0) |
+| 50 | mid3 | native | main | 865 (831-917) | 910 (842-1,056) | 107 (103-407) | 1,785 (607-2,205) | 52.9 (47.2-57.2) |
+| 50 | mid3 | native | this | 860 (795-910) | 904 (813-989) | 115 (107-126) | 0 (0-0) | 62.0 (62.0-62.0) |
+| 200 | small | quinn-proto | main | 31 (30-31) | 252 (163-345) | 32 (31-5,058) | 1,868 (1,729-1,889) | 284.6 (284.5-284.9) |
+| 200 | small | quinn-proto | this | 12 (6-17) | 28 (17-70) | 21 (19-31) | 0 (0-10) | 284.5 (284.2-284.8) |
+| 200 | mid3 | quinn-proto | main | 781 (776-787) | 809 (798-878) | 109 (104-116) | 580 (212-636) | 236.2 (228.7-238.0) |
+| 200 | mid3 | quinn-proto | this | 783 (778-826) | 846 (842-887) | 114 (110-119) | 16 (8-36) | 260.4 (259.5-260.7) |
+| 10 | small | quinn-proto | main | 617 (597-1,798) | 2,272 (1,798-4,436) | 1,428 (578-6,192) | 1,308 (1,253-1,357) | 13.9 (13.8-14.0) |
+| 10 | small | quinn-proto | this | 81 (66-85) | 120 (93-122) | 332 (101-591) | 0 (0-0) | 14.1 (14.1-14.1) |
+| 10 | mid3 | quinn-proto | main | 4,218 (3,761-8,068) | 8,794 (6,089-11,034) | 455 (378-1,905) | 1,518 (1,351-1,731) | 7.8 (7.5-10.2) |
+| 10 | mid3 | quinn-proto | this | 2,448 (1,870-3,481) | 3,252 (3,025-5,190) | 279 (234-300) | 0 (0-0) | 7.8 (7.8-8.0) |
 
 One worker, 5 rounds at 50 Mbit/s and 4 at 200 and at 10:
 
 | Mbit/s | | engine | | answer, median ms | answer, longest ms | longest connect, ms | packets declared lost | downloads, MB |
 |---|---|---|---|---|---|---|---|---|
-| 50 | small | quinn-proto | main | 144 (129-718) | 2,395 (2,336-2,585) | 9,254 (32-12,037) | 2,155 (2,033-2,265) | 70.9 (70.8-70.9) |
-| 50 | small | quinn-proto | this | 4 (3-4) | 8 (6-12) | 33 (31-44) | 0 (0-0) | 71.0 (71.0-71.0) |
-| 50 | small | native | main | 31 (30-88) | 681 (274-1,348) | 1,031 (1,030-12,041) | 2,492 (1,847-2,557) | 71.0 (71.0-71.0) |
-| 50 | small | native | this | 3 (3-3) | 6 (5-7) | 35 (32-65) | 0 (0-0) | 71.1 (71.1-71.2) |
-| 50 | mid20 | quinn-proto | main | 1,224 (1,066-3,103) | 2,829 (1,352-7,261) | 133 (130-1,249) | 1,656 (1,485-2,046) | 58.6 (58.4-60.9) |
-| 50 | mid20 | quinn-proto | this | 795 (793-798) | 800 (799-807) | 107 (107-107) | 0 (0-0) | 63.4 (63.4-63.4) |
-| 50 | mid20 | native | main | 2,408 (1,761-3,479) | 4,355 (2,632-5,421) | 130 (127-132) | 1,096 (1,023-1,421) | 61.9 (60.8-62.4) |
-| 50 | mid20 | native | this | 811 (810-811) | 813 (812-813) | 107 (106-107) | 0 (0-0) | 63.4 (63.4-63.4) |
-| 50 | mid3 | quinn-proto | main | 812 (799-822) | 873 (826-910) | 104 (104-104) | 1,227 (1,208-1,369) | 38.7 (36.3-41.6) |
-| 50 | mid3 | quinn-proto | this | 798 (795-798) | 799 (798-801) | 107 (106-107) | 0 (0-0) | 62.0 (62.0-62.0) |
-| 50 | mid3 | native | main | 787 (778-790) | 856 (821-865) | 104 (104-105) | 1,340 (1,247-1,370) | 37.3 (34.6-38.0) |
-| 50 | mid3 | native | this | 810 (809-810) | 811 (811-813) | 106 (106-107) | 0 (0-0) | 62.0 (62.0-62.0) |
-| 200 | small | quinn-proto | main | 50 (50-65) | 488 (424-1,148) | 3,048 (1,018-5,062) | 11,012 (10,563-11,786) | 283.6 (283.4-283.9) |
-| 200 | small | quinn-proto | this | 4 (3-4) | 6 (4-6) | 18 (17-26) | 0 (0-0) | 284.8 (284.3-284.9) |
-| 200 | mid3 | quinn-proto | main | 770 (768-772) | 824 (773-850) | 104 (104-109) | 712 (692-747) | 219.8 (203.0-223.8) |
-| 200 | mid3 | quinn-proto | this | 776 (776-777) | 780 (778-796) | 106 (105-108) | 0 (0-0) | 260.9 (260.9-260.9) |
-| 10 | small | quinn-proto | main | 640 (524-756) | 4,251 (3,479-5,023) | 5,853 (153-9,425) | 647 (551-687) | 14.1 (14.0-14.1) |
-| 10 | small | quinn-proto | this | 32 (29-34) | 40 (36-41) | 98 (80-115) | 0 (0-0) | 14.1 (14.1-14.1) |
-| 10 | mid3 | quinn-proto | main | 3,340 (2,795-7,511) | 8,593 (7,459-9,199) | 259 (254-262) | 1,022 (781-1,126) | 7.5 (7.1-9.1) |
-| 10 | mid3 | quinn-proto | this | 2,233 (2,198-2,277) | 2,844 (2,812-2,914) | 132 (129-136) | 0 (0-0) | 7.8 (7.8-7.8) |
+| 50 | small | quinn-proto | main | 263 (123-1,271) | 3,665 (1,855-5,429) | 33 (32-9,454) | 2,209 (1,749-2,213) | 70.9 (70.8-71.0) |
+| 50 | small | quinn-proto | this | 4 (3-4) | 7 (7-12) | 32 (30-36) | 0 (0-0) | 71.0 (70.9-71.0) |
+| 50 | small | native | main | 31 (31-31) | 530 (204-1,808) | 3,057 (1,032-3,060) | 2,478 (2,346-2,518) | 71.0 (71.0-71.0) |
+| 50 | small | native | this | 3 (3-4) | 6 (5-12) | 33 (31-38) | 0 (0-0) | 71.1 (71.1-71.1) |
+| 50 | mid20 | quinn-proto | main | 1,148 (984-2,579) | 3,149 (2,498-5,959) | 132 (131-144) | 1,648 (1,428-1,779) | 58.6 (58.2-59.9) |
+| 50 | mid20 | quinn-proto | this | 793 (791-797) | 800 (795-809) | 107 (106-107) | 0 (0-0) | 63.4 (63.4-63.4) |
+| 50 | mid20 | native | main | 2,622 (1,624-3,331) | 4,399 (2,081-6,614) | 131 (129-161) | 1,168 (1,071-1,531) | 61.9 (59.2-62.3) |
+| 50 | mid20 | native | this | 811 (810-811) | 813 (811-850) | 107 (106-110) | 0 (0-0) | 63.4 (63.4-63.5) |
+| 50 | mid3 | quinn-proto | main | 814 (797-821) | 883 (817-894) | 104 (104-104) | 1,276 (1,213-1,344) | 39.1 (34.9-40.3) |
+| 50 | mid3 | quinn-proto | this | 797 (796-797) | 800 (799-801) | 106 (106-108) | 0 (0-0) | 62.0 (62.0-62.0) |
+| 50 | mid3 | native | main | 787 (780-793) | 862 (850-883) | 104 (103-104) | 1,340 (1,256-1,370) | 38.9 (36.5-40.1) |
+| 50 | mid3 | native | this | 810 (809-811) | 812 (811-814) | 106 (106-108) | 0 (0-0) | 62.0 (61.9-62.0) |
+| 200 | small | quinn-proto | main | 50 (50-63) | 239 (219-252) | 3,080 (1,066-5,062) | 11,779 (10,995-12,402) | 283.5 (281.3-283.9) |
+| 200 | small | quinn-proto | this | 4 (3-4) | 6 (6-9) | 24 (21-26) | 0 (0-0) | 284.6 (284.2-284.9) |
+| 200 | mid3 | quinn-proto | main | 770 (768-772) | 814 (801-1,126) | 105 (104-107) | 630 (627-752) | 218.3 (206.5-226.6) |
+| 200 | mid3 | quinn-proto | this | 776 (775-777) | 780 (779-783) | 107 (106-107) | 0 (0-0) | 260.6 (260.6-260.8) |
+| 10 | small | quinn-proto | main | 2,444 (374-4,514) | 4,278 (3,965-4,591) | 4,716 (157-9,421) | 660 (646-675) | 14.1 (14.0-14.1) |
+| 10 | small | quinn-proto | this | 32 (31-33) | 38 (37-39) | 102 (97-115) | 0 (0-0) | 14.1 (14.1-14.1) |
+| 10 | mid3 | quinn-proto | main | 3,918 (3,502-4,391) | 8,108 (7,288-8,344) | 928 (255-1,477) | 950 (827-990) | 7.8 (7.4-7.9) |
+| 10 | mid3 | quinn-proto | this | 2,222 (2,219-2,226) | 2,864 (2,829-2,902) | 132 (130-132) | 0 (0-0) | 7.8 (7.8-7.8) |
 
 One worker that does something else for 3 ms of each pass (`BUSY=3000`), 5 rounds:
 
 | Mbit/s | | engine | | answer, median ms | answer, longest ms | longest connect, ms | packets declared lost | downloads, MB |
 |---|---|---|---|---|---|---|---|---|
-| 50 | small | quinn-proto | main | 77 (47-142) | 548 (352-591) | 1,072 (38-1,229) | 5,588 (5,415-5,815) | 65.9 (63.8-69.8) |
-| 50 | small | quinn-proto | this | 33 (27-35) | 50 (43-53) | 38 (32-61) | 0 (0-0) | 70.9 (70.9-70.9) |
-| 50 | small | native | main | 57 (46-110) | 155 (130-1,951) | 814 (35-1,072) | 4,806 (4,722-4,917) | 65.6 (64.1-70.1) |
-| 50 | small | native | this | 21 (18-22) | 32 (29-32) | 36 (32-49) | 0 (0-0) | 70.9 (70.9-71.0) |
-| 50 | mid3 | quinn-proto | main | 876 (874-884) | 910 (896-958) | 110 (109-113) | 1,325 (1,286-1,436) | 41.5 (39.6-44.1) |
-| 50 | mid3 | quinn-proto | this | 946 (935-1,046) | 957 (946-1,080) | 127 (120-147) | 0 (0-0) | 61.7 (61.7-61.7) |
-| 50 | mid3 | native | main | 852 (834-869) | 906 (836-952) | 117 (109-125) | 1,299 (1,263-1,435) | 41.2 (37.6-45.0) |
-| 50 | mid3 | native | this | 1,015 (917-1,050) | 1,047 (924-1,086) | 137 (121-144) | 0 (0-0) | 61.7 (61.7-61.7) |
-| 200 | small | quinn-proto | main | 28 (27-28) | 30 (30-36) | 18 (11-28) | 18,585 (18,541-18,651) | 254.9 (254.5-257.0) |
-| 200 | small | quinn-proto | this | 26 (23-30) | 38 (34-40) | 33 (18-36) | 0 (0-0) | 272.6 (263.6-281.5) |
-| 200 | small | native | main | 26 (26-26) | 40 (39-41) | 28 (14-85) | 14,726 (14,375-15,109) | 207.1 (203.3-221.4) |
-| 200 | small | native | this | 26 (24-30) | 37 (32-38) | 32 (18-36) | 0 (0-0) | 272.1 (266.5-279.3) |
-| 200 | mid3 | quinn-proto | main | 1,012 (1,000-1,015) | 1,020 (1,003-1,028) | 128 (126-129) | 1,155 (835-1,542) | 158.3 (144.2-178.3) |
-| 200 | mid3 | quinn-proto | this | 912 (902-920) | 929 (923-978) | 130 (124-134) | 0 (0-0) | 242.3 (239.0-245.3) |
-| 200 | mid3 | native | main | 881 (880-890) | 900 (895-902) | 121 (115-126) | 282 (160-580) | 215.0 (208.7-221.8) |
-| 200 | mid3 | native | this | 885 (873-893) | 905 (883-907) | 124 (118-124) | 0 (0-0) | 245.7 (244.3-247.1) |
+| 50 | small | quinn-proto | main | 140 (54-143) | 356 (202-509) | 39 (33-1,096) | 5,639 (5,499-5,731) | 65.9 (63.7-70.6) |
+| 50 | small | quinn-proto | this | 31 (30-37) | 53 (47-54) | 40 (36-42) | 0 (0-0) | 70.9 (70.9-70.9) |
+| 50 | small | native | main | 54 (47-106) | 154 (147-190) | 35 (33-1,035) | 4,764 (4,525-4,910) | 65.6 (64.5-67.0) |
+| 50 | small | native | this | 22 (18-37) | 52 (32-53) | 38 (34-47) | 0 (0-0) | 70.9 (70.8-71.0) |
+| 50 | mid3 | quinn-proto | main | 872 (869-879) | 899 (881-953) | 109 (108-117) | 1,361 (1,250-1,455) | 41.4 (40.6-42.6) |
+| 50 | mid3 | quinn-proto | this | 943 (939-1,046) | 1,002 (946-1,057) | 126 (121-138) | 0 (0-0) | 61.7 (61.7-61.7) |
+| 50 | mid3 | native | main | 864 (848-891) | 918 (879-937) | 115 (110-123) | 1,343 (1,189-1,459) | 43.2 (39.3-45.0) |
+| 50 | mid3 | native | this | 1,023 (922-1,029) | 1,039 (925-1,060) | 137 (121-147) | 0 (0-0) | 61.7 (61.7-61.8) |
+| 200 | small | quinn-proto | main | 27 (26-28) | 31 (28-36) | 25 (23-30) | 18,545 (18,324-18,723) | 255.4 (252.3-256.3) |
+| 200 | small | quinn-proto | this | 25 (23-30) | 37 (35-42) | 40 (34-49) | 0 (0-0) | 272.7 (262.5-281.0) |
+| 200 | small | native | main | 27 (25-28) | 41 (38-43) | 28 (12-114) | 14,850 (14,227-15,346) | 214.6 (203.3-223.6) |
+| 200 | small | native | this | 25 (24-28) | 34 (33-37) | 34 (15-36) | 0 (0-0) | 268.7 (264.6-272.3) |
+| 200 | mid3 | quinn-proto | main | 1,000 (994-1,016) | 1,013 (1,002-1,020) | 126 (114-129) | 777 (607-1,235) | 162.1 (158.1-200.2) |
+| 200 | mid3 | quinn-proto | this | 905 (898-917) | 921 (912-946) | 124 (123-133) | 0 (0-0) | 239.6 (235.1-245.1) |
+| 200 | mid3 | native | main | 880 (871-885) | 903 (884-922) | 120 (119-124) | 307 (190-325) | 210.4 (209.8-217.2) |
+| 200 | mid3 | native | this | 881 (876-887) | 893 (886-910) | 124 (122-127) | 0 (0-0) | 244.8 (243.3-245.7) |
 
 What is slower: some of `mid3`, where an answer of 1 MB beside 3 downloads needs eight round trips.
-On `main` the false losses keep those downloads at 60 to 86% of the interface at 50 Mbit/s, so that
-its queue is often empty. They fill it now, and what the sockets hold is on each round trip. That
-costs 6 and 12 ms of about 780 at 200 Mbit/s and 23 ms with one worker of the native engine at 50;
-the other five pairs without `BUSY` are faster than on `main`. A worker that is away for 3 ms at a
-time needs more in its sockets: at 50 Mbit/s the answer takes 0.95 s instead of 0.88 on the default
-engine and 1.02 instead of 0.85 on the native one, and the longest connect 127 and 137 ms instead
-of 110 and 117, while the downloads get half as much again. At 200 Mbit/s that worker's longest
-small answer is 38 ms instead of 30 on the default engine, and the longest connect 33 instead of 18.
+On `main` the false losses keep those downloads at 63 to 85% of what they get now at 50 Mbit/s, so
+that the interface's queue is often empty. They fill it now, and what the sockets hold is on each
+round trip.
+Without `BUSY` the medians are 2 and 6 ms of about 780 longer at 200 Mbit/s and 23 ms with one
+worker of the native engine at 50; the other five pairs are faster than on `main`. With four workers
+at 50 Mbit/s the longest answer on the default engine is 1.04 s here instead of 0.95 and the
+longest connect 139 ms instead of 110; in 12 more rounds of that pair (at the end of `raw.txt`) they
+were 0.91 instead of 0.97 s and 122 instead of 125 ms, so that is the spread of the rounds.
 
-With four workers at 200 Mbit/s up to 20 packets a run are still declared lost. The veth hands what
+A worker that is away for 3 ms at a time needs more in its sockets: at 50 Mbit/s the answer takes
+0.94 s instead of 0.87 on the default engine and 1.02 instead of 0.86 on the native one, and the
+longest connect 126 and 137 ms instead of 109 and 115, while the downloads get 1.4 to 1.5 times as
+much. At 200 Mbit/s that worker's longest small answer is 37 ms instead of 31 on the default engine,
+and the longest connect 40 ms instead of 25, and 34 instead of 28 on the native one.
+
+With four workers at 200 Mbit/s up to 36 packets a run are still declared lost. The veth hands what
 different CPUs send to different queues, and they overtake each other there: with the server on one
 CPU there were none in 8 runs (not in `raw.txt`).
+
+### A rate that changes
+
+`rates.py` gives the interface another rate every 20 s and starts another number of downloads with
+it: 17 minutes on each engine and each driver, `main` and `this` beside each other with the same
+phases ([`rates.txt`](full-socket/rates.txt)). `main` / `this`, over all phases of the same rate and
+number of downloads; the longest is the longest of all of them.
+
+| Mbit/s | downloads | phases | 100 bytes, median ms | longest ms | longest connect, ms | 1 MB, longest ms |
+|---|---|---|---|---|---|---|
+| 5 | 1 | 10 | 284 / 15 | 3,163 / 753 | 638 / 760 | 12,214 / 6,937 |
+| 5 | 3 | 6 | 568 / 70 | 3,484 / 966 | 7,672 / 1,662 | - |
+| 5 | 20 | 9 | 1,158 / 271 | 7,975 / 2,260 | 14,742 / 1,960 | - / 13,657 |
+| 20 | 1 | 15 | 68 / 5 | 905 / 166 | 150 / 78 | 2,797 / 986 |
+| 20 | 3 | 10 | 127 / 15 | 693 / 152 | 1,247 / 134 | 6,374 / 854 |
+| 20 | 20 | 5 | 280 / 39 | 5,369 / 96 | 1,608 / 80 | 13,486 / 9,008 |
+| 50 | 1 | 8 | 28 / 14 | 253 / 52 | 32 / 31 | 462 / 381 |
+| 50 | 3 | 19 | 56 / 7 | 787 / 87 | 106 / 53 | 1,755 / 739 |
+| 50 | 20 | 9 | 114 / 16 | 1,456 / 92 | 5,235 / 58 | 6,545 / 2,262 |
+| 100 | 1 | 10 | 14 / 3 | 163 / 30 | 16 / 16 | 366 / 185 |
+| 100 | 3 | 8 | 34 / 7 | 272 / 78 | 136 / 20 | 1,495 / 242 |
+| 100 | 20 | 17 | 61 / 8 | 3,461 / 75 | 5,142 / 116 | 3,433 / 318 |
+| 200 | 1 | 16 | 7 / 3 | 127 / 11 | 32 / 11 | 381 / 90 |
+| 200 | 3 | 10 | 14 / 5 | 259 / 67 | 20 / 20 | 392 / 125 |
+| 200 | 20 | 8 | 28 / 9 | 372 / 32 | 13,095 / 30 | 1,422 / 198 |
+
+In the 156 phases with downloads in which both answered, the median small answer was faster in 151,
+the same in one and 1 to 5 ms slower in 4; in 4 more, with 20 downloads, `main` answered none. Of
+the medians in the table none is worse. The longest connect at 5 Mbit/s beside one download is: 760
+ms instead of 638. 142,502 of 16.4 million packets were declared lost on `main`, and 16 of 16.2
+million now. What failed, 5 answers of 1 MB on `main` and 6 now, did so at 5 Mbit/s beside 20
+downloads, where the share of one is too little for 1 MB in the 20 s of a phase.
+
+### Connections that take turns
+
+With `FAIR=1` the interface keeps a queue for each connection and takes turns between them, as
+fq_codel does, the default of most distributions (it needs `tc`; this kernel has no fq_codel, so it
+is HTB with 64 classes). Four workers, 50 Mbit/s, 5 rounds ([`turns.txt`](full-socket/turns.txt)):
+
+| | engine | | answer, median ms | answer, longest ms | longest connect, ms | packets declared lost | downloads, MB |
+|---|---|---|---|---|---|---|---|
+| small, 60 downloads | quinn-proto | main | 375 (165-7,940) | 6,542 (3,792-7,940) | 12,177 (5,599-12,347) | 2,303 (2,193-2,476) | 70.8 (70.7-70.8) |
+| small, 60 downloads | quinn-proto | this | 12 (10-16) | 51 (29-56) | 258 (232-288) | 0 (0-0) | 71.0 (70.9-71.0) |
+| small, 60 downloads | native | main | 82 (25-321) | 1,752 (564-5,945) | 12,108 (11,006-12,286) | 3,217 (2,903-3,404) | 70.9 (70.8-70.9) |
+| small, 60 downloads | native | this | 11 (10-14) | 35 (25-84) | 257 (191-287) | 0 (0-0) | 71.2 (71.2-71.3) |
+| small | quinn-proto | main | 112 (1-341) | 1,238 (246-3,761) | 133 (58-338) | 1,215 (1,181-1,485) | 71.1 (71.0-71.1) |
+| small | quinn-proto | this | 7 (5-11) | 31 (16-42) | 52 (10-80) | 0 (0-0) | 71.1 (71.1-71.1) |
+| small | native | main | 4 (0-7) | 514 (226-951) | 84 (54-1,011) | 1,521 (1,335-1,697) | 71.1 (71.0-71.1) |
+| small | native | this | 5 (4-9) | 21 (11-40) | 78 (28-139) | 0 (0-0) | 71.1 (71.1-71.2) |
+| mid3 | quinn-proto | main | 953 (866-964) | 979 (920-2,714) | 104 (104-105) | 1,782 (1,581-2,172) | 49.1 (43.8-55.4) |
+| mid3 | quinn-proto | this | 842 (809-876) | 876 (862-935) | 106 (104-110) | 0 (0-0) | 62.0 (62.0-62.0) |
+| mid3 | native | main | 967 (839-991) | 1,018 (849-1,146) | 104 (103-409) | 1,518 (914-1,813) | 50.8 (40.1-55.1) |
+| mid3 | native | this | 934 (888-946) | 982 (974-1,200) | 106 (103-119) | 0 (0-0) | 62.0 (62.0-62.0) |
+
+Such an interface does not make a small answer wait behind the downloads of others, but the server's
+own socket did, on either engine. The native engine's median is 5 ms instead of 4 beside 20 downloads,
+within the spread of its rounds, and its longest answer 21 ms instead of 514.
 
 ## Paths that reorder
 
