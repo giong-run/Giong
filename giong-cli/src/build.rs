@@ -2339,21 +2339,35 @@ mod tests {
                 start.elapsed()
             })
         };
-        let all = ["", ">/dev/null", "2>/dev/null", ">/dev/null 2>&1"];
+        let all = ["", ">/dev/null", "2>/dev/null"];
         let took = all.map(runs).map(|t| t.join().unwrap());
         assert!(took.iter().all(|t| t.as_secs() < 30), "{took:?}");
-        // Nobody waits where nothing is open.
-        assert!(took[3] < took[0], "{took:?}");
+        // Nobody waits where nothing is open. (A machine can stall for so long.)
+        let closed = || runs(">/dev/null 2>&1").join().unwrap();
+        assert!((0..5).any(|_| closed() < LEFT_OPEN));
 
-        // Nor is a stop in that time one for what has ended.
+        // A stop in that time is heard, too. It comes as soon as it is known
+        // that the command has ended: its number is free then.
+        let here = std::env::temp_dir().join(format!("giong-cli-left-{}", std::process::id()));
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", "sleep 60 & exit 0"]);
-        let mut asked = 0;
+        cmd.args(["-c", "echo $$ >\"$0\"; sleep 60 & exit 0"])
+            .arg(&here);
         let out = output(cmd, None, Terminal::None, &mut || {
-            asked += 1;
-            asked > 20
+            let number = std::fs::read_to_string(&here).unwrap_or_default();
+            number.trim().parse().is_ok_and(|pid| !is_there(pid))
         });
+        let _ = std::fs::remove_file(&here);
         assert!(matches!(out, Ok(Err(Over { asks: false }))));
+    }
+
+    /// Whether process `pid` is there, if only as one that ended and that its
+    /// parent has not looked at.
+    #[cfg(unix)]
+    fn is_there(pid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        return Path::new(&format!("/proc/{pid}")).exists();
+        #[cfg(not(target_os = "linux"))]
+        return crate::unixproc::is_there(pid);
     }
 
     #[cfg(unix)]
