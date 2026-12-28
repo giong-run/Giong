@@ -4,8 +4,12 @@
 //! edit of every requirement changes only those bytes, and reading the
 //! result again finds the same dependencies with the new requirements; a
 //! moved requirement allows the release it was moved to.
+//!
+//! And what `giong add` writes into it: a new dependency in the form of any
+//! that is there, with every byte of the text kept.
 #![no_main]
 
+use giong_cli_fuzz::deps::{package_value, Dependency};
 use giong_cli_fuzz::host::Version;
 use giong_cli_fuzz::lockfile::parse_lock;
 use giong_cli_fuzz::manifest::{allows, apply, moved_req, parse_req, scan, Change};
@@ -66,5 +70,20 @@ fuzz_target!(|data: &[u8]| {
         if b.req_span.is_some() {
             assert_eq!(a.req.as_deref(), Some("1.5.0"), "{text:?} -> {out:?}");
         }
+    }
+
+    let _ = package_value(text, "build");
+    let table = ["dependencies"];
+    for d in deps.iter().filter(|d| d.table == "dependencies").take(8) {
+        let new = Dependency::read(text, &table, &d.key).and_then(|l| l.sibling(&d.key, "giong-x"));
+        let Some(new) = new else { continue };
+        let out = new.write_into(text, &table);
+        let more = out.len() - text.len();
+        let same = out.bytes().zip(text.bytes()).take_while(|(a, b)| a == b).count();
+        // The rest may begin like the new line: any split that fits will do.
+        assert!(
+            (0..=same).any(|at| text.as_bytes()[at..] == out.as_bytes()[at + more..]),
+            "{text:?} -> {out:?}"
+        );
     }
 });

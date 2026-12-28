@@ -390,6 +390,26 @@ impl<S> Req<S> {
         self.http.header_str(name)
     }
 
+    /// The value of the cookie `name` (case-sensitive), as the client sent
+    /// it: see [`Request::cookie`](giong_http::Request::cookie). Set one with
+    /// [`Response::cookie`](crate::Response::cookie).
+    ///
+    /// ```
+    /// use giong_web::{Error, Req, Response};
+    ///
+    /// async fn me(req: Req) -> Result<Response, Error> {
+    ///     let Some(session) = req.cookie("session") else {
+    ///         return Ok(Response::redirect(303, "/login"));
+    ///     };
+    ///     // Look the session up: the client can send any value.
+    ///     # let _ = session;
+    ///     # Ok(Response::new(204))
+    /// }
+    /// ```
+    pub fn cookie(&self, name: &str) -> Option<&str> {
+        self.http.cookie(name)
+    }
+
     /// The request body, received in full before the handler runs (within
     /// the server's `max_body_size`). Empty on a route that reads its body
     /// as a stream: see [`body_stream`](Self::body_stream).

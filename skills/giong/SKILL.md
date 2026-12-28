@@ -62,7 +62,7 @@ deployment notes and the error code index. With neither, read
 10. **giong-web handlers** are `async fn(Req<S>) -> Result<Response, Error>`. Use `?`: a giong
     error becomes the right status (an unreachable database is a `503`), anything else a
     `500` whose cause is logged, never sent. `req.param::<T>("id")?`, `req.query::<T>()?`,
-    `req.json::<T>()?`, `json(200, &value)`, `Error::not_found("code", msg)`.
+    `req.json::<T>()?`, `req.form::<T>()?`, `json(200, &value)`, `Error::not_found("code", msg)`.
 11. **Shutdown**: `shutdown_on_signals(true)` and `shutdown_grace(Duration)` on the builder;
     `giong::until_shutdown(fut)` around waits in your own accept loops.
 12. **A request can arrive twice.** A client that gets no answer sends the same request again,
@@ -75,7 +75,7 @@ Take the first that fits:
 | Job | Use | Not |
 |---|---|---|
 | HTTP/1.1, HTTP/2 server | `giong-http` (`Server::serve`, `serve_tls` with feature `tls`) | hyper, axum |
-| Routing, JSON, middleware | `giong-web` (`Router`, `RequestId`, `Logger`, `Cors`, `Compression`, `Timeout`, `RateLimit`, `Metrics`; `Jwt` with feature `jwt`, `Otlp` with feature `otlp`; `Req::multipart` for uploads) | axum, tower-http, jsonwebtoken, multer, opentelemetry-otlp |
+| Routing, JSON, middleware | `giong-web` (`Router`, `RequestId`, `Logger`, `Cors`, `Compression`, `Timeout`, `RateLimit`, `Metrics`; `Jwt` with feature `jwt`, `Otlp` with feature `otlp`; `Req::multipart` for uploads, `Req::cookie` and `SetCookie`, `Response::redirect`) | axum, tower-http, jsonwebtoken, multer, opentelemetry-otlp |
 | WebSocket | `giong-http` feature `websocket` (`giong_web::websocket` with giong-web's) | tokio-tungstenite |
 | Metrics for Prometheus | `giong::metrics::Registry` and giong-web's `metrics::route` | prometheus, metrics |
 | Locks, semaphores, notifications | `giong::sync::{Mutex, RwLock, Semaphore, Notify, watch, broadcast}` | `tokio::sync` |
@@ -159,6 +159,7 @@ the cause and the fix.
 | You want | Run |
 |---|---|
 | Start a project | `giong new api` (a users API on SQLite; templates `web`, `grpc`, `worker`; `--db postgres`, `mysql`, `sqlite`, `redis`, comma-separated, or `none`; `--tls`) |
+| A store in the project I have | `giong add postgres`, `mysql` or `redis` (crate, variable, files; put the lines it prints, `snippets` with `--json`, into the code, the last of each file first) |
 | Teach this project to your agent | `giong ai init` (`giong new` does it) |
 | Work on it | `giong dev --background`, once (see Local development) |
 | Is my machine right? | `giong doctor` |
@@ -183,7 +184,7 @@ One project folder, one runner, on this machine, like `npm run dev`:
    another binary or address than it serves. A failed build says why (`GIONG-E5009`) and keeps
    watching: fix the code.
 2. Edit the code. `giong dev` rebuilds and swaps the service by itself, without refusing a
-   connection.
+   connection. `giong dev restart` starts it again without a change to the code.
 3. After each edit, `giong dev wait --json` returns once the build of the files as they are
    now serves (exit 0), or with the error that stopped it (exit 1); then try it with `curl`
    on the printed address.

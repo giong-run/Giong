@@ -748,9 +748,9 @@ fn run(args: &Args) -> Result<Report, Failure> {
     sandbox.say();
     r.data("build_sandbox", sandbox.to_json());
     let prepare = |until: Option<Instant>| {
-        let show = if echo { show_status } else { |_: &str| {} };
+        let mut show = if echo { show_status } else { |_: &str| {} };
         let (dir, rest) = (&project.root, &args.rest);
-        let build = Build::prepare_until(dir, "test", rest, &sandbox, until, show);
+        let build = Build::prepare_until(dir, "test", rest, &sandbox, until, &mut show);
         build.map(|b| b.with_dotenv(&dotenv))
     };
     let mut runs = Vec::new();

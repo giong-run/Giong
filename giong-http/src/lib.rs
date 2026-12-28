@@ -101,6 +101,7 @@ mod budget;
 mod chunked;
 #[cfg(feature = "client")]
 pub mod client;
+mod cookie;
 mod date;
 #[cfg(test)]
 mod fuzz_tests;
@@ -137,6 +138,7 @@ mod trailers;
 pub mod websocket;
 
 pub use body::{BodySender, BodyStream, StreamBody};
+pub use cookie::{SameSite, SetCookie};
 #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
 pub use handoff::{handoff_stats, HandoffStats};
 pub use request::{Request, Version};
