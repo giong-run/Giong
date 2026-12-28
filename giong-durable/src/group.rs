@@ -40,7 +40,7 @@ pub(crate) trait Backend: 'static {
 
     /// Makes every item durable, in one commit, and says for each whether
     /// it was written (`false`: the journal already held an entry at its
-    /// place, which is left as it was).
+    /// place, which is left as it was, or the workflow is another worker's).
     fn commit(&self, batch: &[Self::Item]) -> impl Future<Output = Result<Vec<bool>, Error>>;
 
     /// The error for an item that was not written.

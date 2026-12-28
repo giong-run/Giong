@@ -193,8 +193,9 @@ pub trait Store: 'static {
     fn release(&self) -> impl Future<Output = Result<(), Error>>;
 
     /// Takes over up to `max` unfinished workflows that no worker holds and
-    /// that have one of `names`, and returns them. None means there are none
-    /// left.
+    /// that have one of `names`, and returns them. None means that none can
+    /// be had now: one whose record is just being written is left for the
+    /// next time.
     fn claim(
         &self,
         names: &[String],

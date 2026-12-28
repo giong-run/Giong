@@ -1707,7 +1707,7 @@ async fn claim_abandoned<J: Journal>(e: Rc<Engine<J>>, mut more: bool) {
     }
 }
 
-/// Takes over some of the workflows nobody holds; false if there are none.
+/// Takes over some of the workflows nobody holds; false if none can be had now.
 async fn claim<J: Journal>(e: &Engine<J>) -> Result<bool, Error> {
     let losses = e.losses.get();
     let taking = e.taking();

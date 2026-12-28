@@ -13,6 +13,8 @@ use std::rc::Rc;
 use std::task::Poll;
 use std::time::Duration;
 
+#[cfg(all(unix, feature = "postgres"))]
+use crate::postgres::PgJournal;
 use crate::store::{self, Key, Kind, Loaded, Message, Record, Start, Store, Wait};
 use crate::tests::{random, seeds};
 use crate::{Error, MemoryJournal};
@@ -387,7 +389,6 @@ fn a_file_answers_as_memory_does() {
 #[cfg(all(unix, feature = "postgres"))]
 #[test]
 fn postgres_answers_as_memory_does() {
-    use crate::postgres::PgJournal;
     use giong_postgres::{Config, Pool};
     let Some(url) = pg::url("postgres") else {
         return;
@@ -417,7 +418,6 @@ fn postgres_answers_as_memory_does() {
 #[cfg(all(unix, feature = "postgres"))]
 #[test]
 fn postgres_asks_no_standby() {
-    use crate::postgres::PgJournal;
     use giong_postgres::{Config, Pool};
     async fn refused<T: std::fmt::Debug>(ask: impl AsyncFn() -> Result<T, Error>) {
         for _ in 0..1000 {
@@ -459,7 +459,6 @@ fn postgres_asks_no_standby() {
 #[cfg(all(unix, feature = "postgres"))]
 #[test]
 fn only_a_live_worker_takes_over_and_only_from_a_dead_one() {
-    use crate::postgres::PgJournal;
     use giong_postgres::{Config, Pool};
     use std::cell::RefCell;
     let name = format!("alike_{}_leases", std::process::id());
@@ -525,8 +524,8 @@ fn only_a_live_worker_takes_over_and_only_from_a_dead_one() {
         let slow = Rc::new(worker(5, HOUR).await);
         let mut other = pool.get().await.unwrap();
         let tx = other.transaction().await.unwrap();
-        let change = "UPDATE giong_durable_workflows SET stuck = 'why' WHERE key = 'a/4'";
-        assert_eq!(tx.execute(change, &[]).await.unwrap(), 1);
+        let hold = "LOCK TABLE giong_durable_workflows IN EXCLUSIVE MODE";
+        tx.batch_execute(hold).await.unwrap();
         let lease = Duration::from_secs(1);
         let (began, taking) = loop {
             // Anew if this machine stood still for longer than the lease.
@@ -570,7 +569,6 @@ fn only_a_live_worker_takes_over_and_only_from_a_dead_one() {
         // A worker that begins again waits for the starts it has on their
         // way: they are there before others look for what its old lease left.
         let tx = other.transaction().await.unwrap();
-        let hold = "LOCK TABLE giong_durable_workflows IN EXCLUSIVE MODE";
         tx.batch_execute(hold).await.unwrap();
         let both = Rc::new(both);
         let done = Rc::new(RefCell::new(Vec::new()));
@@ -595,6 +593,111 @@ fn only_a_live_worker_takes_over_and_only_from_a_dead_one() {
         both.start(start(9)).await.unwrap();
         both.register(HOUR).await.unwrap();
         assert_eq!(claim(&taker).await.len(), 2);
+    });
+}
+
+/// Takes over from a worker whose record is under way, or was suspended in
+/// the middle of it: it waits for no lock with its own row locked, or it
+/// could not renew its lease. What is locked it takes over later.
+#[cfg(all(unix, feature = "postgres"))]
+#[test]
+fn a_take_over_waits_for_no_record() {
+    let start = |key: &str, run| Start {
+        key: key.into(),
+        run,
+        input: Rc::default(),
+    };
+    on_postgres("busy", async |pool| {
+        let [first, second, taker] = [(); 3].map(|()| PgJournal::new(pool.clone()));
+        for (j, keys) in [(&first, &["a/1", "a/2", "a/3"][..]), (&second, &["a/4"])] {
+            j.register(HOUR).await.unwrap();
+            for (key, run) in keys.iter().zip(1..) {
+                j.start(start(key, run)).await.unwrap();
+            }
+            j.release().await.unwrap();
+        }
+        taker.register(HOUR).await.unwrap();
+        let mut other = pool.get().await.unwrap();
+        let tx = other.transaction().await.unwrap();
+        let lock = "SELECT 1 FROM giong_durable_workflows WHERE key = 'a/2' FOR SHARE";
+        tx.query(lock, &[]).await.unwrap();
+        let soon = async || {
+            let taken = giong::time::timeout(Duration::from_secs(10), claim(&taker)).await;
+            let taken = taken.expect("it waits for the lock");
+            taken.iter().map(|w| w[..3].to_owned()).collect::<Vec<_>>()
+        };
+        // Those of the same worker and of the next one.
+        assert_eq!(soon().await, ["a/1", "a/3", "a/4"]);
+        tx.commit().await.unwrap();
+        assert_eq!(soon().await, ["a/2"]);
+        let workers = "SELECT id FROM giong_durable_workers";
+        assert_eq!(pool.query(workers, &[]).await.unwrap().len(), 1);
+    });
+}
+
+/// A worker that was replaced, and does not know it yet, may start another
+/// workflow: it is found by those who are there when that one is shut down,
+/// and within a lease when it dies.
+#[cfg(all(unix, feature = "postgres"))]
+#[test]
+fn what_a_replaced_worker_started_is_found() {
+    let start = |key: &str, run| Start {
+        key: key.into(),
+        run,
+        input: Rc::default(),
+    };
+    on_postgres("started_late", async |pool| {
+        let taker = PgJournal::new(pool.clone());
+        let lease = Duration::from_millis(50);
+        let expire = "UPDATE giong_durable_workers SET until = 1 WHERE until > 0";
+        let mut run = 0;
+        // Its row is deleted, or stays for what is left of `other`.
+        for first in ["a/first", "other/first"] {
+            for dies in [false, true] {
+                let at = format!("{first}, dies: {dies}");
+                let was = PgJournal::new(pool.clone());
+                was.register(HOUR).await.unwrap();
+                run += 2;
+                let known = start(&format!("{first}{run}"), run);
+                was.start(known).await.unwrap();
+                pool.execute(expire, &[]).await.unwrap();
+                taker.register(lease).await.unwrap();
+                taker.renew(HOUR).await.unwrap();
+                claim(&taker).await;
+
+                let late = format!("a/late{run}");
+                was.start(start(&late, run + 1)).await.unwrap();
+                match dies {
+                    true => giong::time::sleep(2 * lease).await,
+                    false => was.release().await.unwrap(),
+                }
+                let taken = claim(&taker).await;
+                assert!(
+                    taken.iter().any(|w| w.starts_with(&late)),
+                    "{at}: {taken:?}"
+                );
+            }
+        }
+    });
+}
+
+/// Runs `body` with a database of its own that has the journal's tables.
+#[cfg(all(unix, feature = "postgres"))]
+fn on_postgres(name: &str, body: impl AsyncFnOnce(giong_postgres::Pool)) {
+    use giong_postgres::{Config, Pool};
+    let name = format!("alike_{}_{name}", std::process::id());
+    let (Some(admin), Some(url)) = (pg::url("postgres"), pg::url(&name)) else {
+        return;
+    };
+    giong::block_on(async {
+        let pool = |url: &str| Pool::new(Config::from_url(url).unwrap(), 4);
+        for sql in ["DROP DATABASE IF EXISTS", "CREATE DATABASE"] {
+            let sql = format!("{sql} {name}");
+            pool(&admin).batch_execute(&sql).await.unwrap();
+        }
+        let pool = pool(&url);
+        PgJournal::migrate(&pool).await.unwrap();
+        body(pool).await;
     });
 }
 
@@ -717,7 +820,17 @@ async fn takes_what_was_sent_to_its_own<J: Store>(was: &J, is: &J) {
         is.append(&one, record(2, None)),
     ];
     assert!(together(all).await.iter().all(Result::is_ok));
-    for run in 0..3 {
+    // With the end of the workflow beside it: that comes after it.
+    let (last, id) = (start(3), ids(3).await);
+    let end = Record {
+        kind: Kind::Finish,
+        ..record(2, None)
+    };
+    let all = vec![is.append(&last, record(1, id)), is.append(&last, end)];
+    assert!(together(all).await.iter().all(Result::is_ok));
+    let ended = is.answer(&last.key).await.unwrap();
+    assert_eq!(ended, Some(store::Answer::Ended(vec![0])));
+    for run in 0..4 {
         assert_eq!(ids(run).await, None, "{run}");
     }
 }
@@ -727,7 +840,6 @@ async fn takes_what_was_sent_to_its_own<J: Store>(was: &J, is: &J) {
 #[cfg(all(unix, feature = "postgres"))]
 #[test]
 fn postgres_gives_a_message_to_the_worker_that_has_the_workflow() {
-    use crate::postgres::PgJournal;
     use giong_postgres::{Config, Pool};
     let name = format!("alike_{}_messages", std::process::id());
     let (Some(admin), Some(url)) = (pg::url("postgres"), pg::url(&name)) else {

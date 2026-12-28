@@ -1479,7 +1479,7 @@ Raised by giong-durable, recording a step. In code: `giong::error::Code::Durable
 
 ## What happened
 
-Two executions of the same workflow ran at once, and the other one recorded this step first. That happens when a worker stopped answering for longer than its lease, another worker took its workflows over, and the first came back in the middle of a step. The journal keeps the first record; a transactional step that comes second is rolled back with its writes.
+Two executions of the same workflow ran at once, and the other one recorded this step first, or has the workflow now. That happens when a worker stopped answering for longer than its lease, another worker took its workflows over, and the first came back in the middle of a step. The journal keeps the first record. A message, the end of the workflow and a transactional step it takes only from the worker that has the workflow: a transactional step of the other one is rolled back with its writes, and the message is still there.
 
 The engine handles this by itself: the second execution stops, and the workflow goes on where its lease is.
 

@@ -46,7 +46,7 @@ pub struct Run<J: Journal> {
     /// The start is not in the journal yet.
     pub(crate) unstarted: bool,
     /// The message that the open step received: consumed with its record.
-    takes: Option<u64>,
+    pub(crate) takes: Option<u64>,
     /// The step that began and has not ended, by the name it is recorded
     /// under.
     open: Option<Rc<str>>,
