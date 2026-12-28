@@ -165,7 +165,13 @@ async fn recv_exactly(tls: &TlsStream, n: usize) -> Vec<u8> {
     while got.len() < n {
         let data = timeout(Duration::from_secs(20), tls.recv())
             .await
-            .expect("data within 20 s")
+            .unwrap_or_else(|_| {
+                let side = if tls.is_ktls() { "kernel" } else { "rustls" };
+                panic!(
+                    "the {side} side got {} of {n} bytes, then nothing for 20 s",
+                    got.len()
+                )
+            })
             .unwrap();
         assert!(!data.is_empty(), "closed after {} of {n} bytes", got.len());
         got.extend_from_slice(&data);
