@@ -226,9 +226,12 @@ impl<'a> Pack<'a> {
             *n += 3 * Pack::NUMBER + 1;
             return;
         }
-        let (mut before, mut d) = match v.checked_duration_since(self.base) {
-            Some(after) => (false, after),
-            None => (true, self.base.duration_since(*v)),
+        // Compared first: on Windows a time up to a tick of the clock before
+        // another one passes for zero after it.
+        let mut before = *v < self.base;
+        let mut d = match before {
+            true => self.base.duration_since(*v),
+            false => v.duration_since(self.base),
         };
         let mut n = match i64::try_from(d.as_nanos()) {
             Ok(n) if before => -n,
@@ -360,8 +363,17 @@ mod tests {
 
     /// What `f` writes for `value` and then reads into `blank`, and how many
     /// bytes it took.
-    fn through<T>(mut value: T, mut blank: T, f: impl Fn(&mut Pack<'_>, &mut T)) -> (T, usize) {
-        let (mut bytes, base) = (Vec::new(), Instant::now());
+    fn through<T>(value: T, blank: T, f: impl Fn(&mut Pack<'_>, &mut T)) -> (T, usize) {
+        through_at(Instant::now(), value, blank, f)
+    }
+
+    fn through_at<T>(
+        base: Instant,
+        mut value: T,
+        mut blank: T,
+        f: impl Fn(&mut Pack<'_>, &mut T),
+    ) -> (T, usize) {
+        let mut bytes = Vec::new();
         f(&mut Pack::save(&mut bytes, base), &mut value);
         // Another field after it, which must be found.
         let mut mark = 0x55;
@@ -428,23 +440,34 @@ mod tests {
         let now = Instant::now();
         let hour = Duration::from_secs(3600);
         let century = hour * 24 * 36_525;
-        for t in [
-            now + century * 3,
-            now + century * 1000 + Duration::from_nanos(1),
-            now - century * 3,
-            now + Duration::from_nanos(i64::MAX as u64),
-            now - Duration::from_nanos(i64::MAX as u64),
-            now + Duration::from_nanos(1 << 63),
-            now - Duration::from_nanos(1 << 63),
-            now,
-            now + hour,
-            now - Duration::from_nanos(1),
-            now - Duration::from_millis(1),
-        ] {
-            assert_eq!(through(t, now + hour * 2, |p, v| p.instant(v)).0, t);
+        let ns = Duration::from_nanos;
+        let after = [
+            Duration::ZERO,
+            hour,
+            ns(i64::MAX as u64),
+            ns(1 << 63),
+            century * 3,
+            century * 1000 + ns(1),
+        ];
+        let before = [
+            ns(1),
+            ns(100),
+            Duration::from_millis(1),
+            ns(i64::MAX as u64),
+            ns(1 << 63),
+            century * 3,
+        ];
+        // The clock of Windows does not go back that many years.
+        let before = before.iter().filter_map(|&d| now.checked_sub(d));
+        let times: Vec<Instant> = after.iter().map(|&d| now + d).chain(before).collect();
+        assert!(times.len() == 12 || cfg!(windows) && times.len() >= 9);
+        for t in times {
+            let far = now + hour * 2;
+            assert_eq!(through_at(now, t, far, |p, v| p.instant(v)).0, t);
             let (some, none) = (Some(t), None);
-            assert_eq!(through(some, none, |p, v| p.option_instant(v)).0, some);
-            assert_eq!(through(none, some, |p, v| p.option_instant(v)).0, none);
+            let pass = |t, blank| through_at(now, t, blank, |p, v| p.option_instant(v)).0;
+            assert_eq!(pass(some, none), some);
+            assert_eq!(pass(none, some), none);
         }
     }
 
