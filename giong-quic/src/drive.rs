@@ -576,7 +576,10 @@ impl State {
                 break;
             };
             if let Some(Some(c)) = self.conns.get_mut(i) {
-                c.in_line = false;
+                // It may be the slot's connection before that got in line.
+                if !std::mem::take(&mut c.in_line) {
+                    continue;
+                }
                 // Not worth it after a turn that had only made enough.
                 if self.slow {
                     self.ep.conn(i).waited(waited);
@@ -1410,11 +1413,13 @@ impl Shared {
         self.st.borrow_mut().give_up_all();
     }
 
-    /// A turn as the task has that sends for a full socket.
+    /// A turn as the task has that sends for a full socket. The connection
+    /// that had slot `h` before was in line.
     #[cfg(test)]
-    pub(crate) fn turn_in_line(&self) {
+    pub(crate) fn turn_in_line(&self, h: usize) {
         let sock = self.sock();
         let mut st = self.st.borrow_mut();
+        st.line.push(h, 0, Instant::now());
         st.turn(&sock, Instant::now(), false);
         st.wake = false;
     }
@@ -2516,9 +2521,10 @@ mod tests {
     #[test]
     fn who_is_in_line_leaves_the_timers_alone() {
         giong::block_on(async {
+            // Before every deadline that the connection has by itself.
+            let past = Instant::now();
             let (listener, s, _ep, _c) = native_pair().await;
             let now = Instant::now();
-            let past = now.checked_sub(Duration::from_millis(1)).unwrap();
             {
                 let mut st = listener.st.borrow_mut();
                 (st.full, st.wake, st.comes) = (true, false, Some(now));
@@ -3333,21 +3339,27 @@ mod tests {
             giong::block_on(async {
                 let ([first, _second], cc) = early_servers();
                 let c = endpoint(native, None).unwrap();
-                let to = first.local_addr().unwrap();
-                let conn = c.connect(to, "localhost", &cc).await.unwrap();
-                giong::time::sleep(PAUSE).await;
-                conn.close(0, b"");
                 // Never answers.
                 let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-                let to = silent.local_addr().unwrap();
-                let conn = c.connect_early(to, "localhost", &cc).await.unwrap();
+                let conn = loop {
+                    let to = first.local_addr().unwrap();
+                    let conn = c.connect(to, "localhost", &cc).await.unwrap();
+                    giong::time::sleep(PAUSE).await;
+                    conn.close(0, b"");
+                    let to = silent.local_addr().unwrap();
+                    let early = c.connect_early(to, "localhost", &cc);
+                    // Or the server's ticket had not come yet.
+                    if let Ok(conn) = giong::time::timeout(PAUSE, early).await {
+                        break conn.unwrap();
+                    }
+                };
                 let mut s = conn.open_uni().await.unwrap();
                 assert!(s.is_early());
                 s.write_all(b"early").await.unwrap();
                 s.finish().unwrap();
                 match &c.engine() {
-                    Engine::Native(sh) => sh.turn_in_line(),
-                    Engine::Quinn(sh) => sh.turn_in_line(),
+                    Engine::Native(sh) => sh.turn_in_line(conn.h),
+                    Engine::Quinn(sh) => sh.turn_in_line(conn.h),
                 }
                 assert_eq!(conn.stats().sent_datagrams, 0, "{}", engine(native));
                 for _ in 0..100 {
