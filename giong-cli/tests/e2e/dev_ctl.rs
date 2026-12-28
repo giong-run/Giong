@@ -3275,17 +3275,7 @@ fn a_build_that_says_it_accepts_has_started() {
     if !has_command("dev") || !toolchain("a_build_that_says_it_accepts_has_started") {
         return;
     }
-    let dir = TempDir::new("devctl-accepts");
-    new_package(
-        &dir,
-        "devctl",
-        "\n[dependencies]\ngiong = { path = \"fakegiong\" }\n",
-    );
-    dir.write(
-        "fakegiong/Cargo.toml",
-        "[package]\nname = \"giong\"\nversion = \"1.6.0\"\nedition = \"2021\"\n",
-    );
-    dir.write("fakegiong/src/lib.rs", "");
+    let dir = project_with_giong("devctl-accepts");
     let bound = "ready.write_all(b\"\\n\").unwrap();";
     assert!(HOLDS_A_REQUEST.contains(bound));
     let service = HOLDS_A_REQUEST.replace(
@@ -3295,7 +3285,6 @@ fn a_build_that_says_it_accepts_has_started() {
     ready.write_all(b\"\\na\").unwrap();",
     );
     dir.write("src/main.rs", &service);
-    std::fs::create_dir_all(dir.join("home")).unwrap();
     let _stop = StopOnDrop(&dir);
     let port = free_port();
     known_address(&dir, port);
@@ -3323,6 +3312,93 @@ fn a_build_that_says_it_accepts_has_started() {
         }
     }
     panic!("ready came {waited:?} ms after each build said that it accepts");
+}
+
+/// A build that binds and then dies has not started, and is never `ready`.
+/// The first one's listener does not say that it is asked for connections,
+/// as with an older giong. The second has two and only one of them says so:
+/// the other one's worker failed before it accepted.
+#[cfg(unix)]
+#[test]
+fn a_build_that_dies_before_all_its_listeners_accept_has_not_started() {
+    let name = "a_build_that_dies_before_all_its_listeners_accept_has_not_started";
+    if !has_command("dev") || !toolchain(name) {
+        return;
+    }
+    for (tag, signs) in [
+        ("devctl-dies-bound", "\\n"),
+        ("devctl-dies-half", "\\n\\na"),
+    ] {
+        let dir = project_with_giong(tag);
+        let _stop = StopOnDrop(&dir);
+        let port = free_port();
+        known_address(&dir, port);
+        // One of a few: a machine that stands still lets the build live past
+        // the 200 ms, and it counts as started then, rightly.
+        let caught = (0..6).any(|round| {
+            dir.write(
+                "src/main.rs",
+                &format!(
+                    r#"use std::io::Write;
+use std::os::fd::FromRawFd;
+fn main() {{
+    println!("round {round}");
+    let fd = std::env::var("GIONG_DEV_READY").unwrap();
+    let fd = fd.split('=').next().unwrap().parse().unwrap();
+    let mut ready = unsafe {{ std::os::unix::net::UnixStream::from_raw_fd(fd) }};
+    ready.write_all(b"{signs}").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    std::process::exit(3);
+}}
+"#
+                ),
+            );
+            let words = if round == 0 { "--background" } else { "wait" };
+            dev(&dir, &[words], port).run();
+            let mut v = giong_json::Value::Null;
+            wait_for("the build to have died", Duration::from_secs(60), || {
+                v = status(&dir, port);
+                v["data"]["state"] == "failed"
+            });
+            let caught = v["data"]["failure"]["stage"] == "start";
+            // Every one before it was ready, and died after that.
+            let ready = round + usize::from(!caught);
+            assert_eq!(events(&dir, "ready"), ready, "{tag}: {v:#}");
+            caught
+        });
+        assert!(caught, "{tag}: every build that died was ready before");
+    }
+}
+
+/// `giong dev stop` ends the wait for a save at once: the runner used to see
+/// it when that wait of 250 ms was over.
+#[cfg(unix)]
+#[test]
+fn a_stop_ends_the_wait_for_a_save() {
+    if !has_command("dev") || !toolchain("a_stop_ends_the_wait_for_a_save") {
+        return;
+    }
+    let dir = project("devctl-stop-seen");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    // The best of a few: a busy machine makes any one of them late. None could
+    // be this soon without: the runner has just begun a wait when it has
+    // answered `giong dev wait`.
+    let mut seen = Vec::new();
+    for _ in 0..6 {
+        dev(&dir, &["--background"], port).run().expect_code(0);
+        let pid = status(&dir, port)["data"]["pid"].as_u64().unwrap() as u32;
+        dev(&dir, &["wait"], port).run().expect_code(0);
+        let asked = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+        dir.write(".giong/stop", "");
+        wait_for("the runner to end", Duration::from_secs(60), || !alive(pid));
+        seen.push(event_time(&dir, "stopping", 0).saturating_sub(asked));
+        if seen[seen.len() - 1] < 100 {
+            return;
+        }
+    }
+    panic!("the runner saw giong dev stop after {seen:?} ms");
 }
 
 /// A runner ends at once at Ctrl-C or a signal of its own, its service a
