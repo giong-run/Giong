@@ -470,7 +470,7 @@ HTTPS and a database behind the handlers are measured with the [example REST API
 
 | Feature | Adds |
 |---|---|
-| `serde` | `req.json::<T>()`, `req.query::<T>()` and `json(status, &value)`, through serde and giong-json (strict: a repeated key, nesting past 128 or a float too large is refused) |
+| `serde` | `req.json::<T>()`, `req.query::<T>()`, `req.form::<T>()` and `json(status, &value)`, through serde and giong-json (strict: a repeated key, nesting past 128 or a float too large is refused) |
 | `tls` | `Server::serve_tls`, through giong-http: HTTP/2 or HTTP/1.1, as ALPN picks |
 | `websocket` | `giong_web::websocket`, giong-http's WebSocket: a route answers with `websocket::upgrade(req.http(), &config, \|ws\| ...)` (see [its section](../giong-http/README.md#websocket)) |
 | `tracing` | `middleware::Trace`, through `tracing` 0.1 |

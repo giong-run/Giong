@@ -775,13 +775,16 @@ def devkit_bench():
 
 
 def home():
-    t, st, a = C.HERO, C.START, C.AGENTS
+    t, st, bs, a = C.HERO, C.START, C.BUILDS, C.AGENTS
     notes = "".join(f"<li>{ilm(x)}</li>" for x in st["notes"])
+    limits = "".join(f"<li><h3>{h}</h3><p>{ilm(p)}</p></li>" for h, p in bs["points"])
     points = "".join(f"<li><h3>{h}</h3><p>{ilm(p)}</p></li>" for h, p in a["points"])
     how = "".join(
         f'<article class="how-item"><div class="ill-wrap">{getattr(art, drawing)()}</div>'
         f'<div class="how-text"><h3>{apostrophes(h)}</h3><p>{ilm(p)}</p></div></article>' for drawing, h, p in C.HOW)
-    checked = "".join(f"<li>{ilm(x)}</li>" for x in (c.replace("{fuzz}", str(FUZZ_TARGETS)) for c in C.CHECKED))
+    tests = f"{TOTAL_TESTS // 100 * 100:,}"
+    checked = "".join(f"<li>{ilm(x)}</li>" for x in (
+        c.replace("{fuzz}", str(FUZZ_TARGETS)).replace("{tests}", tests) for c in C.CHECKED))
     not_yet = "".join(f"<li>{ilm(x)}</li>" for x in C.NOT_YET)
     words = {n: w for n, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve thirteen "
                                         "fourteen fifteen sixteen seventeen eighteen nineteen twenty".split())}
@@ -816,6 +819,17 @@ def home():
       <a class="more" href="{link("docs")}">The whole walk-through</a>
     </div>
     {terminal(st["term"], "a new project, start to finish")}
+  </div>
+</section>
+
+<section class="band forge" id="builds">
+  <div class="wrap">
+    {head_block(bs["h2"], bs["lede"], (link("docs/cli", "the-build-sandbox"), "How the sandbox works"))}
+    <div class="duo">
+      <div class="ill-wrap">{art.sandbox()}</div>
+      {terminal(bs["term"], bs["caption"])}
+    </div>
+    <ul class="rows">{limits}</ul>
   </div>
 </section>
 
@@ -1053,8 +1067,11 @@ def doc_link(url, src_dir):
     if anchor and f"{path}#{anchor}" in DOC_BY_PATH:
         return link(doc_page_name(DOC_BY_PATH[f"{path}#{anchor}"][0]))
     if anchor and path == "giong-cli/README.md":
-        # A command this release's README does not have yet: the README at the tag.
-        return f"{REL_BLOB}{path}#{anchor}"
+        # A section that is no command's is on the overview; a command this release's README
+        # does not have yet is in the README at the tag.
+        headings = re.findall(r"^## (.+)$", released(path) or "", re.M)
+        if path not in DOC_BY_PATH or anchor not in {md.slug(h) for h in headings}:
+            return f"{REL_BLOB}{path}#{anchor}"
     if path in DOC_BY_PATH:
         return link(doc_page_name(DOC_BY_PATH[path][0]), anchor)
     return (REL_TREE if path.endswith("/") else REL_BLOB) + path + (f"#{anchor}" if anchor else "")
@@ -1592,11 +1609,12 @@ def crates():
             facts.append(f"<b>{c['tests']:,}</b> tests")
         if c.get("fact"):
             facts.append(ilm(c["fact"]))
+        get = f"cargo install {c['name']} --locked" if c.get("binary") else f"cargo add {c['name']}"
         sections.append(
             f'<article class="crate" id="{c["name"]}"><div class="crate-side"><h2>{c["name"]}</h2>'
             f'<p class="crate-layer">{dict(C.LAYERS).get(c["layer"], "More")}</p>'
             f'<p class="crate-links">{crate_links(c, guide=True)}</p>'
-            f'{copy_cmd("add-" + c["name"], "cargo add " + c["name"])}</div>'
+            f'{copy_cmd("add-" + c["name"], get)}</div>'
             f'<div class="crate-main"><p class="crate-lede">{ilm(c["lede"])}</p>'
             + (f'<ul>{items}</ul>' if items else "")
             + crate_versus(c["name"])
@@ -2054,6 +2072,8 @@ def llms():
     if "giong-gateway" in names:
         more_crates += (" one address in front of model engines or OpenAI's and Anthropic's APIs: the"
                         " `giong-gateway` command (`giong serve model.gguf`);")
+    if "giong-mcp-server" in names:
+        more_crates += " an MCP server of your own: `giong-mcp-server`, not rmcp;"
     bench_ref = (f"{SITE}docs/benchmark-tables.md" if "benchmark-tables" in have
                  else "the README's Benchmarks section")
     guides = ""
@@ -2162,8 +2182,8 @@ Facts that are easy to get wrong:
   and in Kubernetes without a CPU limit, set `Builder::workers` from the CPU request.
   examples/rest-api has a Dockerfile and a compose.yaml.
 {protect}{task}{pools}{mcp}- Install with `cargo add giong` (and `giong-http`, `giong-web`, ...). giong-web's `json`,
-  `Req::json` and `Req::query` need its `serde` feature: `cargo add giong-web --features serde`. The
-  libraries need Rust 1.80; the SQLite project `giong new` writes needs 1.89.
+  `Req::json`, `Req::query` and `Req::form` need its `serde` feature: `cargo add giong-web
+  --features serde`. The libraries need Rust 1.80; the SQLite project `giong new` writes needs 1.89.
 {cli}
 ## Docs
 

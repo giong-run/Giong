@@ -173,6 +173,9 @@ the cause and the fix.
 test, migrations, `.env.example`, a Dockerfile, a CI workflow and fast dev builds. Extend it
 rather than starting from an empty `main.rs`. `giong fix` applies only fixes that need no
 judgement (the compiler's, clippy's, `giong check`'s own, `cargo fmt`'s); the rest needs a decision.
+In the build sandbox, which is on in new projects on Linux 5.19 or newer, it shows what the
+compiler and clippy suggest and does not apply it when macros of other crates, such as serde's, are
+in the build (`GIONG-E5082`): read each change, and make it by hand if it is right.
 
 ## Local development
 
@@ -227,7 +230,7 @@ Log `giong::driver_choice()` at start-up to see which driver each worker got and
 
 - Production: Linux. io_uring needs 6.0+ and the three io_uring system calls; otherwise
   epoll, by itself. macOS (kqueue) and Windows (I/O completion ports) run every crate,
-  correct but not tuned: for developing, and for services that have to run there. Unix
+  correct, tuned less than Linux: for developing, and for services that have to run there. Unix
   sockets on Windows need Windows 10 version 1803 or later.
 - Docker works with no settings (epoll under the default seccomp profile). For io_uring,
   use the seccomp profile from `references/deployment.md`; `GIONG_DRIVER=io_uring` refuses

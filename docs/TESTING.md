@@ -1,6 +1,6 @@
 # How giong is tested
 
-What runs before a change lands, what runs every night, and what none of it can tell you. The workspace has more than 3,900 tests, and most of its checks were added because something got past the ones before.
+What runs before a change lands, what runs every night, and what none of it can tell you. The workspace has more than 5,700 tests, and most of its checks were added because something got past the ones before.
 
 ## When each check runs
 
