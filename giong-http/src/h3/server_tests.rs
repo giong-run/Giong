@@ -1961,6 +1961,34 @@ fn no_connection_parks_with_parking_off() {
     });
 }
 
+/// Not even one whose client refuses the decoder's stream: the task that
+/// writes it holds the connection until then.
+#[test]
+fn a_connection_with_a_qpack_table_never_parks() {
+    run_parking(|| async {
+        let server = Server::new().park_idle_after(PARK).qpack_table_size(220);
+        let client = connect_to(server).await;
+        let _encoder = encoder_stream(&client, INSERTS).await;
+        assert_eq!(
+            roundtrip(&client, dynamic_get()).await.unwrap().status(),
+            200
+        );
+        let (mut decoder, _) = server_stream(&client.conn, 0x03, 2).await;
+        decoder.stop(0);
+        // Acknowledged by the server, which finds the stream refused.
+        for _ in 0..3 {
+            let reply = roundtrip(&client, dynamic_get()).await.unwrap();
+            assert_eq!(reply.status(), 200);
+        }
+        // Another one parks, and was idle for less long.
+        connect_parked(Server::new()).await;
+        // The entries are there still.
+        let reply = roundtrip(&client, dynamic_get()).await.unwrap();
+        assert_eq!(reply.status(), 200);
+        assert_eq!(parks(), 1);
+    });
+}
+
 #[test]
 fn a_connection_of_the_default_quic_engine_does_not_park() {
     if native() {

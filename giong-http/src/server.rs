@@ -5792,6 +5792,68 @@ mod tests {
         assert_eq!(peers, [Some("[2001:db8::1]:4433".parse().ok()); 2]);
     }
 
+    /// Nothing but its end, or that it is served again, which it is told of.
+    struct Still<const COMES_BACK: bool>(giong::sync::mpsc::UnboundedSender<&'static str>);
+
+    impl<const COMES_BACK: bool> Drop for Still<COMES_BACK> {
+        fn drop(&mut self) {
+            let _ = self.0.send("closed");
+        }
+    }
+
+    impl<const COMES_BACK: bool> Parkable for Still<COMES_BACK> {
+        const COMES_BACK: bool = COMES_BACK;
+
+        fn parked(&mut self, _: &Waker) {}
+
+        #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+        const KIND: u8 = 0;
+
+        #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+        async fn detach(self) -> Result<crate::handoff::Outgoing, Self> {
+            Err(self)
+        }
+
+        #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+        fn attach(
+            _: std::os::fd::OwnedFd,
+            _: crate::handoff::Secret,
+        ) -> io::Result<(Self, Vec<u8>)> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// What becomes of a connection that is parked when its deadline comes.
+    async fn at_its_deadline<const COMES_BACK: bool>() -> Option<&'static str> {
+        let mut slots = Slots::new(1, 0);
+        let revive: Revive<Still<COMES_BACK>> = Box::new(|still, _, _, _| {
+            let _ = still.0.send("served again");
+        });
+        let parking = Parking::start(
+            Duration::ZERO,
+            revive,
+            #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+            None,
+        );
+        slots.parking = Some(parking.clone());
+        let slot = Rc::new(slots).take(false).await;
+        let (tx, mut rx) = giong::sync::mpsc::unbounded();
+        let (reserved, _) = parking.reserve(giong::time::turn_clock() + Duration::from_millis(5));
+        parking.park(reserved, Still(tx), slot, None, None);
+        let told = giong::time::timeout(Duration::from_secs(20), rx.recv()).await;
+        told.expect("the deadline")
+    }
+
+    /// An HTTP/3 connection, whose own idle timeout may be none, is served
+    /// again at its deadline, not closed without a word.
+    #[test]
+    fn a_connection_that_comes_back_does_so_at_its_deadline() {
+        giong::block_on(async {
+            assert_eq!(at_its_deadline::<true>().await, Some("served again"));
+            assert_eq!(at_its_deadline::<false>().await, Some("closed"));
+        });
+    }
+
     /// A client that sends `bytes` in pieces of the sizes `sizes` gives, and
     /// a transport that fills the buffer it is given, as sockets do.
     struct Uploads {
