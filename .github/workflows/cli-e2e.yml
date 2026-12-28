@@ -16,14 +16,6 @@ jobs:
           toolchain: "1.100.0"
           components: rustfmt, clippy
       - name: Copies of a closed listener
-        run: rustc -O leak.rs -o /tmp/leak && /tmp/leak 1 30 && /tmp/leak 4 30 && /tmp/leak 8 30
-      - name: The test, with the others of its file
         run: |
-          cargo test -p giong-cli --test e2e --no-run 2>&1 | tail -2
-          t=$(ls -t target/debug/build/giong-cli/*/out/e2e-* target/debug/deps/e2e-* 2>/dev/null | grep -v '\.d$' | head -1)
-          cd giong-cli
-          end=$(( $(date +%s) + 1200 )); n=0
-          while [ $(date +%s) -lt $end ]; do
-            n=$((n+1)); "../$t" dev_ctl:: > /tmp/out.txt 2>&1 || { echo "== round $n"; grep -A30 "panicked at" /tmp/out.txt | cut -c1-1500; }
-          done
-          echo "$n rounds"
+          rustc -O leak.rs -o /tmp/leak && /tmp/leak 8 40
+          rustc -O leak2.rs -o /tmp/leak2 && /tmp/leak2 8 40 && /tmp/leak2 1 40
