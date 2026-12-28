@@ -84,6 +84,7 @@ pub struct Offer {
     pub test: bool,
     pub doctor: bool,
     pub db: bool,
+    pub add: bool,
     pub upgrade: bool,
 }
 
@@ -101,6 +102,7 @@ impl Offer {
             test: has("test"),
             doctor: has("doctor"),
             db: has("db"),
+            add: has("add"),
             upgrade: has("upgrade"),
         }
     }
@@ -116,6 +118,7 @@ impl Offer {
             test: true,
             doctor: true,
             db: true,
+            add: true,
             upgrade: true,
         }
     }
@@ -166,6 +169,11 @@ fn command_rows(offer: &Offer) -> String {
         offer.db,
         "Start the database, apply migrations",
         "`giong db up`, `giong db migrate`",
+    );
+    row(
+        offer.add,
+        "Add PostgreSQL, MySQL or Redis",
+        "`giong add postgres` (`mysql`, `redis`), then put the lines it prints into the code",
     );
     row(
         offer.upgrade,
@@ -244,7 +252,8 @@ fn dev_flow(offer: &Offer, serves: Serves) -> String {
      watching: fix the code.\n\
      2. Edit the code. `giong dev` rebuilds and swaps the service by itself, without refusing\n   \
      a connection. A change that does not compile or does not start stops the service: no old\n   \
-     build answers, a request is refused until the code works, and the next save serves again.\n\
+     build answers, a request is refused until the code works, and the next save serves again.\n   \
+     `giong dev restart` starts it again without a change to the code.\n\
      3. After each edit, run `giong dev wait --json`: it returns once the build of the files as\n   \
      they are now serves (exit 0), or with the error that stopped it (exit 1). Then:\n   \
      {try_it}\
@@ -773,7 +782,7 @@ fn apply(root: &Path, version: &str, dry_run: bool, offer: &Offer) -> Outcome {
 
 /// The `major.minor` of a version requirement such as `"1.5.0"`, `"^1.5"` or
 /// `"=1.5.2"`; `None` for `*` and the like.
-fn major_minor(req: &str) -> Option<(u64, u64)> {
+pub(super) fn major_minor(req: &str) -> Option<(u64, u64)> {
     let first = req.split(',').next()?.trim();
     let v = first.trim_start_matches(['^', '=', '~', '>', '<', ' ']);
     let mut parts = v.split('.');
@@ -1078,6 +1087,7 @@ mod tests {
             test: false,
             doctor: false,
             db: false,
+            add: false,
             upgrade: false,
         };
         let dir = scratch("offer");
@@ -1092,6 +1102,7 @@ mod tests {
             "giong test",
             "giong doctor",
             "giong db",
+            "giong add",
             "giong upgrade",
             "MCP",
         ] {
@@ -1118,6 +1129,7 @@ mod tests {
             "giong dev --background",
             "giong dev status",
             "giong dev logs",
+            "giong dev restart",
             "giong dev stop",
             "http://127.0.0.1:PORT",
             "Do not run the service with `cargo run`",
