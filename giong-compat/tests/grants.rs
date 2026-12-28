@@ -1,5 +1,5 @@
 //! `Compat` in the hands of work under a capability grant (giong's
-//! `unstable-grants`; this crate has no feature for it).
+//! `grants`; this crate has no feature for it).
 
 use std::io;
 use std::pin::Pin;

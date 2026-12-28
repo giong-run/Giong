@@ -59,11 +59,14 @@ dev = []
 allocator-api = []
 # Capability grants (`giong::grant`, `Grant::scope`): the effects a piece of
 # work may have, checked where giong resolves, connects, opens and starts
-# processes. Not part of the 1.0 API: may change until it is stabilised. Off by
-# default: then the three items a library asks with (`check`, `Effect`,
-# `is_refusal`) are there and do nothing, and the rest is not compiled.
-# docs/design/capability-grants.md.
-unstable-grants = []
+# processes. Off by default: then the three items a library asks with (`check`,
+# `Effect`, `is_refusal`) are there and do nothing, and the rest is not
+# compiled. docs/guides/grants.md; what is promised is in docs/STABILITY.md.
+grants = []
+# Secrets bound to a grant, the journal of its decisions, its counts, and the
+# kernel's rules made from one (`Builder::effects`). Not part of the 1.0 API:
+# may change until it is stabilised. docs/design/capability-grants.md.
+unstable-grants = ["grants"]
 # Channels between tasks of one worker thread (`giong::sync::local`): the
 # `mpsc` API without `Send`, so no lock and no atomic operation per value. Not
 # part of the 1.0 API: may change until it is stabilised.
@@ -72,6 +75,10 @@ unstable-local-sync = []
 # (`TcpStream::detach`, hidden). Linux only. Not part of the 1.0 API; off, none
 # of it is compiled.
 unstable-handoff = []
+
+# docs.rs documents the default features alone where nothing else is said.
+[package.metadata.docs.rs]
+features = ["grants"]
 
 [lints.rust]
 # Set by scripts/check.sh for ThreadSanitizer builds (see Driver::close_fd).

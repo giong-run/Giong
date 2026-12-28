@@ -115,7 +115,7 @@ required-features = ["client", "tls"]
 
 [[test]]
 name = "client_grants"
-required-features = ["client", "tls", "giong/unstable-grants"]
+required-features = ["client", "tls", "giong/grants"]
 
 [[test]]
 name = "tracing"

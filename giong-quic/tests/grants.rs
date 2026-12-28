@@ -1,5 +1,5 @@
 //! What work under a capability grant leaves with an endpoint that is not
-//! its own (giong's `unstable-grants`; this crate has no feature for it).
+//! its own (giong's `grants`; this crate has no feature for it).
 //! The endpoint's driver runs under the grants of whoever made it, here none.
 
 use std::cell::Cell;
@@ -231,17 +231,6 @@ fn a_server_on_any_port_needs_the_rule_to_listen() {
                 assert!(e.to_string().contains("listen 127.0.0.1:0"), "{e}");
             };
             grant.build().unwrap().scope(|| work).await;
-        }
-        // Either way it is asked for once.
-        let free = std::net::UdpSocket::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .to_string();
-        for at in ["127.0.0.1:0", &free] {
-            let audits = Grant::builder("audits").audit().build().unwrap();
-            audits.scope(|| async { serves(at) }).await.unwrap();
-            assert_eq!(audits.stats().audited, 1, "{at}");
         }
     });
 }

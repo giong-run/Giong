@@ -35,7 +35,7 @@
 //! The parent sends the key file's path and one socket per channel (as many
 //! channels as the machine has threads, so workers rarely wait for each
 //! other) over the control socket. (A key loaded by work under a capability
-//! grant, giong's `unstable-grants`: the parent opens the file, unread, and
+//! grant, giong's `grants`: the parent opens the file, unread, and
 //! sends its descriptor too.) The child then:
 //!
 //! 1. closes every descriptor it inherited but standard input, output and

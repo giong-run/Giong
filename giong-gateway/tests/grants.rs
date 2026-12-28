@@ -1,5 +1,5 @@
-//! A gateway and capability grants (giong's `unstable-grants`; this crate has
-//! no feature for it): a request goes to an engine under the grants of whoever
+//! A gateway and capability grants (giong's `grants`; this crate has no
+//! feature for it): a request goes to an engine under the grants of whoever
 //! makes it, and what the gateway does for all its callers has the grants that
 //! the gateway was made under.
 

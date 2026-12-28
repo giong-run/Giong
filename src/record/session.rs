@@ -146,16 +146,16 @@ struct Recorder {
 fn create(dir: &Path, name: &str) -> io::Result<File> {
     // Of a runtime started on a lane thread by work under a grant: made
     // beneath the granted directory, through no link.
-    #[cfg(all(unix, feature = "unstable-grants"))]
+    #[cfg(all(unix, feature = "grants"))]
     if let Some(made) = crate::grant::create_dirs(dir, "create")? {
         let given = dir.join(name);
         return crate::fs::create_in(&made, name.as_ref(), &given, "create");
     }
-    #[cfg(all(windows, feature = "unstable-grants"))]
+    #[cfg(all(windows, feature = "grants"))]
     let dir = &*crate::grant::by_path(dir, "create")?;
     std::fs::create_dir_all(dir)?;
     let path = dir.join(name);
-    #[cfg(all(windows, feature = "unstable-grants"))]
+    #[cfg(all(windows, feature = "grants"))]
     crate::grant::by_path(&path, "create")?;
     File::create(path)
 }

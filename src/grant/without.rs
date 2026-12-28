@@ -1,5 +1,5 @@
 //! What giong and its companion crates use of [`chain`](super), in a build
-//! without `unstable-grants`: there are no grants, everything is allowed, and
+//! without `grants`: there are no grants, everything is allowed, and
 //! a value is kept as it is. Nothing here may leave code behind.
 
 use std::error::Error;

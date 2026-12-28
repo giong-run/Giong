@@ -14,9 +14,9 @@ libc = "0.2"
 
 [features]
 default = ["grants"]
-# Off to build the same benchmark against a giong without `unstable-grants`
+# Off to build the same benchmark against a giong without grants
 # (the plain modes only), to show the feature costs nothing compiled out.
-grants = ["giong/unstable-grants"]
+grants = ["giong/grants"]
 
 [profile.release]
 opt-level = 3

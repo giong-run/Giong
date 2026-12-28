@@ -822,9 +822,9 @@ pub fn register_route_lists(lists: fn() -> Vec<String>) {
 /// turn off.
 #[doc(hidden)]
 pub fn by_granted_work() -> bool {
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     return crate::grant::enforced();
-    #[cfg(not(feature = "unstable-grants"))]
+    #[cfg(not(feature = "grants"))]
     false
 }
 
@@ -927,7 +927,7 @@ pub fn register(source: Weak<dyn Source>) -> bool {
 /// was turned on with [`Handle::set_profiling`](crate::Handle::set_profiling)
 /// (or since the last call), longest total first, and starts over.
 ///
-/// Under a capability grant (`giong::grant`, feature `unstable-grants`) it
+/// Under a capability grant (`giong::grant`, feature `grants`) it
 /// returns nothing and takes nothing: what the tasks of the worker did is
 /// not for one of them to read, nor to take from whoever gathers it.
 ///

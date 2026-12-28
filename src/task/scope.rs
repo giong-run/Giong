@@ -99,13 +99,13 @@ struct Child<'env> {
     /// The capability grants in force where the child was spawned. Mostly
     /// they are those of the scope's run; a scope reached from inside an
     /// inner grant (a borrow of an outer scope) is no way out of it.
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     grants: Option<Arc<crate::grant::Node>>,
 }
 
 /// A child dropped before it finished: its destructors run under its
 /// grants, as its polls would have.
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 impl Drop for Child<'_> {
     fn drop(&mut self) {
         if let (Some(fut), Some(grants)) = (self.fut.take(), &self.grants) {
@@ -240,7 +240,7 @@ impl<'env, E: 'env> Scope<'env, E> {
         let id = children.insert(Child {
             fut: Some(fut),
             waker: None,
-            #[cfg(feature = "unstable-grants")]
+            #[cfg(feature = "grants")]
             grants: crate::grant::current_node(),
         });
         children.get_mut(id).expect("just inserted").waker =
@@ -577,17 +577,17 @@ where
                     Some((
                         fut,
                         waker.clone(),
-                        #[cfg(feature = "unstable-grants")]
+                        #[cfg(feature = "grants")]
                         child.grants.clone(),
                     ))
                 })
             };
-            #[cfg(not(feature = "unstable-grants"))]
+            #[cfg(not(feature = "grants"))]
             let Some((mut fut, waker)) = taken
             else {
                 continue;
             };
-            #[cfg(feature = "unstable-grants")]
+            #[cfg(feature = "grants")]
             let Some((mut fut, waker, grants)) = taken
             else {
                 continue;
@@ -596,12 +596,12 @@ where
                 let mut cx = Context::from_waker(&waker);
                 fut.as_mut().poll(&mut cx).is_ready()
             };
-            #[cfg(not(feature = "unstable-grants"))]
+            #[cfg(not(feature = "grants"))]
             let done = child();
             // Kept until the child's future is dropped, below.
-            #[cfg(feature = "unstable-grants")]
+            #[cfg(feature = "grants")]
             let grants = grants.as_ref().map(crate::grant::enter_beside);
-            #[cfg(feature = "unstable-grants")]
+            #[cfg(feature = "grants")]
             let done = match &grants {
                 Some(beside) if beside.adds() => crate::grant::contain(child),
                 _ => child(),

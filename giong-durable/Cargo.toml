@@ -44,7 +44,7 @@ libc = "0.2.172"
 
 [dev-dependencies]
 # Capability grants, for the test that a caller's do not reach the journal.
-giong = { path = "..", features = ["unstable-grants"] }
+giong = { path = "..", features = ["grants"] }
 serde = { version = "1.0.200", features = ["derive"] }
 libc = "0.2.172"
 # Holds a port bound and not listening, for a request that is refused.

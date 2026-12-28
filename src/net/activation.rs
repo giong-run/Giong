@@ -65,7 +65,7 @@ pub struct ActivatedSocket {
 pub fn activated_sockets() -> io::Result<Vec<ActivatedSocket>> {
     // Before they are taken, so that a refusal leaves them for others, and so
     // does a look at none.
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     if crate::grant::active() && !TAKEN.load(Ordering::SeqCst) {
         for i in 0..passed() {
             check_grant(FIRST_FD + i)?;
@@ -129,7 +129,7 @@ fn passed() -> i32 {
 /// Checks the inherited descriptor `fd` against the capability grants in
 /// force: as binding a socket to its address would be, which the service
 /// manager did.
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 fn check_grant(fd: RawFd) -> io::Result<()> {
     use crate::grant::{self, Asked, Effect};
     use std::mem::ManuallyDrop;

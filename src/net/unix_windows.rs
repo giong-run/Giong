@@ -131,7 +131,7 @@ pub(super) fn socket_addr(path: &Path) -> io::Result<SockAddr> {
 pub(super) fn bind_socket(path: &Path) -> io::Result<(Socket, Asked)> {
     // Under a capability grant with the directory of the file held, so
     // that the path leads where it was checked.
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     if crate::grant::active() {
         let sock = crate::fs::granted_entry(path, "bind a Unix socket at", bind_at)?;
         return Ok((sock, None));

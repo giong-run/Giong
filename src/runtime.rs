@@ -869,7 +869,7 @@ pub(crate) struct Worker {
     /// The thread is under a capability grant, since work under one started
     /// this runtime on it: a task that is to run under none, such as one that
     /// connects for a pool made outside, has to say so.
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     pub(crate) under_grant: Cell<bool>,
     /// Registered sources and the profile being gathered.
     pub(crate) observe: observe::Local,
@@ -1207,7 +1207,7 @@ impl Worker {
             shutdown_grace: cfg.shutdown_grace,
             draining: Cell::new(false),
             main_location: Cell::new(panic::Location::caller()),
-            #[cfg(feature = "unstable-grants")]
+            #[cfg(feature = "grants")]
             under_grant: Cell::new(false),
             observe: observe::Local::default(),
             budget: Cell::new(std::ptr::null()),
@@ -1276,13 +1276,15 @@ impl Worker {
         // learning grant: tasks spawned from this one inherit it. A runtime
         // started by work that already has a chain (which then ends in the
         // learning grant) keeps that one.
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         self.under_grant.set(crate::grant::active());
-        #[cfg(feature = "unstable-grants")]
-        let fut = crate::grant::Under::new(
-            crate::grant::current_node().or_else(crate::sandbox::effects::learning_node),
-            fut,
-        );
+        #[cfg(feature = "grants")]
+        let fut = {
+            let node = crate::grant::current_node();
+            #[cfg(feature = "unstable-grants")]
+            let node = node.or_else(crate::sandbox::effects::learning_node);
+            crate::grant::Under::new(node, fut)
+        };
         // Declared after the guard, so the main future is dropped *before* the
         // teardown runs and its in-flight I/O is cancelled through the driver.
         let mut fut = pin!(fut);
@@ -3615,7 +3617,7 @@ impl Runtime {
 
         // Started on a lane thread by work under a capability grant: every
         // worker is under it, as the one of `block_on` is.
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         let grant = crate::grant::current_node();
 
         let (tx, rx) = mpsc::channel::<io::Result<()>>();
@@ -3635,12 +3637,12 @@ impl Runtime {
             let (f, gate, tx, cfg) = (f.clone(), gate.clone(), tx.clone(), cfg.clone());
             let rt = self.shared.clone();
             let cpu = (pin && !cpus.is_empty()).then(|| cpus[index % cpus.len()]);
-            #[cfg(feature = "unstable-grants")]
+            #[cfg(feature = "grants")]
             let grant = grant.clone();
             let spawned = thread::Builder::new()
                 .name(format!("giong-{index}"))
                 .spawn(move || {
-                    #[cfg(feature = "unstable-grants")]
+                    #[cfg(feature = "grants")]
                     let _grant = grant.as_ref().map(crate::grant::enter);
                     #[cfg(test)]
                     if panic_on_start == Some(index) {
@@ -4328,7 +4330,7 @@ impl Handle {
     /// spawned; [`observe::take_profile`] collects the result on a worker.
     /// Workers notice the change at their next batch of tasks.
     ///
-    /// Under a capability grant (`giong::grant`, feature `unstable-grants`)
+    /// Under a capability grant (`giong::grant`, feature `grants`)
     /// it changes nothing: what is gathered is not that work's own.
     pub fn set_profiling(&self, on: bool) {
         if observe::by_granted_work() {
@@ -4353,7 +4355,7 @@ impl Handle {
     /// batch of tasks; requests already in flight then are not traced, and
     /// requests still in flight when it is turned off are not counted.
     ///
-    /// Under a capability grant (`giong::grant`, feature `unstable-grants`)
+    /// Under a capability grant (`giong::grant`, feature `grants`)
     /// it changes nothing, as [`set_profiling`](Self::set_profiling).
     ///
     /// ```

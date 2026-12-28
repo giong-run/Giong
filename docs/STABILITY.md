@@ -51,14 +51,9 @@ Every published library crate: `giong`, `giong-http` (its `http3` feature too), 
   dependency giong uses and may change in a minor release; the CHANGELOG says so when they
   do. giong-http's `unstable-http3` is the exception: it is the name `http3` had before
   1.6.0, kept as an alias for the rest of 1.x, and is as stable as `http3`.
-- **Capability grants**: giong's `unstable-grants`, the features of that name in other
-  crates, and three items that are in every build of giong all the same. A library asks
-  with `giong::grant::check`, `Effect` and `is_refusal` before an effect of its own, and
-  has no feature to forget for it; without `unstable-grants` they allow everything. They
-  are part of the same draft, and may change in a minor release until the feature is
-  stable: the documentation of a build without `unstable-grants` does not show them, nor
-  does cargo-semver-checks look at them there. The same goes for `Code::GrantInvalid`. What
-  will be promised then is [below](#capability-grants).
+- **A part of capability grants**: `unstable-grants` of giong and of the other crates is
+  for secrets, the journal and the counts of a grant, and the kernel's rules made from one.
+  What is promised of the rest is [below](#capability-grants).
 - **Items of giong's `unstable-udp-offload` that giong-quic uses.** They are outside the
   promise for other users, but giong keeps them working for every giong-quic of the same
   major version, so that an older giong-quic builds with a newer giong.
@@ -99,39 +94,64 @@ These rules let 1.x add what the roadmap needs (gRPC, macOS, HTTP/3, Windows) wi
 
 ## Capability grants
 
-**Not in effect yet.** This section holds from the release on in which giong has a feature
-named `grants`. There is none today: grants are behind `unstable-grants`, and what is said
-of them under [What it does not cover](#what-it-does-not-cover) holds.
+giong's feature `grants` has `Grant`, `GrantBuilder`, `GrantScope` and `Access` of
+`giong::grant`. `check`, `Effect` and `is_refusal` are in every build, so that a library that
+asks before an effect of its own has no feature to forget; without `grants` they allow
+everything. The two error codes, `GIONG-E0053` and `GIONG-E0059`, are in every build too.
 
-The feature `grants` will have `Grant`, `GrantBuilder`, `GrantScope` and `Access` of
-`giong::grant`. `check`, `Effect` and `is_refusal` are in every build, and are promised, and
-shown in its documentation, from the same release on. For what a grant allows:
+What a grant does with what goes through giong stays so:
 
-- A rule never comes to allow anything that its documentation does not name: for `files`,
+- Every grant around the work has to allow an effect, and one that was refused did not start.
+- Work that outlives its scope keeps its grants until it ends, and so do the tasks that it
+  starts with giong.
+- What was opened outside may be used inside: a file, a connection, a pool. To connect or send
+  to another address with it asks the grant again.
+- No path leaves a granted directory, through a link or otherwise, and a directory that takes
+  its place later is not covered.
+- A UDP socket on port 0 needs no rule.
+
+For what a rule allows:
+
+- It never comes to allow anything that its documentation does not name: for `files`,
   what lies beneath the directory; for `connect`, the hosts, addresses and ports written,
   over TCP and UDP; for `run`, the program.
-- A release may accept a rule, a path or a setting that it refused before.
+- A release may accept a rule, a path or a setting that it refused before: a path through a
+  link that stays beneath the directory, say. `check` goes on refusing links, since whoever
+  asks it opens the path by other means.
 - A kind of effect that giong gets later is refused under a grant until a rule covers it.
 - Some calls are no effect that a rule could cover, and act on more than the granted work
   itself, as `Handle::shutdown` and `observe::register` do. What they do under a grant is not
   part of this promise: a release may have them do less there, or nothing.
 - What is allowed stays allowed, with two exceptions. A way around a rule is closed in any
-  release, with a changelog entry under *Security*. And two lists may grow: the single
-  addresses that a range never gives, and the private networks that a name does not lead
-  into by itself.
-- A manifest that one 1.x release reads, every later one reads with the same meaning.
+  release, with a changelog entry under *Security*. And four lists that giong keeps may grow,
+  with a changelog entry too:
+  - the metadata services of clouds, which only a rule for that one address gives, and
+    neither a range nor a name;
+  - the private networks, which a name leads into only with `connect_private`, or where a
+    rule for the address or a range around it gives it;
+  - the prefixes of IPv6 addresses that stand for an IPv4 one and are judged by that, which no
+    range gives;
+  - the file systems of the kernel, where no directory can be granted, nor one with such a file
+    system mounted in it.
+- A manifest that one 1.x release reads, every later one reads with the same meaning. The two
+  exceptions hold for it as well: a rule in it can be one that is not given any more.
 
 The lines that `GrantBuilder::audit` writes to stderr, `{"giong":"grant-audit", ..}` with a
-`rule` and what it is `for`, or with `"rule":null` and a `why`, become part of the
+`rule` and what it is `for`, or with `"rule":null` and a `why`, are part of the
 machine-read output above: keys may be added.
 
 giong keeps the hidden items its companion crates use working for every companion crate of
 the same major version, so that an older giong-http builds with a newer giong.
-`scripts/companions.sh` checks it from that release on; cargo-semver-checks does not look at
-hidden items.
+`scripts/companions.sh` checks it, from the first release with the feature `grants` on;
+cargo-semver-checks does not look at hidden items. **A companion crate older than that release
+builds as well, and does not ask the grant everywhere**: giong-http 1.6.36 gives granted work a
+connection that is open already, wherever it goes. Under grants, use companion crates of the
+first release with `grants` or a newer one.
 
-Not part of it, and still `unstable-grants` after that: secrets, the journal of decisions,
-the counts of a grant, and the kernel's rules made from one (`Builder::effects`).
+Not part of it, and behind `unstable-grants`: secrets (`Secret`, `SecretRef`, `Destination`,
+`Peer`), the journal (`decisions`, `Decision`, `Verdict`), `live`, `Grant::label`,
+`Grant::is_audit` and `Grant::stats`, and the effect manifest of the process
+(`Builder::effects`).
 
 ## Public dependencies
 

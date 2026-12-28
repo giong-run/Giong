@@ -61,6 +61,7 @@ The main parts of giong, area by area, with the names to look up on [docs.rs](ht
 
 | Area | API |
 |---|---|
+| Capability grants | With the `grants` feature, what a piece of work may use: `grant::Grant::builder(label)` with `connect`, `connect_private`, `listen`, `files`, `run`, or rules as text, and `grant.scope(\|\| work())`; what no rule gives fails with `GIONG-E0053` ([guide](guides/grants.md)). `grant::check`, `Effect` and `is_refusal` are in every build |
 | Channels within one thread | with the `unstable-local-sync` feature, `sync::local::unbounded()` and `sync::local::bounded(n)`: the `mpsc` API for tasks of one worker, halves not `Send`, no lock and no atomic operation per value (one producer, unbounded: 7.0 ns a value against 11.3 for `local-sync`, by Monoio's authors, on Monoio, [results](../bench/results/core/local-2026-12-06/README.md)) |
 | Arenas | With the `allocator-api` feature (Rust 1.100): `arena::Arena::new()` / `with_capacity(bytes)`, a per-request bump arena that implements the standard `Allocator` trait (`Vec::new_in(arena.clone())`), its blocks reused by the worker; the database clients' `query_in(sql, params, &arena)` puts a result's rows in it |
 

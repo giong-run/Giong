@@ -1072,7 +1072,7 @@ mod tests {
     /// the receiver. One lookout does for all of them, and keeps that file
     /// open: the number may not become another receiver's meanwhile.
     #[test]
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     #[cfg_attr(miri, ignore = "Miri has no datagram sockets")]
     fn a_lookout_knows_its_receiver_by_any_descriptor() {
         crate::block_on(async {

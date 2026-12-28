@@ -1,5 +1,5 @@
 //! A server whose work is under a capability grant (giong's
-//! `unstable-grants`; this crate has no feature for it).
+//! `grants`; this crate has no feature for it).
 
 use giong::grant::{is_refusal, Grant};
 use giong::net::{TcpListener, TcpStream};

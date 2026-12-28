@@ -2,10 +2,8 @@
 
 - **giong**: `grant::check`, `grant::Effect` and `grant::is_refusal` are in every build, so that a
   library asks a capability grant before an effect of its own without a feature that somebody could
-  forget. Without `unstable-grants` they allow everything and cost nothing. `is_refusal` finds the
-  refusal of a grant in any error that passes on its source, whatever crate wrapped it. They are a
-  draft until capability grants are stable (docs/STABILITY.md), and the documentation shows them with
-  `unstable-grants` alone.
+  forget. Without `grants` they allow everything and cost nothing. `is_refusal` finds the refusal of
+  a grant in any error that passes on its source, whatever crate wrapped it.
 
 ### Changed
 

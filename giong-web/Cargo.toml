@@ -74,7 +74,7 @@ giong-json = { path = "../giong-json", version = "1.6.44", features = ["serde"] 
 
 [[test]]
 name = "grants"
-required-features = ["giong/unstable-grants"]
+required-features = ["giong/grants"]
 
 [[test]]
 name = "websocket"

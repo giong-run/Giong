@@ -8,16 +8,16 @@
 //!
 //! Everything here is in every build of giong, so that a companion crate asks
 //! the grants whether or not it has a feature for them. With
-//! `unstable-grants` it comes from `src/grant/chain.rs`, and without from
+//! `grants` it comes from `src/grant/chain.rs`, and without from
 //! `src/grant/without.rs`, where it does nothing. What can be asked with
 //! [`giong::grant::check`](crate::grant::check) is asked with it.
 
 use std::mem::ManuallyDrop;
 use std::task::{RawWaker, RawWakerVTable, Waker};
 
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 use crate::grant::chain as grants;
-#[cfg(not(feature = "unstable-grants"))]
+#[cfg(not(feature = "grants"))]
 use crate::grant::without as grants;
 
 pub(crate) use grants::Untaken;
@@ -97,7 +97,7 @@ impl Opening {
     }
 
     /// The flags of the same open for `openat(2)`.
-    #[cfg(all(unix, feature = "unstable-grants"))]
+    #[cfg(all(unix, feature = "grants"))]
     pub(crate) fn flags(self) -> i32 {
         let access = match (self.read, self.write) {
             (true, true) => libc::O_RDWR,
@@ -282,7 +282,7 @@ impl<T: AsRef<[u8]>> AsRef<[u8]> for Kept<T> {
 /// `Bytes::from_owner`.
 #[inline(always)]
 pub fn kept_value<T>(value: T, wrap: impl FnOnce(Kept<T>) -> T) -> T {
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     if crate::grant::active() {
         return wrap(Kept::new(value));
     }
@@ -344,7 +344,7 @@ mod tests {
         assert_eq!(Rc::strong_count(&value), 1);
     }
 
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     #[cfg_attr(miri, ignore = "starts a runtime")]
     #[test]
     fn what_is_made_of_a_kept_value_has_its_grants() {

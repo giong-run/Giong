@@ -29,7 +29,7 @@ socket2 = "0.6"
 
 [[test]]
 name = "grants"
-required-features = ["giong/unstable-grants"]
+required-features = ["giong/grants"]
 
 [package.metadata.docs.rs]
 all-features = true

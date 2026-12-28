@@ -75,6 +75,10 @@ required-features = ["unstable-rustls"]
 
 [[test]]
 name = "grants"
+required-features = ["giong/grants"]
+
+[[test]]
+name = "grant_counts"
 required-features = ["giong/unstable-grants"]
 
 [lints.rust]

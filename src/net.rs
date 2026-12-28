@@ -826,7 +826,7 @@ const ZERO_COPY_SCRATCH_MAX: usize = 4096;
 /// What a stream socket connects to: on Linux an address with what has to
 /// stay as it is until the kernel is done with that. One type for every
 /// socket: with a connect that is generic over it, every TCP connect cost 65
-/// instructions more, also without `unstable-grants` (its future was copied
+/// instructions more, also without `grants` (its future was copied
 /// into its box as a whole; `bench/grants.sh`, feature off).
 #[cfg(target_os = "linux")]
 use fds::Peer as ConnectTo;
@@ -2181,7 +2181,7 @@ impl TcpListener {
     pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
         let mut last_err = None;
         for addr in addr::resolved(&addr, "TcpListener::bind")? {
-            #[cfg(feature = "unstable-grants")]
+            #[cfg(feature = "grants")]
             crate::grant::check(crate::grant::Effect::listen(addr))?;
             match Self::bind_addr(addr) {
                 Ok(listener) => return Ok(listener),
@@ -2369,7 +2369,7 @@ impl TcpListener {
         };
         Ok(TcpStream {
             inner: StreamSocket::accepted(inner),
-            #[cfg(feature = "unstable-grants")]
+            #[cfg(feature = "grants")]
             peer: None,
         })
     }
@@ -2559,7 +2559,7 @@ impl Keepalive {
 pub struct Reached {
     /// The name that led there. Only giong makes one of these, after a
     /// lookup, so that a grant for the name is one for the address.
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     host: Box<str>,
     addr: SocketAddr,
 }
@@ -2571,7 +2571,7 @@ impl Reached {
     /// Cancel safe, like [`TcpStream::connect`]: if the future is dropped, the
     /// socket it opened is closed.
     pub async fn connect(&self) -> io::Result<TcpStream> {
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         if crate::grant::active() {
             return self.connect_granted().await;
         }
@@ -2585,7 +2585,7 @@ impl Reached {
         addr::connect_first(vec![self.addr], TcpStream::connect_addr).await
     }
 
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     async fn connect_granted(&self) -> io::Result<TcpStream> {
         let (host, port) = (&*self.host, self.addr.port());
         crate::grant::check_name(host, port)?;
@@ -2605,7 +2605,7 @@ impl Reached {
 pub struct TcpStream {
     inner: StreamSocket,
     /// Where it was connected by name under a capability grant.
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     peer: Option<Box<crate::grant::Peer>>,
 }
 
@@ -2641,7 +2641,7 @@ impl TcpStream {
         // connected by name remembers where it goes, for secrets. Both ways
         // share one `connect_first`, so that its code (and this future) is
         // not doubled by the feature.
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         let (addrs, peer) = if crate::grant::active() {
             use addr::sealed::Target;
             match addr.target()? {
@@ -2660,11 +2660,11 @@ impl TcpStream {
         } else {
             (lookup_host(addr).await?, None)
         };
-        #[cfg(not(feature = "unstable-grants"))]
+        #[cfg(not(feature = "grants"))]
         let addrs = lookup_host(addr).await?;
-        #[cfg_attr(not(feature = "unstable-grants"), allow(unused_mut))]
+        #[cfg_attr(not(feature = "grants"), allow(unused_mut))]
         let mut stream = addr::connect_first(addrs, Self::connect_addr).await?;
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         {
             stream.peer = peer;
         }
@@ -2681,7 +2681,7 @@ impl TcpStream {
     pub async fn reach(host: &str, port: u16) -> io::Result<(Self, Option<Reached>)> {
         let stream = Self::connect((host, port)).await?;
         let reached = stream.peer_addr().ok().map(|addr| Reached {
-            #[cfg(feature = "unstable-grants")]
+            #[cfg(feature = "grants")]
             host: host.into(),
             addr,
         });
@@ -2701,7 +2701,7 @@ impl TcpStream {
         port: u16,
         left_out: impl FnOnce(),
     ) -> io::Result<Self> {
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         if crate::grant::active() {
             use addr::sealed::{Sealed, Target};
             let to = (host, port);
@@ -2738,7 +2738,7 @@ impl TcpStream {
         let inner = StreamSocket::connect_new(make, addr.into()).await?;
         Ok(Self {
             inner,
-            #[cfg(feature = "unstable-grants")]
+            #[cfg(feature = "grants")]
             peer: None,
         })
     }
@@ -2754,7 +2754,7 @@ impl TcpStream {
         drop(sock.set_nosigpipe(true));
         Self {
             inner: StreamSocket::new(sock),
-            #[cfg(feature = "unstable-grants")]
+            #[cfg(feature = "grants")]
             peer: None,
         }
     }
@@ -2802,14 +2802,14 @@ impl TcpStream {
     #[doc(hidden)]
     #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
     pub async fn detach(self) -> Result<Detached, (Self, io::Error)> {
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         let peer = self.peer;
         match self.inner.detach().await {
             Ok(detached) => Ok(detached),
             Err((inner, e)) => Err((
                 Self {
                     inner,
-                    #[cfg(feature = "unstable-grants")]
+                    #[cfg(feature = "grants")]
                     peer,
                 },
                 e,
@@ -3315,7 +3315,7 @@ impl std::os::windows::io::AsRawSocket for TcpStream {
     }
 }
 
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 impl crate::grant::Destination for TcpStream {
     fn peer(&self) -> Option<&crate::grant::Peer> {
         self.peer.as_deref()

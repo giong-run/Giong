@@ -38,7 +38,7 @@ use super::url::{Origin, Url};
 /// not supported yet. A user name and password in the proxy's URL are sent
 /// to the proxy (`Proxy-Authorization: Basic`), never to the server.
 ///
-/// Under a capability grant (giong's `unstable-grants`) a request through a
+/// Under a capability grant (giong's `grants`) a request through a
 /// proxy needs both: the host its URL names, and the proxy's address. The
 /// proxy resolves the name and connects there itself, so a granted name that
 /// leads to a special address is not refused as it is without a proxy. Work

@@ -1,4 +1,4 @@
-//! Ways out of a capability grant (`unstable-grants`), each tried from
+//! Ways out of a capability grant (`grants`), each tried from
 //! inside one: every way to start work somewhere else must take the grant
 //! with it, and every effect the grant does not allow must fail with
 //! `GIONG-E0053` and leave nothing behind (nothing connected, nothing sent,
@@ -8,7 +8,7 @@
 //! operating system itself, threads the program starts with `std::thread`,
 //! values handed to work outside the grant) is in
 //! docs/design/capability-grants.md, not here.
-#![cfg(feature = "unstable-grants")]
+#![cfg(feature = "grants")]
 
 use std::io;
 use std::rc::Rc;
@@ -1886,6 +1886,7 @@ fn a_buffer_the_driver_drops_has_the_grant() {
 /// Work that starts itself again under the grant it runs under, as a job
 /// that comes round does, has that grant in force once, however often it came
 /// round; so have two that start each other.
+#[cfg(feature = "unstable-grants")]
 #[test]
 fn a_grant_in_force_already_is_not_added_again() {
     use std::future::Future;
@@ -2348,6 +2349,7 @@ fn an_audit_grant_around_opens_no_special_address() {
 /// What an audit grant would refuse for the address a name leads to is in the
 /// journal, as what it would refuse for the name is: the rule that is missing
 /// is found before the audit ends.
+#[cfg(feature = "unstable-grants")]
 #[test]
 fn an_audit_tells_of_a_name_that_leads_here() {
     let (l, port) = {
@@ -2441,6 +2443,7 @@ fn a_refused_name_is_not_looked_up() {
 /// Work may have itself refused by a grant of its own, which is gone when it
 /// is done, as often as it takes to push the rest out of the journal: the
 /// grant it was given counts each of them.
+#[cfg(feature = "unstable-grants")]
 #[test]
 fn a_refusal_counts_for_the_grant_around() {
     let given = Grant::builder("given").connect("127.0.0.1:*");
@@ -2779,6 +2782,7 @@ mod files {
             .await
             .unwrap();
         });
+        #[cfg(feature = "unstable-grants")]
         assert_eq!(grant.stats().refused, 0);
     }
 
@@ -3290,6 +3294,7 @@ mod files {
     /// What the rules allow by a path's text and the kernel then refuses,
     /// because a link on the way leads elsewhere, is a refusal like any
     /// other: it is counted, and in the journal under the path as given.
+    #[cfg(feature = "unstable-grants")]
     #[cfg(target_os = "linux")]
     #[test]
     fn a_planted_link_is_in_the_journal() {
@@ -3359,6 +3364,7 @@ mod files {
     /// Work under a grant that adds an audit grant of its own reads what that
     /// one let through: not where a link leads, which the grant around it
     /// does not say either.
+    #[cfg(feature = "unstable-grants")]
     #[cfg(unix)]
     #[test]
     fn an_audit_grant_inside_does_not_tell_where_a_link_leads() {
@@ -4353,6 +4359,7 @@ mod files {
         });
         // The journal, which granted work may read too, has the paths as they
         // were given.
+        #[cfg(feature = "unstable-grants")]
         for d in grant::recent_decisions() {
             if &*d.grant == "tells nothing" {
                 assert!(!d.target.contains("secret-4711"), "{d:?}");
@@ -4566,8 +4573,11 @@ fn a_granted_program_is_the_one_at_its_path() {
         under(grant.clone(), || async {
             let bin = dir.join("bin");
             refused(Command::new(sh).env("LD_PRELOAD", "x").spawn().map(drop));
-            let stats = grant.stats();
-            assert_eq!((stats.allowed, stats.refused), (0, 1));
+            #[cfg(feature = "unstable-grants")]
+            {
+                let stats = grant.stats();
+                assert_eq!((stats.allowed, stats.refused), (0, 1));
+            }
             refused(Command::new(sh).envs([("PATH", &bin)]).status().await);
             refused(Command::new(sh).env("PATH", "").spawn().map(drop));
             let mut inner = Command::new(sh);

@@ -533,14 +533,14 @@ pub struct JoinHandle<T> {
     uid: u64,
     worker_uid: usize,
     /// The capability grants the task runs under: see `Drop`.
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     grants: Option<std::sync::Arc<crate::grant::Node>>,
 }
 
 // A result nobody took is the task's own to drop: under its grants,
 // wherever the handle is. (Without a handle, or before the task is done,
 // `Granted` drops it.)
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 impl<T> Drop for JoinHandle<T> {
     fn drop(&mut self) {
         if self.grants.is_some() {
@@ -615,7 +615,7 @@ impl<T> Future for JoinHandle<T> {
         if state.is_finished() {
             let result = state.take();
             let result = result.expect("JoinHandle polled after completion");
-            #[cfg(feature = "unstable-grants")]
+            #[cfg(feature = "grants")]
             let result = crate::grant::handed_out(result, self.grants.as_ref());
             return Poll::Ready(result);
         }
@@ -731,18 +731,18 @@ impl<T: Send + 'static> RemoteJoinHandle<T> {
         // The task runs under the capability grant of the work that started
         // it, on whichever worker it lands; so does the closure's
         // destructor, if it never runs.
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         let f = crate::grant::Untaken::new(f);
         let job = Box::new(move || {
             let guard = guard;
             if guard.0.aborted.load(Ordering::Acquire) {
                 return;
             }
-            #[cfg(feature = "unstable-grants")]
+            #[cfg(feature = "grants")]
             let (f, grant) = f.take();
             // Under that grant alone: the worker's thread may be under one of
             // its own, when granted work runs the runtime.
-            #[cfg(feature = "unstable-grants")]
+            #[cfg(feature = "grants")]
             let _grant = crate::grant::enter_only(grant.as_ref());
             if crate::observe::waits::on() {
                 crate::observe::waits::no_task();
@@ -1174,7 +1174,7 @@ fn charged(
 /// the task that spawned it in force (see [`crate::grant`]). Or one spawned
 /// under none by a worker that is under a grant itself
 /// ([`Worker::under_grant`]).
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 struct Granted {
     /// Dropped by `Drop`, under the grants: with it goes the result, when
     /// there is no handle any more.
@@ -1182,7 +1182,7 @@ struct Granted {
     node: Option<std::sync::Arc<crate::grant::Node>>,
 }
 
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 impl Granted {
     /// `f`, which drops something of the task, under its grants.
     fn drop_under(&self, f: impl FnOnce()) {
@@ -1195,7 +1195,7 @@ impl Granted {
     }
 }
 
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 impl Drop for Granted {
     fn drop(&mut self) {
         // SAFETY: taken here only, and not used after.
@@ -1204,7 +1204,7 @@ impl Drop for Granted {
     }
 }
 
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 impl Runnable for Granted {
     fn run(&self, cx: &mut Context<'_>) -> Poll<()> {
         let _in = crate::grant::enter_only(self.node.as_ref());
@@ -1219,7 +1219,7 @@ impl Runnable for Granted {
 
 /// `task` wrapped so that its polls run under the grant chain in force, or
 /// under none if there is none.
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 #[cold]
 #[inline(never)]
 fn granted(task: TaskBox<dyn Runnable>) -> TaskBox<dyn Runnable> {
@@ -1368,7 +1368,7 @@ impl Worker {
             // A task started under a capability grant runs under it too: a
             // grant a plain spawn could leave would hold nothing. Wrapped
             // the same way as a budget's task, without the future's type.
-            #[cfg(feature = "unstable-grants")]
+            #[cfg(feature = "grants")]
             let task = if crate::grant::active() || self.under_grant.get() {
                 granted(task)
             } else {
@@ -1460,7 +1460,7 @@ impl Worker {
         self.spawn_wrapped(fut, location, move |task| {
             // Under the grant of the code that spawns it, as in
             // `spawn_local`: a budget is not a way out of one.
-            #[cfg(feature = "unstable-grants")]
+            #[cfg(feature = "grants")]
             let task = if crate::grant::active() || self.under_grant.get() {
                 granted(task)
             } else {
@@ -1524,7 +1524,7 @@ impl Worker {
             join_at: LocalTask::<F>::JOIN_AT,
             uid,
             worker_uid: self.shared.uid,
-            #[cfg(feature = "unstable-grants")]
+            #[cfg(feature = "grants")]
             grants: crate::grant::current_node(),
         }
     }

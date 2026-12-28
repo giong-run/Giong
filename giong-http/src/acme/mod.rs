@@ -214,7 +214,7 @@ impl Acme {
     /// directory cannot be used. That the authority cannot be reached is no
     /// error here: it is tried again, and [`Renewer::status`] tells.
     ///
-    /// Under a capability grant (`unstable-grants`), which holds for all the
+    /// Under a capability grant (giong's `grants`), which holds for all the
     /// certificates' later work too, [`Code::GrantDenied`] if it has no rule
     /// to write in the state directory.
     pub fn start(self, runtime: &Handle) -> io::Result<Renewer> {

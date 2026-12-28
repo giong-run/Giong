@@ -1,4 +1,4 @@
-//! A call under a capability grant (giong's `unstable-grants`; this crate has
+//! A call under a capability grant (giong's `grants`; this crate has
 //! no feature for it).
 
 mod common;

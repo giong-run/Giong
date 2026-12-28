@@ -957,7 +957,7 @@ impl fmt::Debug for Requests {
 /// began and ended in one stretch of tracing: one still in flight when
 /// tracing is turned off is left out.
 ///
-/// Under a capability grant (`giong::grant`, feature `unstable-grants`) the
+/// Under a capability grant (`giong::grant`, feature `grants`) the
 /// report is empty and nothing is taken, as with
 /// [`take_profile`](super::take_profile).
 ///

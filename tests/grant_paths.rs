@@ -1,8 +1,8 @@
-//! Paths and programs in the rules of a grant (`unstable-grants`): what `build`
+//! Paths and programs in the rules of a grant (`grants`): what `build`
 //! refuses of `files`, `connect_unix` and `run`, and what `check` says of a
 //! path that the caller then opens by itself. What giong's own operations do
 //! with links is in tests/grant_escape.rs.
-#![cfg(all(unix, feature = "unstable-grants"))]
+#![cfg(all(unix, feature = "grants"))]
 
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};

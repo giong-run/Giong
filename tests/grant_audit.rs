@@ -1,7 +1,7 @@
-//! What a grant in audit mode (`unstable-grants`) writes on stderr: the rules
+//! What a grant in audit mode (`grants`) writes on stderr: the rules
 //! that its work needs, each of which builds, or why there is none. Each test
 //! runs again as a process of its own, whose stderr it reads.
-#![cfg(all(target_os = "linux", feature = "unstable-grants"))]
+#![cfg(all(target_os = "linux", feature = "grants"))]
 
 use std::collections::BTreeSet;
 use std::io;
@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use giong::companion::check_name;
 use giong::error::Code;
 use giong::fs;
-use giong::grant::{self, check, Access, Effect, Grant, Secret, Verdict};
+#[cfg(feature = "unstable-grants")]
+use giong::grant::{self, Secret, Verdict};
+use giong::grant::{check, Access, Effect, Grant};
 use giong::net::{Resolver, ResolverConfig, TcpStream, UnixListener, UnixStream};
 use giong::process::Command;
 
@@ -230,6 +232,7 @@ fn an_audit_says_why_there_is_no_rule() {
             UnixStream::connect_addr(&addr?).await.err().unwrap();
             let mode = fs::OpenOptions::new().write(true).create(true).mode(0o4755);
             mode.open(at("docs/tool")).await?;
+            #[cfg(feature = "unstable-grants")]
             let _ = grant::secret("KEY");
             Ok(())
         });
@@ -278,6 +281,7 @@ fn an_audit_says_why_there_is_no_rule() {
         "create DIR/docs/tool: its mode has the set-user-ID or the set-group-ID bit, with which it \
          runs as the user or the group of this process, whoever starts it",
         "rule: files DIR/docs read-write",
+        #[cfg(feature = "unstable-grants")]
         "use secret KEY: no line of a text gives a secret",
     ];
     assert_eq!(lines, want);
@@ -354,6 +358,7 @@ fn a_name_does_not_read_as_the_advice_of_a_refusal() {
 
 /// Under a grant that refuses the effect all the same, an audit looks at
 /// nothing: its lines, which that work may read, would tell what is there.
+#[cfg(feature = "unstable-grants")]
 #[test]
 fn an_audit_under_a_grant_that_refuses_does_not_say_what_is_there() {
     const NAMES: [&str; 3] = ["dir/a", "link", "none/a"];
@@ -536,6 +541,7 @@ fn an_audit_writes_a_limited_number_of_lines() {
 
 /// The journal has the same rule, and one of a refusal, which is told without
 /// a look at the disk.
+#[cfg(feature = "unstable-grants")]
 #[test]
 fn a_decision_has_the_rule_that_was_missing() {
     let d = Dir::new("journal");

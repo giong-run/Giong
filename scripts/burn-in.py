@@ -266,7 +266,7 @@ def counts(kind, weather):
 
 def cargo_test(package, ts, needs, release):
     """The command that builds these targets of a package. Its --all-features are those of
-    the package alone, so a target that needs one of a dependency (`giong/unstable-grants`
+    the package alone, so a target that needs one of a dependency (`giong/grants`
     in its required-features) has it named."""
     cmd = ["cargo", "test", "--no-run", "--all-features", "--message-format=json-render-diagnostics",
            "-p", package]

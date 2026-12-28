@@ -541,7 +541,7 @@ pub struct UdpSocket {
     control: std::cell::Cell<bool>,
     /// The grants it was bound under let it listen at its address (see
     /// [`Heard`]).
-    #[cfg(all(feature = "unstable-udp-offload", feature = "unstable-grants"))]
+    #[cfg(all(feature = "unstable-udp-offload", feature = "grants"))]
     listens: bool,
     /// The socket's hold on its port, for one that [`bind`](Self::bind)
     /// made on a port of the caller's choice (see `share`).
@@ -609,17 +609,17 @@ impl UdpSocket {
         let mut last_err = None;
         for addr in resolved(&addr, "UdpSocket::bind")? {
             // Port 0 is a socket that only sends: its datagrams are checked.
-            #[cfg(feature = "unstable-grants")]
+            #[cfg(feature = "grants")]
             if addr.port() != 0 {
                 crate::grant::check(crate::grant::Effect::listen(addr))?;
             }
             match Self::bind_addr(addr) {
-                #[cfg(all(feature = "unstable-udp-offload", feature = "unstable-grants"))]
+                #[cfg(all(feature = "unstable-udp-offload", feature = "grants"))]
                 Ok(mut socket) => {
                     socket.listens = addr.port() != 0 || crate::grant::may_listen(addr);
                     return Ok(socket);
                 }
-                #[cfg(not(all(feature = "unstable-udp-offload", feature = "unstable-grants")))]
+                #[cfg(not(all(feature = "unstable-udp-offload", feature = "grants")))]
                 Ok(socket) => return Ok(socket),
                 Err(e) => last_err = Some(e),
             }
@@ -714,7 +714,7 @@ impl UdpSocket {
             receivers: super::seats::Seats::of_a_socket(),
             #[cfg(feature = "unstable-udp-offload")]
             control: std::cell::Cell::new(false),
-            #[cfg(all(feature = "unstable-udp-offload", feature = "unstable-grants"))]
+            #[cfg(all(feature = "unstable-udp-offload", feature = "grants"))]
             listens: false,
             held: None,
             #[cfg(windows)]
@@ -742,7 +742,7 @@ impl UdpSocket {
     pub fn connect<A: ToSocketAddrs>(&self, addr: A) -> io::Result<()> {
         let mut last_err = None;
         for addr in resolved(&addr, "UdpSocket::connect")? {
-            #[cfg(feature = "unstable-grants")]
+            #[cfg(feature = "grants")]
             crate::grant::check_connect(addr)?;
             // Connecting a UDP socket only records the address: it never blocks.
             match self.sock.connect(&addr.into()) {
@@ -800,9 +800,9 @@ impl UdpSocket {
     #[cfg(feature = "unstable-udp-offload")]
     #[doc(hidden)]
     pub async fn recv_heard(&self) -> io::Result<(Datagram, Heard)> {
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         let asked = self.listens;
-        #[cfg(not(feature = "unstable-grants"))]
+        #[cfg(not(feature = "grants"))]
         let asked = false;
         let (datagram, from) = self.recv_from().await?;
         Ok((datagram, Heard::new(from, asked)))
@@ -993,7 +993,7 @@ impl UdpSocket {
     /// Not cancel safe: if the future is dropped, the datagram may have been
     /// sent.
     pub async fn send_to<B: IoBuf>(&self, buf: B, addr: SocketAddr) -> (io::Result<usize>, B) {
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         if let Err(e) = crate::grant::check_connect(addr) {
             return (Err(e), buf);
         }
@@ -1521,7 +1521,7 @@ impl UdpSocket {
         addr: SocketAddr,
         options: &SendOptions,
     ) -> (io::Result<usize>, B) {
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         if options.answers != Some(addr) {
             if let Err(e) = crate::grant::check_connect(addr) {
                 return (Err(e), buf);
@@ -1944,7 +1944,7 @@ pub struct SendOptions {
     ecn: u8,
     source: Option<IpAddr>,
     /// Where a send is an answer (see [`Heard`]).
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     answers: Option<SocketAddr>,
 }
 
@@ -1986,12 +1986,12 @@ impl SendOptions {
     /// there: see [`Heard`].
     #[doc(hidden)]
     pub fn answers(self, _to: Heard) -> Self {
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         return Self {
             answers: _to.asked.then_some(_to.addr()),
             ..self
         };
-        #[cfg(not(feature = "unstable-grants"))]
+        #[cfg(not(feature = "grants"))]
         self
     }
 }

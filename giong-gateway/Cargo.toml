@@ -45,7 +45,7 @@ giong-grpc-build = { path = "../giong-grpc-build" }
 
 [[test]]
 name = "grants"
-required-features = ["giong/unstable-grants"]
+required-features = ["giong/grants"]
 
 [package.metadata.docs.rs]
 all-features = true

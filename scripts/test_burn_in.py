@@ -68,7 +68,7 @@ class Which(unittest.TestCase):
         # --all-features does not turn them on, and cargo refuses to build the target.
         needs = {t[:3]: t[5] for t in burn.targets()}
         cmd = burn.cargo_test("giong-grpc", {("lib", "giong_grpc"), ("test", "grants")}, needs, False)
-        self.assertEqual(cmd[-2:], ["--features", "giong/unstable-grants"])
+        self.assertEqual(cmd[-2:], ["--features", "giong/grants"])
         self.assertNotIn("--features", burn.cargo_test("giong-grpc", {("lib", "giong_grpc")}, needs, False))
 
     def test_what_fails_the_burn_in(self):

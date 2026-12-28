@@ -2,14 +2,14 @@
 
 A service often runs code it trusts less than itself: a tool that an AI agent calls, a plug-in, a tenant's job, a handler whose arguments come from outside. A capability grant says which hosts, files, programs and secrets such work may use. giong refuses everything else where it would happen, whichever library asked for it.
 
-Grants are behind giong's feature `unstable-grants`, off by default. The API may change, with a changelog entry, until it is stabilised. What a grant guarantees, and what it cannot see (`std::net`, a C library, a program it allows), is in the [design](../design/capability-grants.md#threat-model-and-what-a-grant-guarantees).
+Grants are behind giong's feature `grants`, off by default. What a rule allows, and what the text of one means, stays so for the rest of 1.x ([STABILITY.md](../STABILITY.md#capability-grants)). Secrets and the journal of decisions are behind `unstable-grants`, and may change in a minor release. What a grant guarantees, and what it cannot see (`std::net`, a C library, a program it allows), is in the [design](../design/capability-grants.md#threat-model-and-what-a-grant-guarantees).
 
 ```toml
-giong = { version = "1.6", features = ["unstable-grants"] }
-giong-http = { version = "1.6", features = ["client", "unstable-grants"] }
+giong = { version = "1.6", features = ["grants"] }
+giong-http = { version = "1.6", features = ["client"] }
 ```
 
-giong's feature is the one that counts: with it, giong and every companion crate that granted work can reach ask the grant. The companion crates are released together with giong: keep them all at giong's own version (`cargo tree` shows it), since an older one builds and works, and does not ask the grant everywhere. The feature of the same name in giong-http, giong-tls, giong-postgres, giong-mysql and giong-redis is for secrets alone (`header_secret`, `password_secret`), and in giong-mcp for its `grants` tool.
+giong's feature is the one that counts: with it, giong and every companion crate that granted work can reach ask the grant. That holds for companion crates of the release that brought `grants` and for newer ones. An older one still builds with this giong, and hands granted work a connection that is open already without asking: run `cargo update` after you turn the feature on, and look at `cargo tree -i giong --depth 1`, which also has those that another dependency brings: the companion crates are released together with giong, so each of them has to show the version of giong itself. The feature `unstable-grants` of giong, giong-http, giong-tls, giong-postgres, giong-mysql and giong-redis is for secrets (`Secret`, `header_secret`, `password_secret`), and that of giong-mcp for its `grants` tool. The examples below that use a secret need it.
 
 ## One grant for each plug-in
 
@@ -159,11 +159,11 @@ With one grant inside another, give both `.audit()`: a grant that refuses keeps 
 
 Then drop `.audit()`.
 
-Without `.audit()` the message of a refusal names the missing rule in the same words. `giong::grant::recent_decisions()` reads the last refusals, and giong-mcp's `grants` tool shows them to a coding agent with the grants that are alive, each with its rule.
+Without `.audit()` the message of a refusal names the missing rule in the same words. With the feature `unstable-grants`, `giong::grant::recent_decisions()` reads the last refusals, and giong-mcp's `grants` tool shows them to a coding agent with the grants that are alive, each with its rule.
 
 ## Links
 
-Under a grant no path goes through a symbolic link, whether it leads out of the granted directory or stays inside, and the path of a rule does not either. What work under one grant left behind can so never lead work under another. It means that some paths are written as where they lead:
+No path leaves the granted directory through a symbolic link. This version of giong refuses every path that goes through one, also where the link stays inside, and the path of a rule as well. So what work under one grant left behind does not lead work under another elsewhere. It means that some paths are written as where they lead:
 
 | Path | What to do |
 |---|---|
@@ -178,7 +178,7 @@ The refusal of a rule says where its link leads.
 
 There is no `create_dir_all`, `remove_dir_all`, `copy`, `canonicalize`, `hard_link`, `symlink` or `set_permissions` in `giong::fs`, and those of `std::fs` are not seen. Under a grant:
 
-- Make a directory for each part of the path with `giong::fs::create_dir`, and take `AlreadyExists` for done. Copy with `read` and `write`, or from one open file to the other.
+- Make a directory for each part of the path beneath the granted directory with `giong::fs::create_dir`, and take `AlreadyExists` for done. Copy with `read` and `write`, or from one open file to the other.
 - For the rest ask first, then call `std::fs` in `giong::spawn_blocking`, with that same path: `check(Effect::write(&path))?` before `std::fs::remove_dir_all(&path)`. For the granted directory itself the answer is no, so a `root.join(name)` with an empty name does not take everything with it.
 - `std::fs::create_dir_all` and `copy` follow a link that somebody puts on the way after you asked. Where other work may write to that directory, use `giong::fs`.
 - Make no link whose target comes from outside: where it leads is not looked at. A hard link gives a file from elsewhere a name in the granted directory, and is then in it.
@@ -292,6 +292,7 @@ fn main() -> std::io::Result<()> {
 ## What to avoid
 
 - **A rule for every host.** There is none: `connect("*:443")` and `connect("0.0.0.0/0:443")` are errors. A tool that fetches any address it is given cannot be described by a grant yet. Run it in a service of its own.
+- **A rule for a server that many share.** `connect` says which host the work may connect to, and not which site it asks that host for: an HTTP request may name another one in its `Host` header, and a server that serves both answers. (A request with a secret is refused then.)
 - **A rule from data.** A value from a request or a tenant in a rule can be a range, a wildcard, an absolute path that replaces the one it is joined to, or one more line of a text. Choose among rules that you wrote.
 - **`connect_private` for a name that is not yours.** Whoever answers for it chooses the host inside.
 - **A program that runs other programs.** The grant does not follow what it starts, and the work chooses its arguments: a shell or an interpreter is every program, and so is `git`, `make`, `npm`, `tar` or `find` with a directory to write to, from which they read settings. A script with a `#!` line runs the interpreter that the line names, which has no rule of its own. Give the work a function that starts it with fixed arguments instead. A path among the arguments is not checked: ask `grant::check(Effect::read(path))` and pass on that same path, or read the file with `giong::fs` and write it to the program's standard input (`Stdio::piped()`). If it needs the rule, name a program that no granted work can write to, nor to what it reads, by no other name of that file either: a hard link in a directory that the work may write to is the same file, and package managers make some between their cache and what they install. Nor may it lie in an overlay, a mounted image or a FUSE mount that is made of files in such a directory: `build` sees other mounts of the directory, and none of these. The command cannot set a variable to a new value under a grant (`LD_PRELOAD`, `BASH_ENV`, `GIT_SSH_COMMAND` and others run code): set it for the whole service, or start the program outside.
@@ -300,5 +301,5 @@ fn main() -> std::io::Result<()> {
 - **A rule for `/etc` to read one file.** It gives everything beneath `/etc`. Open the file outside the grant, and hand it in.
 - **A secret for a port without TLS.** The grant says where the secret goes, not who listens on the way.
 - **A grant for passing on.** Work inherits the grants around it by itself. One of them, sent to work outside, is without the others. Send other work data, and let it run under a grant of its own.
-- **An effect of your own that nobody asked about.** giong does not see `std::fs`, `std::net` or a C library. Ask `grant::check(Effect::read(path))`, `Effect::connect(addr)` or the like right before, on the task and not on a thread of your own, and pass on the same path, which has to be absolute, without `..` and without a link in it. A library does so in every build, and has no feature for it: without `unstable-grants`, `check` allows everything and costs nothing. To connect to a name, look it up with `giong::net::lookup_host` and ask about the address you connect to: a name may lead to this machine.
+- **An effect of your own that nobody asked about.** giong does not see `std::fs`, `std::net` or a C library. Ask `grant::check(Effect::read(path))`, `Effect::connect(addr)` or the like right before, on the task and not on a thread of your own, and pass on the same path, which has to be absolute, without `..` and without a link in it. A library does so in every build, and has no feature for it: without giong's `grants`, `check` allows everything and costs nothing. To connect to a name, look it up with `giong::net::lookup_host` and ask about the address you connect to: a name may lead to this machine.
 - **Trying again after a refusal.** The same work under the same grant is refused again. `grant::is_refusal(&e)` finds the refusal in any error that passes on its source.

@@ -90,7 +90,7 @@ fn what_the_system_refuses_is_no_refusal() {
     }
 }
 
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 mod under_a_grant {
     use super::*;
     use giong::error::{code, Code};
@@ -107,10 +107,12 @@ mod under_a_grant {
     fn a_refusal_is_found_through_everything_that_has_a_source() {
         let asked = || refused(async { check(Effect::connect(([192, 0, 2, 1], 80).into())) });
         let opened = || refused(giong::fs::read("/etc/hostname"));
+        #[cfg(feature = "unstable-grants")]
         let secret = || refused(async { giong::grant::secret("TOKEN") });
         for (e, wanted) in [
             (&asked as &dyn Fn() -> io::Error, Code::GrantDenied),
             (&opened, Code::GrantDenied),
+            #[cfg(feature = "unstable-grants")]
             (&secret, Code::SecretDenied),
         ] {
             assert_eq!(code(&e()), Some(wanted));
@@ -150,6 +152,7 @@ mod under_a_grant {
                 refused(async { check(Effect::run(&command)) }),
                 refused(giong::net::TcpStream::connect((&*host, 443))),
                 refused(giong::net::lookup_host((&*host, 443))),
+                #[cfg(feature = "unstable-grants")]
                 refused(async { giong::grant::secret(sent) }),
                 // One that a rule matches, and that leads somewhere else.
                 giong::block_on(allowed.build().unwrap().scope(|| async {

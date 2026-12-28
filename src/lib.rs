@@ -116,8 +116,7 @@ pub mod fs;
 #[cfg(windows)]
 #[path = "fs/windows.rs"]
 pub mod fs;
-// What of it is in every build is no promise until grants are stable.
-#[cfg_attr(not(feature = "unstable-grants"), doc(hidden))]
+// Without the feature `grants` it has `check`, `Effect` and `is_refusal`.
 pub mod grant;
 #[cfg(target_os = "linux")]
 pub mod ipc;
@@ -166,7 +165,7 @@ pub mod inject_enobufs;
 #[cfg(fuzzing)]
 #[doc(hidden)]
 pub mod fuzzing {
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     pub use crate::grant::text::fuzzing::grant_rules;
     pub use crate::net::dns::fuzzing::{dns_response, resolv_conf};
 

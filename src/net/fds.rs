@@ -448,9 +448,7 @@ pub(crate) struct Peer {
 /// until the kernel is done with the address: the number could mean another
 /// file by then. It has no size without the feature.
 #[derive(Clone, Default)]
-struct PeerFile(
-    #[cfg(feature = "unstable-grants")] Option<std::sync::Arc<(OwnedFd, std::path::PathBuf)>>,
-);
+struct PeerFile(#[cfg(feature = "grants")] Option<std::sync::Arc<(OwnedFd, std::path::PathBuf)>>);
 
 impl From<SockAddr> for Peer {
     fn from(addr: SockAddr) -> Self {
@@ -472,7 +470,7 @@ impl Peer {
     /// reached without following links: what is then connected to is the
     /// file found here, whatever takes its place meanwhile. `given` is the
     /// path work gave for it.
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     pub(crate) fn beneath(plain: &std::path::Path, given: &std::path::Path) -> io::Result<Self> {
         let file = crate::fs::open_socket(plain, given)?;
         Ok(Self {
@@ -488,7 +486,7 @@ impl Peer {
     /// They have the same address. Under a grant: they are the same file, by
     /// whatever descriptors.
     pub(super) fn is(&self, other: &Self) -> bool {
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         if self.file.0.is_some() || other.file.0.is_some() {
             let which = |peer: &Self| crate::fs::which(&peer.file.0.as_deref()?.0).ok();
             return which(self).is_some_and(|file| which(other) == Some(file));
@@ -510,7 +508,7 @@ impl Peer {
 impl PeerFile {
     /// See [`Peer::explain`].
     fn explain(&self, err: io::Error) -> io::Error {
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         if let Some((file, given)) = self.0.as_deref() {
             let there = || proc_path(file).symlink_metadata().is_ok();
             if err.kind() == io::ErrorKind::NotFound && !there() {
@@ -528,7 +526,7 @@ impl PeerFile {
 const OPEN_FILES: &str = "/proc/thread-self/fd";
 
 /// A path to the open file `fd` of this thread.
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 pub(crate) fn proc_path(fd: &OwnedFd) -> std::path::PathBuf {
     std::path::Path::new(OPEN_FILES).join(fd.as_raw_fd().to_string())
 }
@@ -543,7 +541,7 @@ pub(crate) fn bound_by_descriptor(path: &std::path::Path) -> bool {
 
 /// Under a capability grant a Unix socket is reached by a descriptor, which
 /// takes `/proc`: the refusal without it. `path` is the one that was given.
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 #[cold]
 pub(crate) fn no_proc(what: &'static str, path: &std::path::Path) -> io::Error {
     crate::grant::refused_after_all(

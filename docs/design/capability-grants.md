@@ -1,8 +1,8 @@
 # Capability grants
 
-Status: built, 1.6.x, behind the `unstable-grants` feature (compiled out by default), and not frozen.
-What is to be promised for the rest of 1.x, behind a feature `grants` that does not exist yet, is in
-[The stable API](#the-stable-api); until then any of it may change. Error codes: `GIONG-E0053`
+Status: stable in 1.6.x behind the feature `grants` (compiled out by default). What is promised for
+the rest of 1.x is in [The stable API](#the-stable-api); secrets, the journal and the counts, and the
+effect manifest are behind `unstable-grants` and may change. Error codes: `GIONG-E0053`
 (`GrantDenied`), `GIONG-E0054` (`SecretDenied`) and `GIONG-E0059` (`GrantInvalid`).
 
 ## The problem
@@ -541,7 +541,7 @@ last column is where they or the systems differ.
 | giong-gateway: its configuration, keys, receipts and log of jobs; giong-cli, giong-grpc-build | **no** | they have no grants feature: their own file and process work (`std::fs`, `std::process`) is that of the program that runs them | - | - | - |
 
 A companion crate checks the effects of its own (the requests of giong-http's client, the
-address of giong-mcp) in every build, with giong's `unstable-grants` alone to turn the grants on.
+address of giong-mcp) in every build, with giong's `grants` alone to turn the grants on.
 Cargo gives a crate no way to see whether a feature of its dependency is on, so one that had a
 feature of its own for its checks would be unchecked when somebody forgot it, and nothing would say
 so. What a companion crate asks with is public (`grant::check`, `Effect`, `is_refusal`) or in the
@@ -798,8 +798,8 @@ built with giong. `tests/manifests/` holds what both have to take, and to refuse
 
 ## The stable API
 
-Everything of `giong::grant` is a draft today. This is the part that is to be promised for the rest of
-1.x, once there is a feature `grants` for it, and the reason for each decision. One rule decides most of
+This is the part of `giong::grant` that is promised for the rest of 1.x, behind the feature `grants`
+([STABILITY.md](../STABILITY.md#capability-grants)), and the reason for each decision. One rule decides most of
 them: **what is refused now can be allowed later, and what is allowed now stays allowed.** So where a
 rule could be read in two ways the first version takes the stricter one, and the error says what to write
 instead.
@@ -851,9 +851,7 @@ replaced can still be reached.
 - **`check`, `Effect` and `is_refusal` are in every build.** Cargo gives a crate no way to see whether a
   feature of its dependency is on. A library with a feature of its own for its checks is unchecked when
   somebody forgets it, and nothing says so. The feature stays off by default because of what it costs a
-  program without a grant ([Cost](#cost)). Until grants are stable they are `#[doc(hidden)]` in a build
-  without the feature, with `Code::GrantInvalid`: neither a reader nor the semver gate takes them for a
-  promise there.
+  program without a grant ([Cost](#cost)).
 - **`Effect` is opaque.** A variant with public fields can never get another field. `read` and `write` are
   two functions, since a `bool` at the call is where the mistake happens, and `run` takes the command,
   since its variables are part of the answer. A *name* has no effect of its own: code that connects by
@@ -898,8 +896,8 @@ replaced can still be reached.
 
 What companion crates use beside the public API is in the hidden module `giong::companion`. giong keeps it
 working for every companion crate of the same major version: `scripts/companions.sh`, a step of CI's
-`semver` job, builds the companion crates of an older release against the current giong, from the release
-on that it is told to start with. cargo-semver-checks does not look at hidden items.
+`semver` job, builds the companion crates of an older release against the current giong, from the first
+release on that has the feature `grants`. cargo-semver-checks does not look at hidden items.
 
 ### What can be added without a break
 
@@ -1029,17 +1027,12 @@ was measured before the grant followed wakers and results (see
   suite whose tools are giong tasks, with grants off and on, including the "tool opens its own
   socket" case that wrapper-only enforcement misses.
 
-## Before it is stable
+## What is open
 
-- *Windows*: the part of `tests/grant_escape.rs` about files runs there, or `files` and `connect_unix`
-  stay refused (see [Files](#files)). *macOS*: the escape suite passes there.
-- An attack round on the finished state by someone who did not write it. A serious finding leads back to
-  the point it is about, and then to another round.
-- A feature `grants` that CI tests without `unstable-grants`.
-- The first release whose companion crates are kept working, in `scripts/companions.sh`.
-
-Known, and harmless for a decision: an HTTP request on a new connection is counted twice in
-`Grant::stats` (the request, then the connect).
+- *Windows*: `files` and `connect_unix` are refused until the part of `tests/grant_escape.rs` about
+  files has run there (see [Files](#files)).
+- An HTTP request on a new connection is counted twice in `Grant::stats` (the request, then the
+  connect), which is harmless for a decision.
 
 ## What may come after
 

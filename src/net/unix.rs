@@ -96,7 +96,7 @@ fn connect_socket(_nonblocking: bool) -> io::Result<crate::sys::socket::Socket> 
 #[cfg(target_os = "linux")]
 fn peer_at(path: impl AsRef<Path>) -> io::Result<Peer> {
     let path = path.as_ref();
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     if let Some(plain) = crate::grant::unix_peer(path)? {
         return Peer::beneath(&plain, path);
     }
@@ -109,7 +109,7 @@ fn peer_at(path: impl AsRef<Path>) -> io::Result<Peer> {
 #[cfg(not(target_os = "linux"))]
 fn peer_at(path: impl AsRef<Path>) -> io::Result<crate::sys::socket::SockAddr> {
     let path = path.as_ref();
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     if let Some(plain) = crate::grant::unix_peer(path)? {
         #[cfg(unix)]
         crate::fs::no_link_at(&plain, path)?;
@@ -122,7 +122,7 @@ fn peer_at(path: impl AsRef<Path>) -> io::Result<crate::sys::socket::SockAddr> {
 /// those.
 #[cfg(target_os = "linux")]
 fn peer_of(addr: &UnixSocketAddr) -> io::Result<Peer> {
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     if crate::grant::active() {
         match addr.as_pathname() {
             Some(path) => return peer_at(path),
@@ -149,16 +149,16 @@ fn answer_to(addr: &UnixSocketAddr) -> io::Result<Peer> {
 
 /// The address a socket was asked to be bound to, where the kernel knows it
 /// by another (see [`grant_bind`]).
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 pub(super) type Asked = Option<UnixSocketAddr>;
-#[cfg(not(feature = "unstable-grants"))]
+#[cfg(not(feature = "grants"))]
 #[derive(Default)]
 pub(super) struct Asked(());
 
 /// Binds `sock` to `path`: creates the socket file there.
 #[cfg(unix)]
 fn bind_to(sock: &Socket, path: &Path) -> io::Result<Asked> {
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     {
         if !crate::grant::is_abstract(path) {
             crate::sandbox::check_made(BIND, path)?;
@@ -177,7 +177,7 @@ fn bind_to_addr(sock: &Socket, addr: &UnixSocketAddr) -> io::Result<Asked> {
     if let Some(path) = addr.as_pathname() {
         return bind_to(sock, path);
     }
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     if crate::grant::active() {
         crate::grant::refuse_abstract(BIND)?;
     }
@@ -185,13 +185,13 @@ fn bind_to_addr(sock: &Socket, addr: &UnixSocketAddr) -> io::Result<Asked> {
     Ok(Asked::default())
 }
 
-#[cfg(all(unix, feature = "unstable-grants"))]
+#[cfg(all(unix, feature = "grants"))]
 const BIND: &str = "bind a Unix socket at";
 
 /// How long the name of a socket file can be under a grant, in bytes, whatever
 /// the number of the descriptor that names its directory: an address has room
 /// for 107, and `/proc/thread-self/fd/12345/` takes 27.
-#[cfg(all(target_os = "linux", feature = "unstable-grants"))]
+#[cfg(all(target_os = "linux", feature = "grants"))]
 const NAME_FITS: usize = 80;
 
 /// [`bind_to`] under a capability grant: the directory the file appears in
@@ -201,7 +201,7 @@ const NAME_FITS: usize = 80;
 /// directory by its descriptor: whatever other work does to the directories on
 /// the way meanwhile, the file appears in the one that was checked. The kernel
 /// keeps that path as the socket's address, which its peers see.
-#[cfg(all(unix, feature = "unstable-grants"))]
+#[cfg(all(unix, feature = "grants"))]
 fn grant_bind(sock: &Socket, given: &Path) -> io::Result<Asked> {
     if crate::grant::is_abstract(given) {
         crate::grant::refuse_abstract(BIND)?;
@@ -261,11 +261,11 @@ fn bound_addr(
     asked: &Asked,
     sock: impl FnOnce() -> io::Result<UnixSocketAddr>,
 ) -> io::Result<UnixSocketAddr> {
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     if let Some(addr) = asked {
         return Ok(addr.clone());
     }
-    #[cfg(not(feature = "unstable-grants"))]
+    #[cfg(not(feature = "grants"))]
     let Asked(()) = asked;
     sock()
 }

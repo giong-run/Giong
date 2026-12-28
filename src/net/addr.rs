@@ -203,7 +203,7 @@ pub(crate) fn resolved<A: ToSocketAddrs>(addr: &A, what: &str) -> io::Result<Vec
 /// ```
 ///
 #[cfg_attr(
-    feature = "unstable-grants",
+    feature = "grants",
     doc = r"
 # Under a capability grant
 
@@ -224,7 +224,7 @@ pub async fn lookup_host<A: ToSocketAddrs>(addr: A) -> io::Result<Vec<SocketAddr
         Target::Host(host, port) => {
             // Under a capability grant: boxed, so that this future stays
             // the size it is without the feature.
-            #[cfg(feature = "unstable-grants")]
+            #[cfg(feature = "grants")]
             if crate::grant::active() {
                 return Box::pin(lookup_granted(host, port, true)).await;
             }
@@ -241,7 +241,7 @@ pub async fn lookup_host<A: ToSocketAddrs>(addr: A) -> io::Result<Vec<SocketAddr
 /// [`lookup_granted`] for a connect by name: checked in one walk of the
 /// grant chain (`grant::name_ticket`), with nothing remembered for a later
 /// connect by address.
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 #[inline(never)]
 pub(crate) async fn lookup_granted_for_connect(host: &str, port: u16) -> io::Result<Granted> {
     let Some(ticket) = crate::grant::name_ticket(host, port)? else {
@@ -269,7 +269,7 @@ pub(crate) async fn lookup_granted_for_connect(host: &str, port: u16) -> io::Res
 }
 
 /// What [`lookup_granted_for_connect`] found.
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 pub(crate) struct Granted {
     /// The addresses that the grants in force let the name lead to.
     pub(crate) addrs: Vec<SocketAddr>,
@@ -283,7 +283,7 @@ pub(crate) struct Granted {
 /// checked first, the lookup's own queries run outside the grant, and the
 /// addresses go through `grant::admit_resolved` (special addresses, the
 /// resolution set).
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 #[inline(never)]
 pub(crate) async fn lookup_granted(
     host: &str,
