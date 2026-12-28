@@ -53,6 +53,8 @@ ring = { version = "0.17.14", default-features = false }
 rustls = { version = "0.23.46", default-features = false, features = ["tls12"] }
 libc = "0.2.172"
 rcgen = "0.13"
+# quinn-proto's events, which a test has a subscriber panic at.
+tracing = { version = "0.1.40", default-features = false, features = ["std"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 tokio = { version = "1", features = ["rt", "net", "time", "macros"] }
 

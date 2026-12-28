@@ -137,6 +137,10 @@ impl Door {
     }
 }
 
+/// A server endpoint's place among the endpoints bound to its address, and
+/// what the others pass on to it.
+pub(crate) type Route = (Member, Inbox);
+
 /// A server endpoint's place among the endpoints bound to its address.
 pub(crate) struct Member {
     addr: SocketAddr,
@@ -156,7 +160,7 @@ pub(crate) struct Member {
 impl Member {
     /// Joins the endpoints bound to `addr`; gives where the datagrams the
     /// others pass on arrive.
-    pub(crate) fn join(addr: SocketAddr, worker: u16, tokens: &TokenSecret) -> (Self, Inbox) {
+    pub(crate) fn join(addr: SocketAddr, worker: u16, tokens: &TokenSecret) -> Route {
         let (tx, rx) = bounded(QUEUE);
         let held = Arc::new(AtomicUsize::new(0));
         let inbox = Inbox {

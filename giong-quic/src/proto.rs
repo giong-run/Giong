@@ -25,18 +25,20 @@ use bytes::{Bytes, BytesMut};
 use giong::net::{SendOptions, UdpSocket};
 use quinn_proto::{
     ConnectionError, ConnectionHandle, DatagramEvent, Dir, EcnCodepoint, EndpointConfig,
-    EndpointEvent, Event, ReadError, StreamEvent, StreamId, WriteError,
+    EndpointEvent, Event, ReadError, StreamEvent, StreamId, TransportError, TransportErrorCode,
+    WriteError,
 };
 
 use crate::common::{
-    add_waker, datagrams, made, sent, wake_all, Line, Refused, Tokens, Waiters, ANSWERS_WAITING,
+    add_waker, datagrams, made, sent, wake_all, IfPanics, Line, Refused, Tokens, Waiters,
+    ANSWERS_WAITING,
 };
 use crate::depth::Depth;
-use crate::engine::Sid;
+use crate::engine::{quietly, wake, Bound, Driven, Engine, Sid};
 use crate::error;
 use crate::native::cid::Home;
 use crate::native::waiting::{Stage, Waiting, HANDSHAKE_TIMEOUT};
-use crate::route::{self, Door, Forwarded, Inbox, Member};
+use crate::route::{self, Door, Forwarded, Member};
 
 /// Datagrams quinn-proto may put in one GSO send. quinn uses 10.
 const GSO_SEGMENTS: usize = 10;
@@ -56,10 +58,21 @@ const MAX_UNACCEPTED: usize = 1024;
 const RETRY_ABOVE: usize = 64;
 
 pub(crate) struct Shared {
-    sock: UdpSocket,
+    /// The address it is bound to.
+    at: SocketAddr,
+    server: Option<Rc<Server>>,
     /// A server endpoint's, to close.
     door: Option<Door>,
     st: RefCell<State>,
+    /// The driver has it; here for the tests.
+    #[cfg(test)]
+    sock: std::rc::Weak<UdpSocket>,
+}
+
+/// What makes an endpoint a server.
+struct Server {
+    config: crate::ServerConfig,
+    proto: Arc<quinn_proto::ServerConfig>,
 }
 
 #[derive(Default)]
@@ -135,10 +148,6 @@ struct Conn {
     /// Client: the connection started with 0-RTT keys. Server: the
     /// endpoint accepts early data.
     early: bool,
-    /// Bumped when the server rejects the client's early data: quinn-proto
-    /// forgets the streams opened in it and gives their numbers out again,
-    /// so handles from before must no longer touch them.
-    epoch: u32,
     /// Server: bidirectional streams the peer opened before the handshake
     /// ended, so in 0-RTT data, taken ahead of `accept_bi` to remember it.
     early_bi: VecDeque<StreamId>,
@@ -157,9 +166,10 @@ struct Conn {
     /// The deadline of this connection's live entry in `State::timers`.
     armed: Option<Instant>,
     /// Sending halves neither finished nor reset, of the streams handed out
-    /// in this epoch and of those waiting in `early_bi`: quinn-proto counts
-    /// those among its streams that may have unacknowledged data, with the
-    /// finished and reset ones not yet acknowledged.
+    /// (but for those of refused early data) and of those waiting in
+    /// `early_bi`: quinn-proto counts those among its streams that may have
+    /// unacknowledged data, with the finished and reset ones not yet
+    /// acknowledged.
     sending: usize,
     /// Waiting for every finished or reset stream to be acknowledged.
     flushed: Waiters,
@@ -366,9 +376,13 @@ impl Conn {
         self.lost.is_some() || self.c.streams().send_streams() <= self.sending
     }
 
-    /// A stream of the early data the server rejected.
+    /// A stream of the early data the server refused. The TLS session is
+    /// asked: quinn-proto lets go of the streams before it says so, and the
+    /// driver may panic between the two. A stream that is gone passes for read
+    /// to its end and acknowledged.
     fn stale(&self, s: Sid) -> bool {
-        s.epoch != self.epoch
+        let tls = self.c.crypto_session();
+        s.early && !tls.is_handshaking() && tls.early_data_accepted() == Some(false)
     }
 
     /// Server: takes the bidirectional streams that the datagram just
@@ -415,6 +429,11 @@ struct State {
     comes: Option<Instant>,
     /// The `Endpoint` handle is gone: no new connections.
     closed: bool,
+    /// The task that sends what waits for the socket panicked: the driver is
+    /// to do so, too.
+    broken: bool,
+    /// The driver did, and nobody drives the endpoint any more.
+    abandoned: bool,
     /// Incoming connections the application has not taken yet, or took
     /// (0-RTT) before their handshake is done. Those clients' addresses
     /// are not validated yet: a recorded 0-RTT flight replayed from
@@ -478,10 +497,10 @@ impl Conn {
         wake_all(&mut self.resets);
         for w in self.streams.values_mut() {
             if let Some(w) = w.read.take() {
-                w.wake();
+                wake(w);
             }
             if let Some(w) = w.write.take() {
-                w.wake();
+                wake(w);
             }
         }
     }
@@ -570,6 +589,29 @@ impl State {
         }
     }
 
+    /// The driver frees the slot of a connection once its last handle is
+    /// gone. Here, on an endpoint without one (`abandoned`): the handles that
+    /// are left keep the endpoint, and must not keep every other connection
+    /// it had.
+    fn free_abandoned(&mut self, h: usize) {
+        if self.abandoned && self.conns[h].as_ref().is_some_and(|c| c.refs == 0) {
+            self.free(h);
+        }
+    }
+
+    /// Forgets the connection in slot `h`. What goes with it may be the
+    /// application's, as its TLS configuration, and panic as it is dropped.
+    fn free(&mut self, h: usize) {
+        quietly(|| self.conns[h] = None);
+    }
+
+    /// Has the driver panic in its next turn: every connection is lost, and
+    /// the endpoint goes on without them (see [`crate::engine::start`]).
+    fn give_up_all(&mut self) {
+        self.broken = true;
+        self.mark(usize::MAX);
+    }
+
     /// Takes a new connection in; gives its slot.
     fn insert(
         &mut self,
@@ -616,7 +658,6 @@ impl State {
             handed: false,
             queued: false,
             early,
-            epoch: 0,
             early_bi: VecDeque::new(),
             told,
             saw_early: false,
@@ -894,6 +935,10 @@ impl State {
     fn process(&mut self, now: Instant) -> Option<Instant> {
         #[cfg(test)]
         tests::TURNS.with(|n| n.set(n.get() + 1));
+        assert!(
+            !self.broken,
+            "the task that sends for this endpoint panicked"
+        );
         self.wake = false;
         self.made = 0;
         while let Some(&Reverse((at, i))) = self.timers.peek() {
@@ -1104,17 +1149,15 @@ impl State {
                         if !conn.incoming && conn.early && !conn.c.accepted_0rtt() {
                             // The server refused the early data: what was
                             // sent in it is gone, and the stream numbers
-                            // start again.
-                            conn.epoch += 1;
-                            // quinn-proto forgot their sending halves too,
-                            // and `sent` skips the stale handles.
+                            // start again. quinn-proto forgot the sending
+                            // halves too, and `sent` skips the stale handles.
                             conn.sending = 0;
                             for w in conn.streams.values_mut() {
                                 if let Some(w) = w.read.take() {
-                                    w.wake();
+                                    wake(w);
                                 }
                                 if let Some(w) = w.write.take() {
-                                    w.wake();
+                                    wake(w);
                                 }
                             }
                             conn.streams.clear();
@@ -1130,7 +1173,7 @@ impl State {
                     }
                     Event::Stream(StreamEvent::Readable { id }) => {
                         if let Some(w) = conn.streams.get_mut(&id).and_then(|w| w.read.take()) {
-                            w.wake();
+                            wake(w);
                         }
                     }
                     Event::Stream(
@@ -1139,7 +1182,7 @@ impl State {
                         | StreamEvent::Stopped { id, .. },
                     ) => {
                         if let Some(w) = conn.streams.get_mut(&id).and_then(|w| w.write.take()) {
-                            w.wake();
+                            wake(w);
                         }
                     }
                     _ => {}
@@ -1239,7 +1282,7 @@ impl State {
             if conn.incoming {
                 self.unaccepted.remove(i);
             }
-            self.conns[i] = None;
+            self.free(i);
             self.free.push(i);
             return;
         }
@@ -1266,7 +1309,10 @@ enum Woke {
 /// The driver task of one endpoint. A server endpoint has a `route`: its
 /// place among the endpoints of the other workers on the same address,
 /// and where the datagrams they pass on arrive.
-async fn drive(sh: Rc<Shared>, route: Option<(Member, Inbox)>) {
+async fn drive((sh, sock, route): Bound<Shared>) {
+    // Nobody knows then what state the connections are in: the task that sends
+    // makes no more for them.
+    let _ends = IfPanics(|| sh.st.borrow_mut().broken = true);
     let (mut member, mut inbox) = match route {
         Some((member, inbox)) => (Some(member), Some(inbox)),
         None => (None, None),
@@ -1292,7 +1338,7 @@ async fn drive(sh: Rc<Shared>, route: Option<(Member, Inbox)>) {
         }
         let (deadline, sends, done) = {
             let mut st = sh.st.borrow_mut();
-            let (deadline, done) = st.turn(&sh.sock, now, true);
+            let (deadline, done) = st.turn(&sock, now, true);
             st.comes = deadline;
             (deadline, std::mem::take(&mut st.sends), done)
         };
@@ -1301,7 +1347,7 @@ async fn drive(sh: Rc<Shared>, route: Option<(Member, Inbox)>) {
                 sh.st.borrow_mut().waiting.push_back(s);
                 continue;
             }
-            send_now(&sh, s);
+            send_now(&sh, &sock, s);
         }
         if done {
             return;
@@ -1309,7 +1355,7 @@ async fn drive(sh: Rc<Shared>, route: Option<(Member, Inbox)>) {
         // Wait for a datagram, one that another worker passes on, the
         // next deadline, or a handle's call.
         let first = {
-            let mut recv = pin!(sh.sock.recv_from());
+            let mut recv = pin!(sock.recv_from());
             let passed = async {
                 match inbox.as_mut() {
                     Some(inbox) => inbox.recv().await,
@@ -1385,7 +1431,7 @@ async fn drive(sh: Rc<Shared>, route: Option<(Member, Inbox)>) {
             }
             n += 1;
             next = if n < RECV_BATCH {
-                let mut f = pin!(sh.sock.recv_from());
+                let mut f = pin!(sock.recv_from());
                 poll_fn(|cx| match f.as_mut().poll(cx) {
                     Poll::Ready(r) => Poll::Ready(Some(r)),
                     Poll::Pending => Poll::Ready(None),
@@ -1426,19 +1472,19 @@ impl quinn_proto::TokenStore for Tokens {
 /// datagram batch. One that has to wait goes on in a task of its own; that
 /// task's first poll registers its waker, so the no-op one used here is never
 /// needed.
-fn send_now(sh: &Rc<Shared>, s: Send) {
-    let mut send = Box::pin(send(sh.clone(), s));
+fn send_now(sh: &Rc<Shared>, sock: &Rc<UdpSocket>, s: Send) {
+    let mut send = Box::pin(send(sh.clone(), sock.clone(), s));
     let mut cx = std::task::Context::from_waker(Waker::noop());
     if send.as_mut().poll(&mut cx).is_pending() {
         #[cfg(test)]
         tests::SPAWNED_SENDS.with(|n| n.set(n.get() + 1));
         let mut st = sh.st.borrow_mut();
         st.full = true;
-        st.depth.refused(&sh.sock, Instant::now());
+        st.depth.refused(sock, Instant::now());
         drop(st);
         // It sends for all connections: while a tenant's other operations hold
         // each of its I/O slots, that does not wait for one.
-        giong::budget::outside(|| giong::spawn(send_waiting(sh.clone(), send)));
+        giong::budget::outside(|| giong::spawn(send_waiting(sh.clone(), sock.clone(), send)));
     }
 }
 
@@ -1447,29 +1493,31 @@ fn send_now(sh: &Rc<Shared>, s: Send) {
 /// the worker later, and so on for as long as there is a line. The timers are
 /// for the driver, which first reads what has come: an acknowledgement that
 /// is there may be what one of them waits for.
-async fn send_waiting(sh: Rc<Shared>, first: impl Future<Output = ()>) {
+async fn send_waiting(sh: Rc<Shared>, sock: Rc<UdpSocket>, first: impl Future<Output = ()>) {
+    // Nobody else sends what waits.
+    let _ends = IfPanics(|| sh.st.borrow_mut().give_up_all());
     let full = |sure: bool| {
         let mut st = sh.st.borrow_mut();
         if !sure {
-            st.depth.refused(&sh.sock, Instant::now());
+            st.depth.refused(&sock, Instant::now());
             return None;
         }
         st.fill();
-        st.depth.waits(&sh.sock, Instant::now())
+        st.depth.waits(&sock, Instant::now())
     };
     sent(first, full).await;
     loop {
         let next = sh.st.borrow_mut().waiting.pop_front();
         if let Some(next) = next {
-            sent(send(sh.clone(), next), full).await;
+            sent(send(sh.clone(), sock.clone(), next), full).await;
             continue;
         }
         let mut st = sh.st.borrow_mut();
         st.full = false;
-        if st.line.is_empty() {
+        if st.broken || st.line.is_empty() {
             return;
         }
-        let (deadline, done) = st.turn(&sh.sock, Instant::now(), false);
+        let (deadline, done) = st.turn(&sock, Instant::now(), false);
         let sends = std::mem::take(&mut st.sends);
         st.waiting.extend(sends);
         st.full = true;
@@ -1483,19 +1531,19 @@ async fn send_waiting(sh: Rc<Shared>, first: impl Future<Output = ()>) {
 }
 
 /// Sends one transmit, then gives its buffer back to the spare ones.
-async fn send(sh: Rc<Shared>, s: Send) {
+async fn send(sh: Rc<Shared>, sock: Rc<UdpSocket>, s: Send) {
     let mut options = SendOptions::new().segment_size(s.segment).ecn(s.ecn);
     if let Some(src) = s.src {
         options = options.source(src);
     }
     #[cfg(test)]
-    crate::common::slow::room(&sh.sock, s.data.len()).await;
-    let (sent, mut v) = sh.sock.send_to_with(s.data, s.to, &options).await;
+    crate::common::slow::room(&sock, s.data.len()).await;
+    let (sent, mut v) = sock.send_to_with(s.data, s.to, &options).await;
     if s.segment > 0 && s.segment < v.len() {
         if let Some(refused) = Refused::of(&sent) {
             let options = options.segment_size(0);
             if refused
-                .one_by_one(&sh.sock, &v, s.segment, s.to, &options)
+                .one_by_one(&sock, &v, s.segment, s.to, &options)
                 .await
             {
                 sh.st.borrow_mut().segments = 1;
@@ -1504,18 +1552,18 @@ async fn send(sh: Rc<Shared>, s: Send) {
     }
     // Other send errors are losses, which QUIC recovers from.
     let mut st = sh.st.borrow_mut();
-    st.depth
-        .took(&sh.sock, v.len(), datagrams(v.len(), s.segment));
+    st.depth.took(&sock, v.len(), datagrams(v.len(), s.segment));
     v.clear();
     if st.spare.len() < SPARE_MAX {
         st.spare.push(v);
     }
 }
 
+/// Binds an endpoint, for [`drive`] to drive.
 pub(crate) fn bind(
     addr: SocketAddr,
     server: Option<&crate::ServerConfig>,
-) -> io::Result<Rc<Shared>> {
+) -> io::Result<Bound<Shared>> {
     let config = server.map(|s| s.to_proto()).transpose()?;
     let sock = UdpSocket::bind(addr)?;
     // GRO needs 64 KiB receive buffers; without them datagrams come one by
@@ -1539,6 +1587,18 @@ pub(crate) fn bind(
     if addr.ip().is_unspecified() {
         let _ = sock.set_recv_local_addr(true);
     }
+    let server = server.zip(config).map(|(config, proto)| {
+        Rc::new(Server {
+            config: config.clone(),
+            proto: Arc::new(proto),
+        })
+    });
+    let at = sock.local_addr()?;
+    Ok(on(Rc::new(sock), at, server))
+}
+
+/// An endpoint on `sock`, which no other reads from any more.
+fn on(sock: Rc<UdpSocket>, at: SocketAddr, server: Option<Rc<Server>>) -> Bound<Shared> {
     let segments = if sock.gso_supported() {
         GSO_SEGMENTS
     } else {
@@ -1547,11 +1607,11 @@ pub(crate) fn bind(
     // Connection IDs name this endpoint, so that another one that gets one
     // of its packets knows where it belongs.
     let worker = giong::worker_id() as u16;
-    let (mut endpoint, route) = match server {
+    let (mut endpoint, route) = match &server {
         Some(s) => {
-            let at = sock.local_addr()?;
-            let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &s.reset_key.at(at));
-            let member = Member::join(at, worker, &s.token_key);
+            let key = s.config.reset_key.at(at);
+            let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key);
+            let member = Member::join(at, worker, &s.config.token_key);
             (EndpointConfig::new(Arc::new(key)), Some(member))
         }
         None => (EndpointConfig::default(), None),
@@ -1561,8 +1621,10 @@ pub(crate) fn bind(
         None => Home { worker, place: 0 },
     };
     endpoint.cid_generator(move || Box::new(route::HomeCids::new(home)));
-    let ep = quinn_proto::Endpoint::new(Arc::new(endpoint), config.map(Arc::new), true, None);
+    let config = server.as_ref().map(|s| s.proto.clone());
+    let ep = quinn_proto::Endpoint::new(Arc::new(endpoint), config, true, None);
     let sh = Rc::new(Shared {
+        at,
         door: route.as_ref().map(|(member, _)| member.door()),
         st: RefCell::new(State {
             ep,
@@ -1576,12 +1638,14 @@ pub(crate) fn bind(
             comes: None,
             wake: false,
             closed: false,
+            broken: false,
+            abandoned: false,
             unaccepted: Waiting::default(),
             places: MAX_UNACCEPTED,
             late: Vec::new(),
             refuses: false,
             stays: None,
-            early_data: server.is_some_and(|s| s.early_data),
+            early_data: server.as_ref().is_some_and(|s| s.config.early_data),
             scratch: Vec::with_capacity(65_536),
             sends: Vec::new(),
             made: 0,
@@ -1594,10 +1658,58 @@ pub(crate) fn bind(
             spare: Vec::new(),
             timers: BinaryHeap::new(),
         }),
-        sock,
+        server,
+        #[cfg(test)]
+        sock: Rc::downgrade(&sock),
     });
-    giong::spawn(drive(sh.clone(), route));
-    Ok(sh)
+    (sh, sock, route)
+}
+
+impl Driven for Shared {
+    fn drive(bound: Bound<Self>) -> impl Future<Output = ()> {
+        drive(bound)
+    }
+
+    fn abandon(&self, sock: &UdpSocket) {
+        let mut st = self.st.borrow_mut();
+        st.depth.leave(sock);
+        st.closed = true;
+        st.abandoned = true;
+        let now = Instant::now();
+        for c in st.conns.iter_mut().flatten() {
+            c.lose(ConnectionError::TransportError(TransportError {
+                code: TransportErrorCode::INTERNAL_ERROR,
+                frame: None,
+                reason: error::DRIVER_PANICKED.into(),
+            }));
+            // Or quinn-proto would take a stream's bytes until its window
+            // was full. It writes a `tracing` event, and the subscriber is the
+            // application's.
+            quietly(|| c.c.close(now, 0u32.into(), Bytes::new()));
+            // Nobody accepts from this endpoint any more.
+            c.refs -= usize::from(std::mem::take(&mut c.queued));
+        }
+        st.accepted.clear();
+        wake_all(&mut st.accept_wakers);
+        // Nor sends for it: neither what waits for the socket, nor what was
+        // to be made once that has room. And the buffers are large.
+        st.waiting = VecDeque::new();
+        st.line = Line::default();
+        st.sends = Vec::new();
+        st.spare = Vec::new();
+        st.scratch = Vec::new();
+        for h in 0..st.conns.len() {
+            st.free_abandoned(h);
+        }
+    }
+
+    fn again(&self, sock: Rc<UdpSocket>) -> Bound<Self> {
+        on(sock, self.at, self.server.clone())
+    }
+
+    fn engine(sh: Rc<Self>) -> Engine {
+        Engine::Quinn(sh)
+    }
 }
 
 /// What a stream write takes its bytes from: a borrowed slice, which
@@ -1639,7 +1751,7 @@ impl Source for Bytes {
 
 impl Shared {
     pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.sock.local_addr()
+        Ok(self.at)
     }
 
     pub(crate) fn close(&self) {
@@ -1665,6 +1777,28 @@ impl Shared {
         }
         wake_all(&mut st.accept_wakers);
         st.mark(usize::MAX);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sock(&self) -> Rc<UdpSocket> {
+        self.sock.upgrade().unwrap()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn depth(&self) -> std::cell::RefMut<'_, Depth> {
+        std::cell::RefMut::map(self.st.borrow_mut(), |st| &mut st.depth)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn break_driver(&self) {
+        self.st.borrow_mut().give_up_all();
+    }
+
+    /// Has the driver panic once it has read what comes next, and before it
+    /// tells anybody of that.
+    #[cfg(all(test, feature = "unstable-native-quic"))]
+    pub(crate) fn break_driver_reading(&self) {
+        self.st.borrow_mut().broken = true;
     }
 
     pub(crate) async fn accept(self: &Rc<Self>) -> Option<usize> {
@@ -1743,7 +1877,7 @@ impl Shared {
     }
 
     /// Batches of datagrams that wait for a full socket.
-    #[cfg(all(test, feature = "unstable-native-quic"))]
+    #[cfg(test)]
     pub(crate) fn waiting(&self) -> usize {
         self.st.borrow().waiting.len()
     }
@@ -1846,7 +1980,6 @@ impl Shared {
                     }
                     let sid = Sid {
                         id: quinn_proto::VarInt::from(id).into_inner(),
-                        epoch: c.epoch,
                         early,
                     };
                     st.mark(h);
@@ -2094,7 +2227,7 @@ impl Shared {
 
     /// A sending half was finished or reset: it no longer counts among
     /// those still being written. One from rejected early data no longer
-    /// counted (see `epoch`).
+    /// counted (see `stale`).
     pub(crate) fn sent(&self, h: usize, s: Sid) {
         let mut st = self.st.borrow_mut();
         let c = st.conn(h);
@@ -2179,6 +2312,7 @@ impl Shared {
             c.told.closing.store(true, Ordering::Relaxed);
         }
         st.mark(h);
+        st.free_abandoned(h);
     }
 
     /// One half of a stream is dropped: its waker goes, and the entry
@@ -2631,7 +2765,10 @@ mod tests {
     }
 
     fn server_at(addr: SocketAddr, sc: &crate::ServerConfig) -> Rc<Shared> {
-        super::bind(addr, Some(sc)).unwrap()
+        let bound = super::bind(addr, Some(sc)).unwrap();
+        let sh = bound.0.clone();
+        giong::spawn(super::drive(bound));
+        sh
     }
 
     /// A burst to many clients at once leaves a few buffers behind, not all
@@ -2640,7 +2777,8 @@ mod tests {
     fn a_burst_leaves_few_spare_buffers() {
         giong::block_on(async {
             let (sh, _) = server_with(1);
-            let to = sh.sock.local_addr().unwrap();
+            let to = sh.local_addr().unwrap();
+            let sock = Rc::new(super::UdpSocket::bind("127.0.0.1:0").unwrap());
             for _ in 0..2 * super::SPARE_MAX {
                 let one = super::Send {
                     data: vec![0; 1200],
@@ -2649,7 +2787,7 @@ mod tests {
                     ecn: 0,
                     src: None,
                 };
-                super::send(sh.clone(), one).await;
+                super::send(sh.clone(), sock.clone(), one).await;
             }
             assert_eq!(sh.st.borrow().spare.len(), super::SPARE_MAX);
         });
@@ -3063,7 +3201,8 @@ mod tests {
                 // of the socket that was full.
                 (st.full, st.wake) = (true, false);
             }
-            super::send_waiting(sh.clone(), std::future::ready(())).await;
+            let sock = Rc::new(super::UdpSocket::bind("127.0.0.1:0").unwrap());
+            super::send_waiting(sh.clone(), sock, std::future::ready(())).await;
             let mut st = sh.st.borrow_mut();
             assert!(st.line.is_empty() && !st.full);
             st.made = MADE_AT_ONCE;
@@ -3078,6 +3217,8 @@ mod tests {
     #[test]
     fn who_is_in_line_does_not_wait_for_the_driver() {
         giong::block_on(async {
+            // Before every deadline, whatever time passes here.
+            let first = Instant::now();
             let (sh, cc) = server_with(1);
             // Its answers come back to the test's own socket.
             let to = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -3088,7 +3229,7 @@ mod tests {
             assert!(sh.st.borrow().comes.is_some());
             let now = Instant::now();
             let late = now + Duration::from_secs(3_600);
-            for (comes, wakes) in [(Some(now), false), (Some(late), true), (None, true)] {
+            for (comes, wakes) in [(Some(first), false), (Some(late), true), (None, true)] {
                 {
                     let mut st = sh.st.borrow_mut();
                     st.full = true;
@@ -3107,7 +3248,7 @@ mod tests {
                     });
                     (st.comes, st.wake) = (comes, false);
                 }
-                super::send_waiting(sh.clone(), std::future::ready(())).await;
+                super::send_waiting(sh.clone(), sh.sock(), std::future::ready(())).await;
                 assert_eq!(to.recv(&mut [0; 200]).unwrap(), 100);
                 let st = sh.st.borrow();
                 assert!(st.line.is_empty() && !st.full);
@@ -3119,7 +3260,7 @@ mod tests {
                 (st.closed, st.full, st.comes) = (true, true, Some(now));
                 st.line.push(0, 0, now);
             }
-            super::send_waiting(last.clone(), std::future::ready(())).await;
+            super::send_waiting(last.clone(), last.sock(), std::future::ready(())).await;
             assert!(last.st.borrow().wake);
         });
     }
@@ -3140,7 +3281,7 @@ mod tests {
                 // Of a connection that has ended.
                 st.line.push(99, 0, now);
             }
-            super::send_waiting(sh.clone(), std::future::ready(())).await;
+            super::send_waiting(sh.clone(), sh.sock(), std::future::ready(())).await;
             let mut st = sh.st.borrow_mut();
             assert!(st.line.is_empty() && st.wake);
             assert_eq!(st.timers.peek(), Some(&std::cmp::Reverse((past, 0))));
@@ -3170,7 +3311,7 @@ mod tests {
                 st.comes = Some(now + Duration::from_secs(3_600));
                 st.driver_waker = Some(woken.clone().into());
             }
-            let mut waits = Box::pin(send_waiting(sh.clone(), async {}));
+            let mut waits = Box::pin(send_waiting(sh.clone(), sh.sock(), async {}));
             let mut cx = std::task::Context::from_waker(Waker::noop());
             assert!(waits.as_mut().poll(&mut cx).is_pending());
             assert!(!sh.st.borrow().line.is_empty());
@@ -3292,13 +3433,13 @@ mod tests {
             };
             sh.st.borrow_mut().waiting.push_back(next);
             {
-                let mut waits = Box::pin(send_waiting(sh.clone(), async {}));
+                let mut waits = Box::pin(send_waiting(sh.clone(), sh.sock(), async {}));
                 let mut cx = std::task::Context::from_waker(Waker::noop());
                 assert!(waits.as_mut().poll(&mut cx).is_pending());
                 assert!(sh.st.borrow().depth.is_waiting());
             }
             sh.st.borrow_mut().depth = Depth::less(20_000, Instant::now());
-            send_now(&sh, first);
+            send_now(&sh, &sh.sock(), first);
             assert!(sh.st.borrow().depth.is_waiting());
             let long = Instant::now() + Duration::from_secs(20);
             while slow::holds() == 20_000 {
@@ -3320,7 +3461,7 @@ mod tests {
             let now = Instant::now();
             slow::socket(Some(sh.local_addr().unwrap().port()));
             sh.st.borrow_mut().depth = Depth::less(20_000, now);
-            slow::resize(&sh.sock, 20_000);
+            slow::resize(&sh.sock(), 20_000);
             let push = |sent| {
                 let mut st = sh.st.borrow_mut();
                 (st.slow, st.full) = (true, true);
@@ -3392,7 +3533,7 @@ mod tests {
                 sh.st.borrow_mut().depth = Depth::less(20_000, now);
                 slow::keeps(20_000, if waited { 200 * ms } else { Duration::ZERO });
                 slow::says(if waited { 20_000 } else { holds });
-                send_now(&sh, again);
+                send_now(&sh, &sh.sock(), again);
                 assert_eq!(sh.st.borrow().full, waited);
                 slow::says(holds);
                 // The worker has something else to do until there is room, and
@@ -3410,7 +3551,7 @@ mod tests {
             for (secs, slow, own) in [(0, false, false), (2, true, false), (2, false, true)] {
                 st.slow = slow;
                 st.line = Line::default();
-                st.look_at_the_socket(&sh.sock, now + Duration::from_secs(secs));
+                st.look_at_the_socket(&sh.sock(), now + Duration::from_secs(secs));
                 assert_eq!(st.depth.at_once() == MADE_AT_ONCE, own, "{secs} {slow}");
             }
         });
@@ -3553,7 +3694,6 @@ mod tests {
             }
             let s = crate::engine::Sid {
                 id: id.into(),
-                epoch: 0,
                 early: false,
             };
             sh.stop(0, s, 0);
@@ -4689,7 +4829,7 @@ mod tests {
         #[test]
         fn strangers_get_no_more_than_they_should() {
             strangers::play(true, |sc| {
-                let sh = bind("127.0.0.1:0".parse().unwrap(), Some(sc)).unwrap();
+                let sh = super::server_at("127.0.0.1:0".parse().unwrap(), sc);
                 sh.st.borrow_mut().places = strangers::PLACES;
                 sh
             });

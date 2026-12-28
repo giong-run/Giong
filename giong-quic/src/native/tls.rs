@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 use rustls::quic::{self, DirectionalKeys, KeyChange, Keys, Secrets};
 
+use crate::engine::quietly;
+
 use super::assemble::{Assembler, Refused};
 use super::frame::code;
 use super::params::{self, TransportParams};
@@ -176,7 +178,8 @@ fn index(space: SpaceId) -> usize {
 
 pub struct Handshake {
     /// `None` once a server's is over ([`Handshake::settle`]): 4 KB that
-    /// nothing reads again, for as long as the connection lives.
+    /// nothing reads again, for as long as the connection lives. Before that
+    /// when a panic kept it from being made ([`Handshake::server`]).
     tls: Option<Box<Tls>>,
     is_server: bool,
     complete: bool,
@@ -205,6 +208,8 @@ struct Tls {
 const MISSING_EXTENSION: u64 = 109;
 /// The `unexpected_message` alert.
 const UNEXPECTED_MESSAGE: u64 = 10;
+/// The `internal_error` alert.
+const INTERNAL_ERROR: u64 = 80;
 
 /// Looks at the ClientHello as it arrives: a version 1 one with its
 /// transport parameters only under the codepoint of the drafts is refused
@@ -271,6 +276,10 @@ impl Handshake {
     }
 
     /// A server's handshake.
+    ///
+    /// rustls asks the application here already, whether the client is to show
+    /// a certificate. A panic there would unwind out of the endpoint's driver:
+    /// it fails the handshake, as one in [`read`](Self::read).
     pub fn server(
         config: Arc<rustls::ServerConfig>,
         version: quic::Version,
@@ -278,8 +287,10 @@ impl Handshake {
     ) -> Result<Handshake, Error> {
         let mut p = Vec::with_capacity(PARAMS);
         params.encode(None, &mut p);
-        let conn =
-            quic::ServerConnection::new(config, version, p).map_err(|e| tls_error(None, e))?;
+        let Some(conn) = quietly(|| quic::ServerConnection::new(config, version, p)) else {
+            return Ok(Handshake::without_tls(true));
+        };
+        let conn = conn.map_err(|e| tls_error(None, e))?;
         let mut h = Handshake::new(quic::Connection::Server(conn), true);
         if let (quic::Version::V1, Some(tls)) = (version, &mut h.tls) {
             tls.hello = Some(Vec::new());
@@ -298,6 +309,13 @@ impl Handshake {
                 events: VecDeque::new(),
                 hello: None,
             })),
+            ..Handshake::without_tls(is_server)
+        }
+    }
+
+    fn without_tls(is_server: bool) -> Handshake {
+        Handshake {
+            tls: None,
             is_server,
             complete: false,
             alpn: None,
@@ -339,6 +357,9 @@ impl Handshake {
         let Some(tls) = &mut self.tls else {
             if data.is_empty() {
                 return Ok(());
+            }
+            if !self.complete {
+                return Err(panicked());
             }
             return Err(Error {
                 code: code::CRYPTO_ERROR + UNEXPECTED_MESSAGE,
@@ -383,6 +404,12 @@ impl Handshake {
     }
 
     /// Hands rustls what came next in `space`, and takes what comes of it.
+    ///
+    /// rustls runs the application's code while it reads: what chooses the
+    /// certificate and signs with its key, checks the peer's, logs the
+    /// secrets and keeps the sessions and tickets. A panic there would
+    /// unwind out of the driver, which every connection of the endpoint
+    /// shares. Caught here, it is a handshake that failed.
     fn read(&mut self, space: SpaceId, piece: &[u8]) -> Result<(), Error> {
         let Some(tls) = &mut self.tls else {
             return Ok(());
@@ -390,15 +417,24 @@ impl Handshake {
         if space == SpaceId::Initial {
             check_hello(&mut tls.hello, piece)?;
         }
-        if let Err(e) = tls.conn.read_hs(piece) {
-            if !tls.conn.is_handshaking() && forbidden_by_quic(&e) {
+        let conn = &mut tls.conn;
+        // The error may be one of the application's, from its verifier: what
+        // writes the text of it is the application's code too. A panic leaves
+        // the session half way. The error ends the connection: nothing drives
+        // it any more.
+        quietly(|| {
+            let Err(e) = conn.read_hs(piece) else {
+                return Ok(());
+            };
+            if !conn.is_handshaking() && forbidden_by_quic(&e) {
                 return Err(Error {
                     code: code::PROTOCOL_VIOLATION,
                     reason: e.to_string(),
                 });
             }
-            return Err(tls_error(tls.conn.alert().map(u8::from), e));
-        }
+            Err(tls_error(conn.alert().map(u8::from), e))
+        })
+        .unwrap_or_else(|| Err(panicked()))?;
         self.drain();
         Ok(())
     }
@@ -554,11 +590,20 @@ fn forbidden_by_quic(e: &rustls::Error) -> bool {
     )
 }
 
+/// The error a connection ends with when code of the TLS configuration
+/// panicked.
+fn panicked() -> Error {
+    Error {
+        code: code::CRYPTO_ERROR + INTERNAL_ERROR,
+        reason: crate::crypto::PANICKED.into(),
+    }
+}
+
 fn tls_error(alert: Option<u8>, e: rustls::Error) -> Error {
     Error {
-        // No alert: internal_error (80), as RFC 9001 4.8 suggests for
-        // failures without one.
-        code: code::CRYPTO_ERROR | u64::from(alert.unwrap_or(80)),
+        // No alert: internal_error, as RFC 9001 4.8 suggests for failures
+        // without one.
+        code: code::CRYPTO_ERROR | alert.map_or(INTERNAL_ERROR, u64::from),
         reason: e.to_string(),
     }
 }

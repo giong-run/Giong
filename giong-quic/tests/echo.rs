@@ -28,13 +28,22 @@ fn server_tls() -> (
     rustls::ServerConfig,
     rustls::pki_types::CertificateDer<'static>,
 ) {
+    server_tls_with(rustls::server::WebPkiClientVerifier::no_client_auth())
+}
+
+fn server_tls_with(
+    clients: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+) -> (
+    rustls::ServerConfig,
+    rustls::pki_types::CertificateDer<'static>,
+) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let der = cert.cert.der().clone();
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
-        .with_no_client_auth()
+        .with_client_cert_verifier(clients)
         .with_single_cert(vec![der.clone()], key.into())
         .unwrap();
     tls.alpn_protocols = vec![ALPN.to_vec()];
@@ -868,6 +877,361 @@ async fn echo_on(conn: &giong_quic::Connection, data: &[u8]) -> std::io::Result<
     send.write_all(data).await?;
     send.finish()?;
     recv.read_to_end(1 << 20).await
+}
+
+/// Code of an application's TLS configuration that panics while `armed`,
+/// and is what it wraps otherwise.
+#[derive(Debug)]
+struct Panics<T: ?Sized> {
+    armed: AtomicBool,
+    /// A verifier refuses, with an error whose text panics.
+    refuses: AtomicBool,
+    inner: Arc<T>,
+}
+
+impl<T: ?Sized> Panics<T> {
+    fn new(inner: Arc<T>) -> Arc<Self> {
+        Arc::new(Panics {
+            armed: AtomicBool::new(false),
+            refuses: AtomicBool::new(false),
+            inner,
+        })
+    }
+
+    fn get(&self) -> &T {
+        if self.armed.load(Ordering::Relaxed) {
+            panic!("the application's TLS code panics, as the test asks");
+        }
+        &self.inner
+    }
+}
+
+/// An error of the application's that cannot be written down.
+#[derive(Debug)]
+struct Unspeakable;
+
+impl std::fmt::Display for Unspeakable {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        panic!("the application's TLS code panics, as the test asks")
+    }
+}
+
+impl std::error::Error for Unspeakable {}
+
+impl rustls::server::ResolvesServerCert for Panics<dyn rustls::server::ResolvesServerCert> {
+    fn resolve(
+        &self,
+        hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        self.get().resolve(hello)
+    }
+}
+
+impl rustls::KeyLog for Panics<dyn rustls::KeyLog> {
+    fn log(&self, label: &str, client_random: &[u8], secret: &[u8]) {
+        self.get().log(label, client_random, secret)
+    }
+}
+
+/// Panics where rustls asks it first, as the server's session is made.
+impl rustls::server::danger::ClientCertVerifier
+    for Panics<dyn rustls::server::danger::ClientCertVerifier>
+{
+    fn offer_client_auth(&self) -> bool {
+        self.get().offer_client_auth()
+    }
+
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        self.inner
+            .verify_client_cert(end_entity, intermediates, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier
+    for Panics<dyn rustls::client::danger::ServerCertVerifier>
+{
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        name: &rustls::pki_types::ServerName<'_>,
+        ocsp: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if self.refuses.load(Ordering::Relaxed) {
+            return Err(rustls::OtherError(Arc::new(Unspeakable)).into());
+        }
+        self.get()
+            .verify_server_cert(end_entity, intermediates, name, ocsp, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.get().verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.get().verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+impl rustls::client::ClientSessionStore for Panics<dyn rustls::client::ClientSessionStore> {
+    fn set_kx_hint(&self, name: rustls::pki_types::ServerName<'static>, group: rustls::NamedGroup) {
+        self.inner.set_kx_hint(name, group)
+    }
+
+    fn kx_hint(&self, name: &rustls::pki_types::ServerName<'_>) -> Option<rustls::NamedGroup> {
+        self.inner.kx_hint(name)
+    }
+
+    fn set_tls12_session(
+        &self,
+        name: rustls::pki_types::ServerName<'static>,
+        value: rustls::client::Tls12ClientSessionValue,
+    ) {
+        self.inner.set_tls12_session(name, value)
+    }
+
+    fn tls12_session(
+        &self,
+        name: &rustls::pki_types::ServerName<'_>,
+    ) -> Option<rustls::client::Tls12ClientSessionValue> {
+        self.inner.tls12_session(name)
+    }
+
+    fn remove_tls12_session(&self, name: &rustls::pki_types::ServerName<'static>) {
+        self.inner.remove_tls12_session(name)
+    }
+
+    fn insert_tls13_ticket(
+        &self,
+        name: rustls::pki_types::ServerName<'static>,
+        value: rustls::client::Tls13ClientSessionValue,
+    ) {
+        self.get().insert_tls13_ticket(name, value)
+    }
+
+    fn take_tls13_ticket(
+        &self,
+        name: &rustls::pki_types::ServerName<'static>,
+    ) -> Option<rustls::client::Tls13ClientSessionValue> {
+        self.inner.take_tls13_ticket(name)
+    }
+}
+
+/// `connect` and `echo_on` with an end: without its driver an endpoint
+/// answers nobody any more.
+async fn connect_soon(
+    client: &Endpoint,
+    to: SocketAddr,
+    cfg: &ClientConfig,
+) -> std::io::Result<giong_quic::Connection> {
+    let connects = client.connect(to, "localhost", cfg);
+    giong::time::timeout(Duration::from_secs(20), connects)
+        .await
+        .expect("the endpoint is dead")
+}
+
+async fn echo_soon(conn: &giong_quic::Connection) -> std::io::Result<Vec<u8>> {
+    giong::time::timeout(Duration::from_secs(20), echo_on(conn, b"echo"))
+        .await
+        .expect("the endpoint is dead")
+}
+
+/// The driver of an endpoint runs the application's part of the TLS
+/// configuration, for every connection. What chooses a server's
+/// certificate, logs its secrets, or says whether clients show one, panics for
+/// one client: that client's handshake fails, and the endpoint goes on with the
+/// others.
+#[test]
+fn a_panic_in_a_servers_tls_code_ends_only_its_connection() {
+    giong::Builder::new()
+        .recv_buffers(64, giong::net::GRO_RECV_BUFFER)
+        .block_on(async {
+            let clients = Panics::<dyn rustls::server::danger::ClientCertVerifier>::new(
+                rustls::server::WebPkiClientVerifier::no_client_auth(),
+            );
+            let (mut tls, ca) = server_tls_with(clients.clone());
+            let resolver = Panics::new(tls.cert_resolver.clone());
+            tls.cert_resolver = resolver.clone();
+            let log = Panics::<dyn rustls::KeyLog>::new(Arc::new(rustls::NoKeyLog));
+            tls.key_log = log.clone();
+            let server = Endpoint::server(
+                "127.0.0.1:0".parse().unwrap(),
+                ServerConfig::new(tls).unwrap(),
+            )
+            .unwrap();
+            let addr = server.local_addr().unwrap();
+            giong::spawn(serve(server));
+            let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let cfg = ClientConfig::new(client_tls(ca)).unwrap();
+            let before = connect_soon(&client, addr, &cfg).await.unwrap();
+            assert_eq!(echo_soon(&before).await.unwrap(), b"ohce");
+
+            for armed in [&resolver.armed, &log.armed, &clients.armed] {
+                armed.store(true, Ordering::Relaxed);
+                let error = connect_soon(&client, addr, &cfg).await.err().unwrap();
+                armed.store(false, Ordering::Relaxed);
+                assert!(
+                    !error.to_string().contains("as the test asks"),
+                    "the peer reads the message of the panic: {error}"
+                );
+                assert!(error.to_string().contains("the peer's own code"), "{error}");
+                assert_eq!(echo_soon(&before).await.unwrap(), b"ohce");
+                let after = connect_soon(&client, addr, &cfg).await.unwrap();
+                assert_eq!(echo_soon(&after).await.unwrap(), b"ohce");
+            }
+        })
+        .unwrap();
+}
+
+/// The same for a client's endpoint, which all of its connections share:
+/// a verifier of the server's certificate that panics during the handshake,
+/// or gives an error that panics where its text is asked for, and a store of
+/// session tickets that panics when one arrives after it.
+#[test]
+fn a_panic_in_a_clients_tls_code_ends_only_its_connection() {
+    giong::Builder::new()
+        .recv_buffers(64, giong::net::GRO_RECV_BUFFER)
+        .block_on(async {
+            let (tls, ca) = server_tls();
+            let server = Endpoint::server(
+                "127.0.0.1:0".parse().unwrap(),
+                ServerConfig::new(tls).unwrap(),
+            )
+            .unwrap();
+            let addr = server.local_addr().unwrap();
+            giong::spawn(serve(server));
+            let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let cfg = ClientConfig::new(client_tls(ca.clone())).unwrap();
+            let before = connect_soon(&client, addr, &cfg).await.unwrap();
+            assert_eq!(echo_soon(&before).await.unwrap(), b"ohce");
+
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(ca.clone()).unwrap();
+            let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                roots.into(),
+                provider(),
+            )
+            .build()
+            .unwrap();
+            let verifier = Panics::<dyn rustls::client::danger::ServerCertVerifier>::new(verifier);
+            let mut tls = client_tls(ca.clone());
+            tls.dangerous().set_certificate_verifier(verifier.clone());
+            let checked = ClientConfig::new(tls).unwrap();
+            let ours = "this program's own code in the rustls configuration panicked";
+            for armed in [&verifier.armed, &verifier.refuses] {
+                armed.store(true, Ordering::Relaxed);
+                let error = connect_soon(&client, addr, &checked).await.err().unwrap();
+                armed.store(false, Ordering::Relaxed);
+                assert!(error.to_string().contains(ours), "{error}");
+                assert_eq!(echo_soon(&before).await.unwrap(), b"ohce");
+            }
+            connect_soon(&client, addr, &checked).await.unwrap();
+
+            let store = Panics::<dyn rustls::client::ClientSessionStore>::new(Arc::new(
+                rustls::client::ClientSessionMemoryCache::new(8),
+            ));
+            let mut tls = client_tls(ca);
+            tls.resumption = rustls::client::Resumption::store(store.clone());
+            let kept = ClientConfig::new(tls).unwrap();
+            store.armed.store(true, Ordering::Relaxed);
+            let conn = connect_soon(&client, addr, &kept).await.unwrap();
+            // The ticket comes with the first answers at the latest.
+            let mut answer = echo_soon(&conn).await;
+            if answer.is_ok() {
+                answer = echo_soon(&conn).await;
+            }
+            let error = answer.unwrap_err();
+            assert!(error.to_string().contains(ours), "{error}");
+            assert_eq!(echo_soon(&before).await.unwrap(), b"ohce");
+        })
+        .unwrap();
+}
+
+/// The ClientHello of most clients takes two datagrams, for the key share of
+/// the post-quantum group. After a panic before the second is there, the second
+/// is not the start of a connection that waits for the end of a handshake that
+/// nobody makes.
+#[test]
+fn a_client_refused_for_a_panic_leaves_nothing_behind() {
+    giong::Builder::new()
+        .recv_buffers(64, giong::net::GRO_RECV_BUFFER)
+        .block_on(async {
+            let clients = Panics::<dyn rustls::server::danger::ClientCertVerifier>::new(
+                rustls::server::WebPkiClientVerifier::no_client_auth(),
+            );
+            let (tls, ca) = server_tls_with(clients.clone());
+            let server = Endpoint::server(
+                "127.0.0.1:0".parse().unwrap(),
+                ServerConfig::new(tls).unwrap(),
+            )
+            .unwrap();
+            let addr = server.local_addr().unwrap();
+            let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let mut tls = client_tls(ca);
+            // Names of protocols do for the length.
+            tls.alpn_protocols
+                .extend((0..8).map(|i| vec![b'a' + i; 255]));
+            let cfg = ClientConfig::new(tls).unwrap();
+            clients.armed.store(true, Ordering::Relaxed);
+            let error = connect_soon(&client, addr, &cfg).await.err().unwrap();
+            assert!(error.to_string().contains("the peer's own code"), "{error}");
+            // Well before the time limit for a handshake, 30 s.
+            let forgotten = async {
+                while server.connections() > 0 {
+                    giong::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            giong::time::timeout(Duration::from_secs(20), forgotten)
+                .await
+                .expect("the server holds a connection that nobody has");
+        })
+        .unwrap();
 }
 
 #[test]

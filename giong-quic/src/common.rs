@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use giong::net::{SendOptions, UdpSocket};
 
+use crate::engine::wake;
+
 /// Tasks that wait for something, to be woken when it is there.
 #[derive(Default)]
 pub(crate) struct Waiters {
@@ -50,7 +52,7 @@ pub(crate) fn add_waker(waiting: &mut Waiters, w: &Waker) {
             let now = Instant::now();
             if waiting.asked.is_none_or(|at| now >= at + ASK_AFTER) {
                 waiting.asked = Some(now);
-                list.drain(..).for_each(Waker::wake);
+                list.drain(..).for_each(wake);
                 list.shrink_to(MAY_BE_OVER);
             }
         }
@@ -62,7 +64,7 @@ pub(crate) fn add_waker(waiting: &mut Waiters, w: &Waker) {
 
 pub(crate) fn wake_all(waiting: &mut Waiters) {
     for w in waiting.list.drain(..) {
-        w.wake();
+        wake(w);
     }
 }
 
@@ -192,6 +194,17 @@ pub(crate) async fn sent<T>(
         sent
     })
     .await
+}
+
+/// Calls `f` should the task that holds this panic.
+pub(crate) struct IfPanics<F: Fn()>(pub(crate) F);
+
+impl<F: Fn()> Drop for IfPanics<F> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            (self.0)();
+        }
+    }
 }
 
 /// Why a batch of datagrams sent as one was refused as a whole.
@@ -331,6 +344,8 @@ pub(crate) mod slow {
         static SAYS: Cell<Option<usize>> = const { Cell::new(None) };
         /// Whether a tenant's budget paid for a wait.
         static CHARGED: Cell<bool> = const { Cell::new(false) };
+        /// The next send that waits panics.
+        static BREAKS: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Says whether it was woken.
@@ -358,6 +373,16 @@ pub(crate) mod slow {
     pub(crate) fn keeps(bytes: usize, long: Duration) {
         HOLDS_NOW.set(bytes);
         BUSY.set(BUSY.get().map(|(port, _)| (port, Instant::now() + long)));
+    }
+
+    /// Nothing leaves the one on `port`, and nothing goes in.
+    pub(crate) fn stuck(port: u16) {
+        let for_good = Duration::from_secs(3600);
+        BUSY.set(Some((port, Instant::now() + for_good)));
+    }
+
+    pub(crate) fn breaks() {
+        BREAKS.set(true);
     }
 
     pub(crate) fn is_on() -> bool {
@@ -434,6 +459,10 @@ pub(crate) mod slow {
                 waits = true;
                 let (n, most) = WAITING.get();
                 WAITING.set((n + 1, most.max(n + 1)));
+                if BREAKS.take() {
+                    giong::time::sleep(Duration::from_millis(1)).await;
+                    panic!("a send panics, as the test asks");
+                }
             }
             // Linux says so when half of it is free.
             giong::time::sleep(left - full / 2).await;
@@ -442,6 +471,55 @@ pub(crate) mod slow {
         if waits {
             // None, if the test has ended since.
             WAITING.set((WAITING.get().0.saturating_sub(1), WAITING.get().1));
+        }
+    }
+}
+
+/// A waker that an application wrote itself, and that panics when it is
+/// called.
+#[cfg(test)]
+pub(crate) mod panics {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Wake, Waker};
+    use std::time::Duration;
+
+    #[derive(Default)]
+    pub(crate) struct Panics(AtomicBool);
+
+    /// What it panics with, which panics when it is dropped.
+    pub(crate) struct Payload;
+
+    impl Drop for Payload {
+        fn drop(&mut self) {
+            panic!("what the application's code panicked with panics, as the test asks");
+        }
+    }
+
+    impl Wake for Panics {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+            std::panic::panic_any(Payload);
+        }
+    }
+
+    impl Panics {
+        /// Has `wait` wait with such a waker.
+        #[track_caller]
+        pub(crate) fn wait(wait: Pin<&mut impl Future>) -> Arc<Panics> {
+            let panics = Arc::new(Panics::default());
+            let waker = Waker::from(panics.clone());
+            assert!(wait.poll(&mut Context::from_waker(&waker)).is_pending());
+            panics
+        }
+
+        /// Until it is called.
+        pub(crate) async fn called(&self) {
+            while !self.0.load(Ordering::Relaxed) {
+                giong::time::sleep(Duration::from_millis(1)).await;
+            }
         }
     }
 }
@@ -465,7 +543,7 @@ mod tests {
         F: Fn(crate::Endpoint, crate::Connection, crate::Connection) -> Fut + Copy + 'static,
         Fut: Future<Output = Result<(), String>>,
     {
-        use crate::engine::Engine;
+        use crate::engine::start;
         use crate::{drive, proto, ClientConfig, Endpoint, ServerConfig, TransportConfig};
 
         let run = |native| {
@@ -485,9 +563,9 @@ mod tests {
                 let bind = |server: Option<&ServerConfig>| {
                     let at = "127.0.0.1:0".parse().unwrap();
                     let sh = if native {
-                        Engine::Native(drive::bind(at, server).unwrap())
+                        start(drive::bind(at, server).unwrap())
                     } else {
-                        Engine::Quinn(proto::bind(at, server).unwrap())
+                        start(proto::bind(at, server).unwrap())
                     };
                     Endpoint { sh }
                 };
@@ -616,12 +694,12 @@ mod tests {
         };
         giong::block_on(async move {
             let at = "127.0.0.1:0".parse().unwrap();
-            let sh = crate::proto::bind(at, None).unwrap();
-            check(sh.local_addr().unwrap().port());
+            let bound = crate::proto::bind(at, None).unwrap();
+            check(bound.0.local_addr().unwrap().port());
             #[cfg(feature = "unstable-native-quic")]
             {
-                let sh = crate::drive::bind(at, None).unwrap();
-                check(sh.local_addr().unwrap().port());
+                let bound = crate::drive::bind(at, None).unwrap();
+                check(bound.0.local_addr().unwrap().port());
             }
         });
     }
@@ -714,7 +792,7 @@ mod tests {
             let watch = giong::spawn(async move {
                 let (mut most, mut away, ms) = (0, 0, Duration::from_millis(1));
                 while slow::is_on() {
-                    most = most.max(match &listener.sh {
+                    most = most.max(match &listener.engine() {
                         Engine::Native(sh) => sh.waiting(),
                         Engine::Quinn(sh) => sh.waiting(),
                     });
@@ -895,6 +973,40 @@ mod tests {
             );
         }
         assert!(woken.iter().all(|&n| n <= 100), "{woken:?}");
+    }
+
+    /// Nor does one that panics when it is woken keep the others in the list
+    /// from being woken, be it for the event or for the list's sake.
+    #[test]
+    fn a_waker_that_panics_leaves_the_others_theirs() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Panics;
+        impl std::task::Wake for Panics {
+            fn wake(self: Arc<Self>) {
+                panic!("the application's waker panics, as the test asks");
+            }
+        }
+        #[derive(Default)]
+        struct Counts(AtomicUsize);
+        impl std::task::Wake for Counts {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let counts = Arc::new(Counts::default());
+        let mut list = Waiters::default();
+        add_waker(&mut list, &Arc::new(Panics).into());
+        add_waker(&mut list, &counts.clone().into());
+        wake_all(&mut list);
+        assert_eq!(counts.0.load(Ordering::Relaxed), 1);
+
+        add_waker(&mut list, &Arc::new(Panics).into());
+        add_waker(&mut list, &counts.clone().into());
+        while list.asked.is_none() {
+            add_waker(&mut list, &Arc::new(Counts::default()).into());
+        }
+        assert_eq!(counts.0.load(Ordering::Relaxed), 2);
     }
 
     #[test]

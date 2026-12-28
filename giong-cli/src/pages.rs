@@ -3904,6 +3904,8 @@ The handshake did not complete. The server did not answer over UDP before the id
 - Check that the server's certificate covers the server name passed to `connect`.
 - Bind the client endpoint to an address of the server's family: `0.0.0.0:0` for an IPv4 server, `[::]:0` for an IPv6 one. On Linux and macOS, `[::]:0` reaches IPv4 servers too, but not on a Linux system with `net.ipv6.bindv6only` set, where the connect fails only after the idle timeout.
 - Make the client's and server's `alpn_protocols` share at least one protocol.
+- If the message says that the task that drives the endpoint panicked, connect again: the endpoint goes on. Look for the panic itself in the program's output.
+- If the message says that code of the TLS configuration panicked, that is the application's part of a rustls configuration (what chooses or checks a certificate, logs secrets or keeps sessions): this program's, or the peer's when the connection was aborted by the peer. Fix the panic, which that program's output shows.
 
 [All error codes](README.md)
 "#),
@@ -3913,7 +3915,7 @@ Raised by giong-quic, by any operation on a `Connection` or its streams. In code
 
 ## What happened
 
-The connection is closed. The peer closed it (with an application or transport error code, given in the message), this side closed it, or no packet arrived for longer than the idle timeout.
+The connection is closed. The peer closed it (with an application or transport error code, given in the message), this side closed it, no packet arrived for longer than the idle timeout, or the task that drives the endpoint ended with a panic.
 
 A message that begins `the stream is closed` is about one stream alone: it was finished or reset before, so it takes no more data (`write_all`, `finish`), and nobody can stop it any more (`stopped`). The connection and its other streams go on.
 
@@ -3923,6 +3925,8 @@ A message that begins `the stream is closed` is about one stream alone: it was f
 - If it timed out on an idle connection, raise `TransportConfig::idle_timeout` or send something periodically.
 - If the peer closed it with an error, the peer's logs say why.
 - If only the stream is closed, write to it before `finish` or `reset`, and open another stream for more.
+- If the message says that the task that drives the endpoint panicked, every connection of the endpoint is lost with it, and the endpoint goes on: connect again, and look for the panic itself in the program's output.
+- If the message says that code of the TLS configuration panicked, that is the application's part of a rustls configuration (what keeps sessions, say): this program's, or the peer's when the connection was aborted by the peer. Fix the panic, which that program's output shows. The endpoint's other connections go on.
 
 [All error codes](README.md)
 "#),
