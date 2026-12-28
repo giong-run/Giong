@@ -41,8 +41,11 @@
 //! * **Ranges.** A download that broke off goes on where it stopped, and a
 //!   video can be sought in: `Range` is answered with `206 Partial Content`,
 //!   or with `416` (`GIONG-E1223`) past the end of the file. `If-Range` is
-//!   observed, so that no client joins the halves of two versions. A request
-//!   for several ranges at once gets the whole file, as RFC 9110 allows.
+//!   observed, so that no client joins the halves of two versions: a part is
+//!   sent for the `ETag` of the file as it is, and the whole file for any
+//!   other, or for a date, which cannot tell versions of one second apart. A
+//!   request for several ranges at once gets the whole file, as RFC 9110
+//!   allows.
 //! * **Preconditions.** `If-Match` and `If-Unmodified-Since` are answered
 //!   with `412` (`GIONG-E1224`) when the file has changed.
 //! * **Types.** `Content-Type` comes from the name's extension, with
@@ -564,11 +567,12 @@ fn conditions(req: &Request, version: Option<&Version>, len: u64) -> Answer {
         _ => return Answer::File(None),
     };
     if req.header("if-range").is_some() {
-        let same = |v: &Version| {
-            let asked = req.header_str("if-range").unwrap_or("");
-            asked == v.etag || parse_http_date(asked) == Some(v.modified)
-        };
-        if !version.is_some_and(same) {
+        // Only the tag counts. A date cannot tell two versions of one second
+        // apart, nor the file from what the `Compression` middleware made of
+        // it: the part would then go on from the wrong bytes. A client has
+        // the tag wherever it has the date, and must then send the tag.
+        let asked = req.header_str("if-range");
+        if !version.is_some_and(|v| asked == Some(&v.etag)) {
             return Answer::File(None);
         }
     }
@@ -666,7 +670,7 @@ pub(crate) fn check(req: &Request) {
             }
         }
     }
-    for name in ["if-modified-since", "if-unmodified-since", "if-range"] {
+    for name in ["if-modified-since", "if-unmodified-since"] {
         // A date that is read is one that is written, a leap second aside.
         let date = req.header_str(name).map(str::trim);
         if let Some((date, secs)) = date.and_then(|d| Some((d, parse_http_date(d)?))) {

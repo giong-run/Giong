@@ -289,7 +289,8 @@ fn a_broken_download_goes_on() {
         let (etag, date) = (whole.get("etag"), whole.get("last-modified"));
         for (held, status) in [
             (etag.to_string(), 206),
-            (date.to_string(), 206),
+            // Two versions can share a date.
+            (date.to_string(), 200),
             (format!("W/{etag}"), 200),
             ("\"other\"".to_string(), 200),
             ("Sun, 06 Nov 1994 08:49:37 GMT".to_string(), 200),
