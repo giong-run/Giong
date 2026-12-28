@@ -91,6 +91,25 @@ pub(crate) fn in_own_session(cmd: &mut std::process::Command) -> &mut std::proce
     unsafe { cmd.pre_exec(lead) }
 }
 
+/// Has the program that `cmd` starts, and what that starts, hold `SIGTERM`
+/// off for good.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn hold_sigterm_off(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    let hold = || {
+        // SAFETY: the set is one of this frame, and all-zero is a valid one.
+        unsafe {
+            let mut held: libc::sigset_t = std::mem::zeroed();
+            libc::sigaddset(&mut held, libc::SIGTERM);
+            libc::sigprocmask(libc::SIG_BLOCK, &held, std::ptr::null_mut());
+        }
+        Ok(())
+    };
+    // SAFETY: between the fork and the exec it makes one system call: no lock
+    // is taken and nothing allocated.
+    unsafe { cmd.pre_exec(hold) };
+}
+
 /// The slot of a build in [`WITH_US`]. The ones before it are the service's.
 pub(crate) const A_BUILD: usize = 2;
 
