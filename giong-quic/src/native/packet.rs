@@ -54,8 +54,6 @@ pub struct Header<'a> {
 pub enum Error {
     /// Ends before the header does.
     Truncated,
-    /// The fixed bit (0x40) is clear: not a QUIC v1/v2 packet.
-    FixedBit,
     /// A connection ID longer than 20 bytes in a version 1 or 2 packet.
     CidTooLong,
     /// The Length field runs past the datagram, or is too short for a
@@ -118,7 +116,9 @@ impl<'a> Reader<'a> {
 
 /// Parses the header of the first packet in `datagram`. `local_cid_len` is
 /// the length of the connection IDs this endpoint issues (short headers do
-/// not carry it).
+/// not carry it). The fixed bit (0x40) may be clear: our transport
+/// parameters say so (RFC 9287), and a client that remembers them clears it
+/// from its first packet on.
 pub fn parse(datagram: &[u8], local_cid_len: usize) -> Result<Header<'_>, Error> {
     let mut r = Reader {
         buf: datagram,
@@ -126,9 +126,6 @@ pub fn parse(datagram: &[u8], local_cid_len: usize) -> Result<Header<'_>, Error>
     };
     let first = r.u8()?;
     if first & 0x80 == 0 {
-        if first & 0x40 == 0 {
-            return Err(Error::FixedBit);
-        }
         let dcid = r.take(local_cid_len)?;
         return Ok(Header {
             kind: Kind::Short,
@@ -160,9 +157,6 @@ pub fn parse(datagram: &[u8], local_cid_len: usize) -> Result<Header<'_>, Error>
     }
     if version != V1 && version != V2 {
         return Ok(h);
-    }
-    if first & 0x40 == 0 {
-        return Err(Error::FixedBit);
     }
     if dcid_len > MAX_CID || scid_len > MAX_CID {
         return Err(Error::CidTooLong);
@@ -406,7 +400,8 @@ pub fn write_retry(
 
 /// Writes a Version Negotiation packet (RFC 9000, 17.2.1) answering a
 /// packet from `scid` to `dcid` (the IDs of the packet answered, swapped
-/// here) and returns its length. `random` fills the seven unused bits.
+/// here) and returns its length. `random` fills the unused bits but the one
+/// that is the fixed bit elsewhere, which is set.
 pub fn write_version_negotiation(
     out: &mut [u8],
     dcid: &[u8],
@@ -416,7 +411,7 @@ pub fn write_version_negotiation(
 ) -> Option<usize> {
     let len = 1 + 4 + 1 + scid.len() + 1 + dcid.len() + 4 * versions.len();
     let out = out.get_mut(..len)?;
-    out[0] = 0x80 | (random & 0x7f);
+    out[0] = 0xc0 | (random & 0x3f);
     out[1..5].fill(0);
     let mut at = 5;
     // Its Destination is the answered packet's Source, and back.
@@ -728,7 +723,6 @@ mod tests {
     #[test]
     fn malformed_headers_are_refused() {
         assert_eq!(parse(&[], 8), Err(Error::Truncated));
-        assert_eq!(parse(&[0x00, 1, 2], 0), Err(Error::FixedBit));
         assert_eq!(parse(&[0x40, 1, 2], 8), Err(Error::Truncated));
         // Initial with a 21-byte destination ID.
         let mut p = vec![0xc0, 0, 0, 0, 1, 21];

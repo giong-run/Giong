@@ -30,11 +30,12 @@ pub(crate) enum Failure {
     Cut,
     /// The handler answered and the connection stopped reading the body.
     Abandoned,
-    /// Broken chunked framing, or an HTTP/2 stream that broke the protocol
-    /// (a body that does not match its `content-length`, data past the
-    /// flow-control window), which the server reset.
+    /// Broken chunked framing, or an HTTP/2 or HTTP/3 request that broke
+    /// the protocol (a body that does not match its `content-length`, data
+    /// past HTTP/2's flow-control window), whose stream the server reset.
     Malformed,
-    /// The client reset the HTTP/2 stream.
+    /// The client reset the request's stream (HTTP/2 and HTTP/3), or its
+    /// connection was lost (HTTP/3).
     Reset,
     /// The body arrived slower than `Server::min_body_rate` (bytes per
     /// second) once its grace period was over.
@@ -149,8 +150,8 @@ impl Failure {
             Failure::Malformed => Error::new(
                 Code::HttpBodyMalformed,
                 "the request body's framing is broken: invalid chunked encoding, or an \
-                 HTTP/2 stream that broke the protocol (a body longer or shorter than its \
-                 content-length, data past the flow-control window), which the server reset",
+                 HTTP/2 or HTTP/3 request that broke the protocol (a body longer or shorter \
+                 than its content-length, for example), whose stream the server reset",
                 "answer 400 Bad Request; the client sent an invalid body.",
             )
             .into(),
@@ -168,8 +169,8 @@ impl Failure {
             .into(),
             Failure::Reset => Error::new(
                 Code::HttpBodyIncomplete,
-                "the request body was cut short: the client cancelled the HTTP/2 stream \
-                 (RST_STREAM)",
+                "the request body was cut short: the client cancelled the request (it reset \
+                 the stream, or its connection is gone)",
                 "nothing to fix on the server: the client gave up on the request; stop \
                  working on it.",
             )

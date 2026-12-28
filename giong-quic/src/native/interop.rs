@@ -327,7 +327,9 @@ fn run_lossy(
                 .flatten()
                 .min()
                 .expect("a timer");
-            *now = (*now).max(t);
+            // quinn's pacer may ask for the very moment it is called at, as
+            // no time passes on this path: a clock would have moved on.
+            *now = (*now + Duration::from_nanos(1)).max(t);
             ours.on_timeout(*now);
         }
         assert!(*now - start < Duration::from_secs(600), "stuck");
@@ -758,6 +760,81 @@ fn a_quinn_client_sends_early_data_to_us() {
     assert!(answered);
     assert!(quinn.c().accepted_0rtt());
 }
+/// giong-quic's server moves from quinn-proto to our engine and keeps its
+/// session tickets: what a quinn client that had 0-RTT from it does next.
+///
+/// First that connection: the client keeps a ticket and what the server
+/// said in its transport parameters.
+fn quinn_leaves_a_ticket(sc: &rustls::ServerConfig, cc: &rustls::ClientConfig, seed: u8) {
+    let mut now = Instant::now();
+    let mut server = Quinn::server(sc, seed.wrapping_add(100));
+    let crypto = qp::crypto::rustls::QuicServerConfig::try_from(sc.clone()).unwrap();
+    let mut config = qp::ServerConfig::with_crypto(Arc::new(crypto));
+    let transport = crate::config::TransportConfig::default();
+    config.transport_config(Arc::new(transport.to_proto()));
+    server.ep.set_server_config(Some(Arc::new(config)));
+    let mut client = Quinn::client(cc, now, seed);
+    for _ in 0..50 {
+        for d in client.transmit(now) {
+            server.handle(now, &d, &mut Vec::new());
+        }
+        for d in server.transmit(now) {
+            client.handle(now, &d, &mut Vec::new());
+        }
+        now += Duration::from_millis(5);
+    }
+    assert!(!client.c().is_handshaking());
+}
+
+/// It took the ticket, and its 0-RTT is within what the new engine
+/// allows: were that less than what the ticket remembers, the connection
+/// would fail (RFC 9000, 7.4.1).
+#[test]
+fn a_quinn_client_keeps_its_early_data_across_the_switch() {
+    use super::endpoint::{Endpoint, EndpointConfig, Received};
+
+    // quinn advertises grease_quic_bit (RFC 9287), and its clients that
+    // come back clear the bit in half of their Initials.
+    let mut cleared = 0;
+    for seed in 0..12u8 {
+        let (sc, cc) = early_configs();
+        quinn_leaves_a_ticket(&sc, &cc, seed);
+        let start = Instant::now();
+        let mut now = start;
+        let mut client = Quinn::client(&cc, now, seed);
+        assert!(client.c().has_0rtt());
+        let id = client.c().streams().open(qp::Dir::Bi).unwrap();
+        client.c().send_stream(id).write(b"early hello").unwrap();
+        client.c().send_stream(id).finish().unwrap();
+        let config = crate::config::TransportConfig::default().to_native();
+        let mut server = Endpoint::new(EndpointConfig::new(config, Some(Arc::new(sc)), 1));
+        let from: SocketAddr = "127.0.0.1:7000".parse().unwrap();
+        let mut out = vec![0; 65536];
+        let mut got = Vec::new();
+        while client.c().is_handshaking() || got.is_empty() {
+            for mut d in client.transmit(now) {
+                cleared += usize::from(d[0] & 0xc0 == 0x80);
+                let r = server.handle(now, from, &mut d, None, &mut out);
+                assert_ne!(r, Received::Dropped, "seed {seed}: {:#x}", d[0]);
+            }
+            let s = server.slots().next().expect("a connection");
+            while let Some(t) = server.poll_transmit(s, now, &mut out) {
+                client.handle(now, &out[..t.len], &mut Vec::new());
+            }
+            let conn = server.conn(s);
+            while conn.accept_stream().is_some() {}
+            conn.read(StreamId(0), |b| got.extend_from_slice(b));
+            while let Some(ev) = client.c().poll() {
+                assert!(!matches!(ev, qp::Event::ConnectionLost { .. }), "{ev:?}");
+            }
+            assert!(now - start < Duration::from_millis(200), "seed {seed}");
+            now += Duration::from_millis(5);
+        }
+        assert_eq!(got, b"early hello");
+        assert!(client.c().accepted_0rtt(), "seed {seed}");
+    }
+    assert!(cleared > 0, "no client cleared the bit");
+}
 
 #[test]
 fn datagrams_go_both_ways_with_quinn() {
@@ -819,8 +896,8 @@ fn our_client_takes_quinn_ids_and_its_stateless_reset() {
     .unwrap();
     run(&mut ours, &mut quinn, &mut now, |_, _| {});
     assert!(ours.is_established());
-    // quinn fills our limit of 4.
-    assert_eq!(ours.remote_cid_count(), 4);
+    // quinn fills our limit of 5.
+    assert_eq!(ours.remote_cid_count(), 5);
     let wanted = ours.cids_wanted();
     assert!(wanted > 0);
     for b in 0..wanted as u8 {

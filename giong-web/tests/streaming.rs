@@ -31,6 +31,12 @@ async fn parse(req: Req) -> Result<Response, Error> {
     Ok(Response::text(value.to_string()))
 }
 
+#[cfg(feature = "serde")]
+async fn form(req: Req) -> Result<Response, Error> {
+    let pairs: Vec<(String, String)> = req.form()?;
+    Ok(Response::text(format!("{pairs:?}")))
+}
+
 async fn echo(req: Req) -> Result<Response, Error> {
     assert!(req.body_stream().is_none());
     Ok(Response::text(format!("{} bytes", req.body().len())))
@@ -59,7 +65,7 @@ fn app(log: Rc<RefCell<Vec<String>>>) -> App {
         .stream_bodies(LIMIT);
     #[cfg(feature = "serde")]
     {
-        uploads = uploads.post("/json", parse);
+        uploads = uploads.post("/json", parse).post("/form", form);
     }
     Router::new()
         .post("/echo", echo)
@@ -208,21 +214,31 @@ fn the_timeout_does_not_cut_a_slow_upload() {
 
 #[cfg(feature = "serde")]
 #[test]
-fn json_on_a_streaming_route_is_a_500_with_the_cause_in_the_log() {
+fn a_whole_body_on_a_streaming_route_is_a_500_with_the_cause_in_the_log() {
     giong::block_on(async {
-        let (addr, log) = serve();
-        let resp = Client::new()
-            .post(&format!("http://{addr}/api/json"))
-            .header("Content-Type", "application/json")
-            .body("{\"a\":1}")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 500);
-        assert!(resp.text().unwrap().contains("GIONG-E1210"));
-        let lines = log.borrow();
-        assert!(lines[0].contains("GIONG-E1213"), "{}", lines[0]);
-        assert!(lines[0].contains("Req::body_stream"), "{}", lines[0]);
+        for (path, content_type, body, fix) in [
+            ("json", "application/json", "{\"a\":1}", "Req::body_stream"),
+            (
+                "form",
+                "application/x-www-form-urlencoded",
+                "a=1",
+                "out of the streaming router",
+            ),
+        ] {
+            let (addr, log) = serve();
+            let resp = Client::new()
+                .post(&format!("http://{addr}/api/{path}"))
+                .header("Content-Type", content_type)
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 500);
+            assert!(resp.text().unwrap().contains("GIONG-E1210"));
+            let lines = log.borrow();
+            assert!(lines[0].contains("GIONG-E1213"), "{}", lines[0]);
+            assert!(lines[0].contains(fix), "{}", lines[0]);
+        }
     });
 }
 

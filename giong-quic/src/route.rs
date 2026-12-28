@@ -29,7 +29,8 @@ use bytes::BytesMut;
 use giong::sync::mpsc::{bounded, Receiver, Sender, TrySendError};
 use quinn_proto::{ConnectionId, ConnectionIdGenerator, InvalidCid};
 
-use crate::native::cid::{self, owner, Home};
+use crate::depth::Pool;
+use crate::native::cid::{self, owner, Entropy, Home};
 
 /// Datagrams one endpoint holds from the others before it drops new ones, as a
 /// full socket buffer would.
@@ -64,6 +65,7 @@ struct Seat {
     /// The key of its Retry tokens, which its configuration's clones share.
     tokens: TokenSecret,
     peer: Peer,
+    pool: Arc<Pool>,
 }
 
 /// What address validation tokens are made with.
@@ -143,6 +145,7 @@ pub(crate) struct Member {
     seen: u64,
     peers: HashMap<Home, Peer>,
     tokens: TokenSecret,
+    pool: Arc<Pool>,
     /// Where a client's first packets may go: of every worker, the first
     /// endpoint that is open, sorted, and whether that takes the tokens of
     /// this one; kept with `peers` so that an Initial packet allocates
@@ -171,6 +174,7 @@ impl Member {
             .flat_map(|worker| (0..cid::PLACES).map(move |place| Home { worker, place }))
             .find(|home| group.iter().all(|s| s.home != *home))
             .expect("fewer endpoints on one address than 2^22");
+        let pool = group.first().map(|s| s.pool.clone()).unwrap_or_default();
         group.push(Seat {
             id,
             worker,
@@ -178,6 +182,7 @@ impl Member {
             open: true,
             tokens: tokens.clone(),
             peer: Peer { tx, held },
+            pool: pool.clone(),
         });
         GENERATION.fetch_add(1, Ordering::Release);
         let member = Member {
@@ -188,6 +193,7 @@ impl Member {
             seen: u64::MAX,
             peers: HashMap::new(),
             tokens: tokens.clone(),
+            pool,
             takers: Vec::new(),
         };
         (member, inbox)
@@ -196,6 +202,11 @@ impl Member {
     /// What the endpoint's connection IDs name.
     pub(crate) fn home(&self) -> Home {
         self.home
+    }
+
+    /// What the sockets of the address share.
+    pub(crate) fn pool(&self) -> Arc<Pool> {
+        self.pool.clone()
     }
 
     /// What closes the endpoint for new clients.
@@ -390,16 +401,23 @@ impl Drop for Member {
 }
 
 /// Connection IDs that name the endpoint that issued them.
-pub(crate) struct HomeCids(pub(crate) Home);
+pub(crate) struct HomeCids {
+    home: Home,
+    entropy: Entropy,
+}
+
+impl HomeCids {
+    pub(crate) fn new(home: Home) -> HomeCids {
+        HomeCids {
+            home,
+            entropy: Entropy::default(),
+        }
+    }
+}
 
 impl ConnectionIdGenerator for HomeCids {
     fn generate_cid(&mut self) -> ConnectionId {
-        let mut random = [0; cid::LEN];
-        rustls::crypto::ring::default_provider()
-            .secure_random
-            .fill(&mut random)
-            .expect("the system's random generator");
-        ConnectionId::new(&cid::issue(self.0, random))
+        ConnectionId::new(&cid::issue(self.home, self.entropy.draw()))
     }
 
     // Any connection ID laid out as giong issues them, whichever endpoint it
@@ -687,14 +705,14 @@ mod tests {
 
     #[test]
     fn ids_name_their_endpoint_and_any_giong_id_validates() {
-        let mut cids = HomeCids(home(9));
+        let mut cids = HomeCids::new(home(9));
         let id = cids.generate_cid();
         assert_eq!(id.len(), cid::LEN);
         assert_eq!(cid::home_of(&id), Some(home(9)));
         assert!(cids.validate(&id).is_ok());
         // Another worker's: valid, so that it can be answered with a
         // stateless reset when that worker is gone.
-        assert!(HomeCids(home(8)).validate(&id).is_ok());
+        assert!(HomeCids::new(home(8)).validate(&id).is_ok());
         // Not laid out as giong issues them.
         assert!(cids.validate(&ConnectionId::new(&[0; 7])).is_err());
         assert_ne!(id, cids.generate_cid());

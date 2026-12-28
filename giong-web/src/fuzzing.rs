@@ -90,7 +90,7 @@ pub(crate) mod app {
     use super::run;
     use crate::header::{is_token, is_value, list_contains};
     use crate::middleware::{Compression, Cors, Logger, RequestId};
-    use crate::{json, App, Error, Req, Request, Response, Router, Sink};
+    use crate::{json, App, Error, Req, Request, Response, Router, SetCookie, Sink};
 
     #[derive(Deserialize)]
     #[allow(dead_code)]
@@ -136,6 +136,25 @@ pub(crate) mod app {
         Ok(Response::text(format!("{:?} {:?} {n:?}", s.q, s.page)))
     }
 
+    async fn form(req: Req) -> Result<Response, Error> {
+        if req.method() == "PUT" {
+            let pairs: Vec<(String, String)> = req.form()?;
+            return Ok(Response::text(format!("{pairs:?}")));
+        }
+        let s: Search = req.form()?;
+        Ok(Response::text(format!("{:?} {:?}", s.q, s.exact)))
+    }
+
+    /// Goes where the cookie `to` says, and gives the client the cookie
+    /// `echo` back: neither may start a header of its own.
+    async fn go(req: Req) -> Result<Response, Error> {
+        let resp = Response::redirect(303, req.cookie("to").unwrap_or("/"));
+        Ok(match req.cookie("echo").map(str::to_string) {
+            Some(value) => resp.cookie(SetCookie::try_new("echo", value)?),
+            None => resp,
+        })
+    }
+
     async fn echo(req: Req) -> Result<Response, Error> {
         Ok(Response::text(req.body().to_vec()))
     }
@@ -171,6 +190,9 @@ pub(crate) mod app {
             .get("/users/me", me)
             .get("/files/{*path}", file)
             .get("/search", search)
+            .post("/form", form)
+            .put("/form", form)
+            .get("/go", go)
             .nest("/api", api)
             .layer(RequestId::new().trust_incoming(true))
             .layer(

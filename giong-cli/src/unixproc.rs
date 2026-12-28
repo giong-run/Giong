@@ -235,9 +235,10 @@ pub(crate) fn gives_lines() -> bool {
 /// Waits until something typed can be read from standard input, `limit` at
 /// most. (`select`, since `poll` does not know terminals on every macOS.)
 pub(crate) fn typed_within(limit: std::time::Duration) -> bool {
+    // (The names of the two types are deprecated on musl.)
     let mut limit = libc::timeval {
-        tv_sec: limit.as_secs() as libc::time_t,
-        tv_usec: limit.subsec_micros() as libc::suseconds_t,
+        tv_sec: limit.as_secs() as _,
+        tv_usec: limit.subsec_micros() as _,
     };
     // SAFETY: an `fd_set` holds only bits, of which all zero are valid, and
     // descriptor 0 is one of those it has room for; select reads and writes

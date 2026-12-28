@@ -1,9 +1,10 @@
 //! Address validation tokens (RFC 9000, 8.1): what a server puts in a
 //! Retry packet and finds again in the client's next Initial. Stateless:
-//! the token carries the client's first Destination Connection ID and when
-//! it was issued, sealed with AES-256-GCM under a key only the server
-//! knows, with the client's address as associated data, so a token works
-//! only from the address it was sent to and only for a while.
+//! the token carries the client's first Destination Connection ID, its
+//! address and when it was issued, sealed with AES-256-GCM under a key
+//! only the server knows, so a token works only from the address it was
+//! sent to and only for a while, and one of ours that no longer works is
+//! told from a stranger's.
 //!
 //! And the tokens a server hands out in NEW_TOKEN frames for a client's
 //! next connection (RFC 9000, 8.1.3): the time of issue, sealed the same
@@ -15,9 +16,9 @@
 use std::sync::Mutex;
 
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
-use ring::rand::{SecureRandom, SystemRandom};
 
 use super::cid::{self, ConnectionId};
+use super::random;
 
 /// How long a NEW_TOKEN token is on the wire: nonce, time of issue, tag.
 /// No Retry token is this short (its sealed part also holds a connection
@@ -25,13 +26,47 @@ use super::cid::{self, ConnectionId};
 /// associated data keeps one from ever opening as the other.
 pub const ADDRESS_TOKEN: usize = NONCE_LEN + 8 + 16;
 
+/// The most a Retry token seals, with its tag: when, a connection ID, an
+/// IPv6 address and a port.
+const MAX_RETRY_BODY: usize = 8 + 1 + cid::MAX + 16 + 2 + 16;
+
 /// Leads the associated data of a NEW_TOKEN token.
 const ADDRESS_LABEL: &[u8] = b"giong quic new_token";
+/// The associated data of a Retry token.
+const RETRY_LABEL: &[u8] = b"giong quic retry";
+
+/// A Retry token of this server's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetryToken {
+    /// Where the client's first Initial went.
+    pub original: ConnectionId,
+    /// Whether it came from the address it was sent to, in time.
+    pub good: bool,
+}
+
+/// The associated data of a NEW_TOKEN token: [`ADDRESS_LABEL`] and the
+/// client's IP address.
+struct AddressAad([u8; ADDRESS_LABEL.len() + 16], usize);
+
+impl AddressAad {
+    fn new(ip: &[u8]) -> AddressAad {
+        let (label, end) = (ADDRESS_LABEL.len(), ADDRESS_LABEL.len() + ip.len());
+        let mut data = [0; ADDRESS_LABEL.len() + 16];
+        data[..label].copy_from_slice(ADDRESS_LABEL);
+        data[label..end].copy_from_slice(ip);
+        AddressAad(data, end)
+    }
+}
+
+impl AsRef<[u8]> for AddressAad {
+    fn as_ref(&self) -> &[u8] {
+        &self.0[..self.1]
+    }
+}
 
 /// Seals and opens Retry tokens and NEW_TOKEN tokens.
 pub struct TokenKey {
     key: LessSafeKey,
-    rng: SystemRandom,
 }
 
 impl std::fmt::Debug for TokenKey {
@@ -46,46 +81,63 @@ impl TokenKey {
     pub fn new(secret: &[u8; 32]) -> TokenKey {
         TokenKey {
             key: LessSafeKey::new(UnboundKey::new(&AES_256_GCM, secret).expect("32 bytes")),
-            rng: SystemRandom::new(),
         }
     }
 
     /// A random key, for one server process.
     pub fn random() -> TokenKey {
-        let rng = SystemRandom::new();
-        let mut secret = [0; 32];
-        rng.fill(&mut secret).expect("the system's random source");
-        TokenKey::new(&secret)
+        TokenKey::new(&random())
     }
 
     /// A token for a client at `peer` (its address, as bytes) whose first
     /// Initial went to `odcid`, issued at `now` (seconds on any clock the
     /// server keeps).
     pub fn retry_token(&self, peer: &[u8], odcid: &ConnectionId, now: u64) -> Vec<u8> {
-        let mut nonce = [0; NONCE_LEN];
-        self.rng
-            .fill(&mut nonce)
-            .expect("the system's random source");
-        let mut token = Vec::with_capacity(NONCE_LEN + 8 + 1 + odcid.len() + 16);
-        token.extend_from_slice(&nonce);
-        token.extend_from_slice(&now.to_be_bytes());
-        token.push(odcid.len() as u8);
-        token.extend_from_slice(odcid);
-        let mut body = token.split_off(NONCE_LEN);
+        let nonce: [u8; NONCE_LEN] = random();
+        let mut body = Vec::with_capacity(8 + 1 + odcid.len() + peer.len() + 16);
+        body.extend_from_slice(&now.to_be_bytes());
+        body.push(odcid.len() as u8);
+        body.extend_from_slice(odcid);
+        body.extend_from_slice(peer);
         self.key
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(nonce),
-                Aad::from(peer),
+                Aad::from(RETRY_LABEL),
                 &mut body,
             )
             .expect("a short token");
-        token.extend_from_slice(&body);
-        token
+        [&nonce[..], &body].concat()
+    }
+
+    /// `token` if [`TokenKey::retry_token`] made it: good if that was for
+    /// `peer`, no more than `lifetime` seconds before `now`.
+    pub fn open_retry(
+        &self,
+        token: &[u8],
+        peer: &[u8],
+        now: u64,
+        lifetime: u64,
+    ) -> Option<RetryToken> {
+        if token.len() < NONCE_LEN + 8 + 1 + 16 || token.len() > NONCE_LEN + MAX_RETRY_BODY {
+            return None;
+        }
+        let nonce = Nonce::try_assume_unique_for_key(&token[..NONCE_LEN]).ok()?;
+        let mut body = token[NONCE_LEN..].to_vec();
+        let plain = self
+            .key
+            .open_in_place(nonce, Aad::from(RETRY_LABEL), &mut body)
+            .ok()?;
+        let issued = u64::from_be_bytes(plain.get(..8)?.try_into().ok()?);
+        let end = 9 + usize::from(*plain.get(8)?);
+        Some(RetryToken {
+            original: ConnectionId::new(plain.get(9..end)?)?,
+            good: plain[end..] == *peer && issued <= now && now - issued <= lifetime,
+        })
     }
 
     /// The first Destination Connection ID a token from
-    /// [`TokenKey::retry_token`] carries, if it opens for `peer` and was
-    /// issued no more than `lifetime` seconds before `now`.
+    /// [`TokenKey::retry_token`] carries, if it is good
+    /// ([`TokenKey::open_retry`]).
     pub fn validate_retry(
         &self,
         token: &[u8],
@@ -93,21 +145,9 @@ impl TokenKey {
         now: u64,
         lifetime: u64,
     ) -> Option<ConnectionId> {
-        if token.len() < NONCE_LEN + 8 + 1 + 16 || token.len() > NONCE_LEN + 8 + 1 + cid::MAX + 16 {
-            return None;
-        }
-        let nonce = Nonce::try_assume_unique_for_key(&token[..NONCE_LEN]).ok()?;
-        let mut body = token[NONCE_LEN..].to_vec();
-        let plain = self
-            .key
-            .open_in_place(nonce, Aad::from(peer), &mut body)
-            .ok()?;
-        let issued = u64::from_be_bytes(plain[..8].try_into().ok()?);
-        let len = usize::from(plain[8]);
-        if plain.len() != 9 + len || issued > now || now - issued > lifetime {
-            return None;
-        }
-        ConnectionId::new(&plain[9..])
+        self.open_retry(token, peer, now, lifetime)
+            .filter(|t| t.good)
+            .map(|t| t.original)
     }
 
     /// A token for the next connection of the client at `ip` (the bytes of
@@ -117,17 +157,19 @@ impl TokenKey {
     /// each token: it makes the token unlike any other, and the
     /// [`TokenLog`] counts on its bits being random.
     pub fn address_token(&self, nonce: [u8; NONCE_LEN], ip: &[u8], now: u64) -> Vec<u8> {
-        let mut body = now.to_be_bytes().to_vec();
-        self.key
-            .seal_in_place_append_tag(
+        let mut body = now.to_be_bytes();
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(
                 Nonce::assume_unique_for_key(nonce),
-                Aad::from([ADDRESS_LABEL, ip].concat()),
+                Aad::from(AddressAad::new(ip)),
                 &mut body,
             )
             .expect("a short token");
         let mut token = Vec::with_capacity(ADDRESS_TOKEN);
         token.extend_from_slice(&nonce);
         token.extend_from_slice(&body);
+        token.extend_from_slice(tag.as_ref());
         token
     }
 
@@ -166,7 +208,7 @@ impl TokenKey {
             .key
             .open_in_place(
                 Nonce::assume_unique_for_key(id),
-                Aad::from([ADDRESS_LABEL, ip].concat()),
+                Aad::from(AddressAad::new(ip)),
                 &mut body,
             )
             .ok()?;
@@ -359,11 +401,7 @@ impl ResetKey {
 
     /// A random key, for one server process.
     pub fn random() -> ResetKey {
-        let mut secret = [0; 32];
-        SystemRandom::new()
-            .fill(&mut secret)
-            .expect("the system's random source");
-        ResetKey::new(&secret)
+        ResetKey::new(&random())
     }
 
     /// The token of `cid`.

@@ -71,6 +71,8 @@ pub mod code {
     pub const KEY_UPDATE_ERROR: u64 = 0x0e;
     pub const AEAD_LIMIT_REACHED: u64 = 0x0f;
     pub const NO_VIABLE_PATH: u64 = 0x10;
+    /// RFC 9368, section 4.
+    pub const VERSION_NEGOTIATION_ERROR: u64 = 0x11;
     /// 0x0100-0x01ff: a TLS alert, in the low byte.
     pub const CRYPTO_ERROR: u64 = 0x0100;
 }
@@ -295,6 +297,8 @@ pub enum Frame<'a> {
     HandshakeDone,
     /// An unreliable datagram (RFC 9221).
     Datagram(&'a [u8]),
+    /// One without a length, which only the end of the packet ends.
+    LastDatagram(&'a [u8]),
     /// draft-ietf-quic-ack-frequency, section 4.
     AckFrequency {
         seq: u64,
@@ -370,13 +374,21 @@ pub fn parse(payload: &[u8]) -> Result<(Frame<'_>, usize), Error> {
     Ok((frame, payload.len() - r.buf.len()))
 }
 
+/// How many zeros `b` starts with, sixteen at a time: each datagram of a
+/// handshake and each path MTU probe is padded with up to a thousand.
+fn zeros(b: &[u8]) -> usize {
+    let wide = |c: &&[u8]| u128::from_ne_bytes((*c).try_into().expect("sixteen bytes")) == 0;
+    let whole = 16 * b.chunks_exact(16).take_while(wide).count();
+    whole + b[whole..].iter().take_while(|&&b| b == 0).count()
+}
+
 fn parse_body<'a>(t: u64, r: &mut Reader<'a>) -> Result<Frame<'a>, Malformed> {
     r.var()?;
     Ok(match t {
         ty::PADDING => {
-            let run = 1 + r.buf.iter().take_while(|&&b| b == 0).count();
-            r.buf = &r.buf[run - 1..];
-            Frame::Padding(run)
+            let more = zeros(r.buf);
+            r.buf = &r.buf[more..];
+            Frame::Padding(1 + more)
         }
         ty::PING => Frame::Ping,
         ty::ACK | ty::ACK_ECN => {
@@ -513,12 +525,11 @@ fn parse_body<'a>(t: u64, r: &mut Reader<'a>) -> Result<Frame<'a>, Malformed> {
         }
         ty::HANDSHAKE_DONE => Frame::HandshakeDone,
         ty::IMMEDIATE_ACK => Frame::ImmediateAck,
-        0x30 | 0x31 => Frame::Datagram(if t == 0x31 {
+        0x30 => Frame::LastDatagram(std::mem::take(&mut r.buf)),
+        0x31 => {
             let len = r.var()?;
-            r.take(len)?
-        } else {
-            std::mem::take(&mut r.buf)
-        }),
+            Frame::Datagram(r.take(len)?)
+        }
         ty::ACK_FREQUENCY => Frame::AckFrequency {
             seq: r.var()?,
             ack_eliciting_threshold: r.var()?,
@@ -621,6 +632,7 @@ impl Frame<'_> {
             }
             Frame::HandshakeDone => ty::HANDSHAKE_DONE,
             Frame::Datagram(_) => ty::DATAGRAM | 1,
+            Frame::LastDatagram(_) => ty::DATAGRAM,
             Frame::AckFrequency { .. } => ty::ACK_FREQUENCY,
             Frame::ImmediateAck => ty::IMMEDIATE_ACK,
         }
@@ -692,6 +704,7 @@ impl Frame<'_> {
             Frame::StopSending { id, error } => vlen(id) + vlen(error),
             Frame::Crypto { offset, data } => vlen(offset) + prefixed(data),
             Frame::NewToken(data) | Frame::Datagram(data) => prefixed(data),
+            Frame::LastDatagram(data) => data.len(),
             Frame::Stream(s) => {
                 vlen(s.id) + if s.offset > 0 { vlen(s.offset) } else { 0 } + prefixed(s.data)
             }
@@ -783,6 +796,7 @@ impl Frame<'_> {
                 w.var(data.len() as u64);
                 w.bytes(data);
             }
+            Frame::LastDatagram(data) => w.bytes(data),
             Frame::Stream(s) => {
                 w.var(s.id);
                 if s.offset > 0 {
@@ -954,6 +968,18 @@ mod tests {
         f
     }
 
+    #[test]
+    fn padding_ends_at_the_first_other_byte() {
+        for n in 1..100 {
+            for end in [1, 0x80] {
+                let mut b = vec![0; n];
+                assert_eq!(parse(&b).unwrap(), (Frame::Padding(n), n));
+                b.extend([end, 0, 0, 1]);
+                assert_eq!(parse(&b).unwrap(), (Frame::Padding(n), n));
+            }
+        }
+    }
+
     fn roundtrip(f: Frame<'_>) {
         let mut out = vec![0; f.len()];
         assert_eq!(f.encode(&mut out), Some(f.len()));
@@ -1053,6 +1079,7 @@ mod tests {
             }),
             Frame::HandshakeDone,
             Frame::Datagram(b"dgram"),
+            Frame::LastDatagram(b"dgram"),
             Frame::AckFrequency {
                 seq: 1,
                 ack_eliciting_threshold: 10,
