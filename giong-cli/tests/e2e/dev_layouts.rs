@@ -8,7 +8,7 @@
 //! returns once the files as they are serve, or have failed.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -690,7 +690,7 @@ fn a_listen_changed_in_dotenv_moves_the_service() {
         assert_eq!(v["data"]["addresses"][0], *address, "{v:#}");
         dev.answers(second, "one");
         assert_eq!(body_of(first), None, "the old address still answers");
-        TcpListener::bind(("127.0.0.1", first)).expect("the old port is free");
+        assert!(is_free(first), "the old port is not free");
         let state = giong_json::parse(&dir.read("app/.giong/dev.json")).unwrap();
         assert_eq!(state["addresses"][0], *address, "{state:#}");
         let handed = cfg!(unix) && !giong.is_empty();

@@ -718,7 +718,7 @@ fn a_change_that_fails_stops_the_old_build_and_says_why() {
     // Its port is taken: the finding names who holds it.
     // The build pauses before it binds: giong dev must not take the holder
     // answering on the port for the new build having started.
-    let holder = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let holder = listen_at(port).unwrap();
     dir.write(
         "src/main.rs",
         &SERVICE.replace(
@@ -987,7 +987,7 @@ fn redis_once_recorded(db_json: PathBuf) -> (u16, std::thread::JoinHandle<TcpLis
             assert!(start.elapsed() < Duration::from_secs(60), "no db.json");
             std::thread::sleep(Duration::from_millis(20));
         }
-        TcpListener::bind(("127.0.0.1", port)).unwrap()
+        listen_at(port).unwrap()
     });
     (port, listener)
 }
@@ -1634,14 +1634,15 @@ fn a_worktree_that_lost_its_port_takes_the_next() {
                 .run()
         };
         at(&["--background"]).expect_code(0);
-        assert_eq!(body_of(port).as_deref(), Some("lost"));
+        let (body, log) = (body_of(port), dir.read(".giong/runner.log"));
+        assert_eq!(body.as_deref(), Some("lost"), "{port}: {log}");
         assert_eq!(port_notes(&dir), [""; 0]);
 
         dir.write("src/main.rs", "fn main() { let x: u32 = \"no\"; }\n");
         at(&["wait"]).expect_code(1);
         let mut other = None;
         wait_for("the port to be free", Duration::from_secs(30), || {
-            other = TcpListener::bind(("127.0.0.1", port)).ok();
+            other = listen_at(port).ok();
             other.is_some()
         });
         dir.write("src/main.rs", MEETS);
@@ -1689,7 +1690,7 @@ fn a_port_refused_to_the_service_is_gone_on_from() {
     dir.write("target/refused", &format!("127.0.0.1:{port}"));
     known_address(&dir, port);
     linked_worktree(&dir, "refused");
-    let second = TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = listen_at(0).unwrap();
     let second_port = second.local_addr().unwrap().port();
     let at = |words: &[&str]| {
         dev(&dir, words, second_port)
@@ -1779,7 +1780,7 @@ fn another_giong_devs_service_is_not_taken_for_the_own_one() {
     tree.write("src/main.rs", "fn main() { let x: u32 = \"no\"; }\n");
     run(&tree, &["wait"]).run().expect_code(1);
     wait_for("the port to be free", Duration::from_secs(30), || {
-        TcpListener::bind(("127.0.0.1", port)).is_ok()
+        is_free(port)
     });
     tree.write("target/late", "");
     tree.write("src/main.rs", MEETS);
@@ -1851,7 +1852,7 @@ fn a_port_that_is_free_again_is_no_sign_of_the_service() {
     wait_for("the build", Duration::from_secs(100), || {
         dir.join("target/builds").exists()
     });
-    let other = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let other = listen_at(port).unwrap();
     other.set_nonblocking(true).unwrap();
     dir.write("target/build", "");
     wait_for("a look at the port", Duration::from_secs(100), || {
@@ -1914,7 +1915,7 @@ fn a_port_that_answers_for_a_moment_is_neither_taken_nor_served() {
         wait(file, pause, &mut || dir.join(file).exists());
     };
     let listens = || {
-        let moment = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let moment = listen_at(port).unwrap();
         moment.set_nonblocking(true).unwrap();
         moment
     };
@@ -2730,13 +2731,8 @@ fn a_stale_state_file_never_touches_a_process_that_reused_the_pid() {
     if !has_command("dev") {
         return;
     }
-    let spawn = || -> Child {
-        Command::new("sleep")
-            .arg("300")
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap()
-    };
+    let spawn =
+        || -> Child { start_program(Command::new("sleep").arg("300").stdin(Stdio::null())) };
     struct Reap(Child);
     impl Drop for Reap {
         fn drop(&mut self) {
@@ -3303,7 +3299,7 @@ fn a_new_runner_waits_for_the_service_of_the_one_before() {
 
     // A pid that is another program's by now is let be.
     dev(&dir, &["stop"], port).run().expect_code(0);
-    let mut other = Command::new("sleep").arg("300").spawn().unwrap();
+    let mut other = start_program(Command::new("sleep").arg("300"));
     let sleep = std::fs::canonicalize("/bin/sleep").unwrap_or_else(|_| "/bin/sleep".into());
     for exe in [sleep, dir.join("target/debug/devctl")] {
         dir.write(
@@ -4482,16 +4478,16 @@ fn a_person_sees_that_it_builds_and_short_backtraces() {
 
     // Whoever read these lines may be gone (`2>&1 | head -1`): the start goes
     // on, and stdout still says where it serves.
-    let mut child = as_from_a_shell(&mut Command::new(GIONG))
-        .args(["dev", "--background"])
-        .current_dir(dir.path())
-        .env("GIONG_HOME", dir.join("home"))
-        .env("E2E_PORT", port.to_string())
-        .env_remove("LISTEN")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = start_program(
+        as_from_a_shell(&mut Command::new(GIONG))
+            .args(["dev", "--background"])
+            .current_dir(dir.path())
+            .env("GIONG_HOME", dir.join("home"))
+            .env("E2E_PORT", port.to_string())
+            .env_remove("LISTEN")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
     drop(child.stderr.take());
     let out = child.wait_with_output().unwrap();
     let said = String::from_utf8_lossy(&out.stdout);
@@ -4557,14 +4553,14 @@ fn logs_follow_prints_new_lines_across_the_move_until_dev_stops() {
     wait_for("the service to answer", Duration::from_secs(240), || {
         answers(port)
     });
-    let mut child = Command::new(GIONG)
-        .args(["dev", "logs", "-f", "--json", "--lines", "1000"])
-        .current_dir(dir.path())
-        .env("GIONG_HOME", dir.join("home"))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = start_program(
+        Command::new(GIONG)
+            .args(["dev", "logs", "-f", "--json", "--lines", "1000"])
+            .current_dir(dir.path())
+            .env("GIONG_HOME", dir.join("home"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    );
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     let stdout = child.stdout.take().unwrap();
     let reader = std::thread::spawn(move || {
@@ -4659,7 +4655,7 @@ fn a_benchmark_of_the_debug_build_says_so() {
     // that has its port now.
     let mut left = giong_json::parse(&dir.read(".giong/dev.json")).unwrap();
     dev(&dir, &["stop"], port).run().expect_code(0);
-    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let other = listen_at(0).unwrap();
     let address = other.local_addr().unwrap();
     left["pid_started"] = giong_json::json!("1");
     left["addresses"] = giong_json::json!([address.to_string()]);
@@ -4873,13 +4869,11 @@ fn a_service_lets_go_of_its_database_for_a_reset() {
     }
     let exe = format!("target/debug/devctl{}", std::env::consts::EXE_SUFFIX);
     let other = free_port();
-    let _by_hand = ByHand(
-        std::process::Command::new(dir.join(exe))
+    let _by_hand = ByHand(start_program(
+        Command::new(dir.join(exe))
             .current_dir(dir.path())
-            .env("LISTEN", format!("127.0.0.1:{other}"))
-            .spawn()
-            .unwrap(),
-    );
+            .env("LISTEN", format!("127.0.0.1:{other}")),
+    ));
     wait_for("the other service", Duration::from_secs(60), || {
         answers(other)
     });

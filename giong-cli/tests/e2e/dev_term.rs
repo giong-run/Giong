@@ -236,7 +236,7 @@ impl Terminal {
                 Ok(())
             });
         }
-        let child = cmd.spawn().unwrap();
+        let child = start_program(&mut cmd);
         let screen = Arc::new(Mutex::new(Vec::new()));
         let (mut from, to) = (master.try_clone().unwrap(), Arc::clone(&screen));
         std::thread::spawn(move || {
@@ -567,13 +567,12 @@ fn a_pipe_gets_what_it_always_got() {
     // The person is at the terminal on standard input alone.
     let (_master, slave) = pty();
     let (out, err) = (p.gate.join("out"), p.gate.join("err"));
-    let mut child = p
-        .command(GIONG, &["dev"])
-        .stdin(slave)
-        .stdout(File::create(&out).unwrap())
-        .stderr(File::create(&err).unwrap())
-        .spawn()
-        .unwrap();
+    let mut child = start_program(
+        p.command(GIONG, &["dev"])
+            .stdin(slave)
+            .stdout(File::create(&out).unwrap())
+            .stderr(File::create(&err).unwrap()),
+    );
     let wait = |file: &str, text: &str| {
         let start = Instant::now();
         while !p.gate.read(file).contains(text) {
