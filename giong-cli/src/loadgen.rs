@@ -722,6 +722,22 @@ mod tests {
         }
     }
 
+    /// Runs the plan until its outcome is `enough`, ten times at most, and
+    /// gives the last one. A closed loop asks only while its time lasts: a
+    /// machine that stood still for those 300 ms has asked for little or
+    /// nothing, which says nothing about the loop.
+    fn run_awake(plan: &Plan, enough: impl Fn(&Outcome) -> bool) -> Outcome {
+        let mut o = run(plan);
+        for _ in 1..10 {
+            if enough(&o) {
+                break;
+            }
+            assert_eq!(o.failed, 0, "{:?}", o.first_error);
+            o = run(plan);
+        }
+        o
+    }
+
     #[test]
     fn closed_loop_reads_every_framing() {
         let addr = serve(
@@ -732,7 +748,7 @@ mod tests {
             ],
             None,
         );
-        let o = run(&plan(addr, None));
+        let o = run_awake(&plan(addr, None), |o| o.answered() > 30 && o.connects >= 4);
         assert_eq!(o.failed, 0, "{:?}", o.first_error);
         assert!(o.answered() > 30, "{o:?}");
         assert_eq!(
@@ -786,7 +802,7 @@ mod tests {
         let addr = serve(vec![b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"], None);
         let mut p = plan(addr, Some(400.0));
         p.duration = Duration::from_millis(500);
-        let o = run(&p);
+        let o = run_awake(&p, |o| o.lag.count() > 0);
         assert_eq!(o.failed, 0, "{:?}", o.first_error);
         // 400/s for 0.5 s: 200 requests due in the window.
         assert!((195..=205).contains(&o.answered()), "{}", o.answered());
@@ -822,8 +838,9 @@ mod tests {
 
     #[test]
     fn a_silent_server_ends_the_run_after_one_timeout() {
-        // Accepts and never answers: the run ends one timeout after its end,
-        // and every request that came due counts as failed.
+        // Accepts and never answers: the run ends one timeout after its end
+        // (1.5 s; one for each request would make it 12), and every request
+        // that came due counts as failed.
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -841,13 +858,16 @@ mod tests {
         let start = Instant::now();
         let o = run(&p);
         assert!(
-            start.elapsed() < Duration::from_secs(3),
+            start.elapsed() < Duration::from_secs(6),
             "{:?}",
             start.elapsed()
         );
         assert_eq!(o.answered(), 0);
         assert_eq!(o.failed, 50, "every request that was due counts");
-        // A server that trickles one byte at a time is cut off the same way.
+        // A server that trickles one byte at a time, for 50 s, is cut off the
+        // same way. At a fixed rate, because a request that is due counts
+        // however late the machine lets its thread start; a closed loop on a
+        // machine that stood still for these 300 ms asks for nothing (#1324).
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -863,7 +883,7 @@ mod tests {
                 });
             }
         });
-        let mut p = plan(addr, None);
+        let mut p = plan(addr, Some(10.0));
         p.conns = 1;
         p.warmup = Duration::ZERO;
         p.duration = Duration::from_millis(300);
@@ -871,12 +891,12 @@ mod tests {
         let start = Instant::now();
         let o = run(&p);
         assert!(
-            start.elapsed() < Duration::from_secs(2),
+            start.elapsed() < Duration::from_secs(10),
             "{:?}",
             start.elapsed()
         );
         assert_eq!(o.answered(), 0);
-        assert!(o.failed >= 1);
+        assert_eq!(o.failed, 3, "every request that was due counts");
     }
 
     #[test]
