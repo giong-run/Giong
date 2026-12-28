@@ -493,6 +493,14 @@ pub fn long_header_len(kind: Kind, dcid: usize, scid: usize, token: usize, pn_le
     1 + 4 + 1 + dcid + 1 + scid + token_field + 2 + pn_len
 }
 
+/// One direction's header protection and packet key.
+pub type Pair<'a> = (&'a dyn HeaderProtectionKey, &'a dyn PacketKey);
+
+/// The two of `keys`.
+pub fn pair(keys: &DirectionalKeys) -> Pair<'_> {
+    (&*keys.header, &*keys.packet)
+}
+
 /// Encrypts the payload and adds header protection, in place. `packet`
 /// holds the header (ending with the packet number at `pn_offset`), the
 /// plaintext payload, and room for the tag at its end.
@@ -500,9 +508,9 @@ pub fn seal(
     packet: &mut [u8],
     pn_offset: usize,
     pn: u64,
-    keys: &DirectionalKeys,
+    (hp, key): Pair<'_>,
 ) -> Result<(), Error> {
-    let tag_len = keys.packet.tag_len();
+    let tag_len = key.tag_len();
     let pn_len = usize::from(packet[0] & 3) + 1;
     let header_len = pn_offset + pn_len;
     let end = packet
@@ -511,25 +519,23 @@ pub fn seal(
         .filter(|&e| e >= header_len)
         .ok_or(Error::Length)?;
     let (header, rest) = packet.split_at_mut(header_len);
-    let tag = keys
-        .packet
+    let tag = key
         .encrypt_in_place(pn, header, &mut rest[..end - header_len])
         .map_err(|_| Error::Crypto)?;
     packet[end..].copy_from_slice(tag.as_ref());
     let sample_at = pn_offset + 4;
-    let sample_len = keys.header.sample_len();
+    let sample_len = hp.sample_len();
     if packet.len() < sample_at + sample_len {
         return Err(Error::NoSample);
     }
     let (head, rest) = packet.split_at_mut(sample_at);
     let (first, after_first) = head.split_at_mut(1);
-    keys.header
-        .encrypt_in_place(
-            &rest[..sample_len],
-            &mut first[0],
-            &mut after_first[pn_offset - 1..pn_offset - 1 + pn_len],
-        )
-        .map_err(|_| Error::Crypto)
+    hp.encrypt_in_place(
+        &rest[..sample_len],
+        &mut first[0],
+        &mut after_first[pn_offset - 1..pn_offset - 1 + pn_len],
+    )
+    .map_err(|_| Error::Crypto)
 }
 
 #[cfg(test)]
@@ -654,7 +660,7 @@ mod tests {
         .unwrap();
         assert_eq!(hlen, 20);
         buf[hlen..hlen + payload.len()].copy_from_slice(&payload);
-        seal(&mut buf, pn_offset, 1, &server.local).unwrap();
+        seal(&mut buf, pn_offset, 1, pair(&server.local)).unwrap();
         assert_eq!(buf, expected);
 
         let client = initial_keys(Version::V2, Side::Client);

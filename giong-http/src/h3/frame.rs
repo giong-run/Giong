@@ -398,4 +398,9 @@ impl Budget {
             None => false,
         }
     }
+
+    /// Nothing is left of what was taken: it is as a new one.
+    pub(crate) fn full(&self) -> bool {
+        self.left == self.per_second || self.since.elapsed() >= std::time::Duration::from_secs(1)
+    }
 }

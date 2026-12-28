@@ -1,7 +1,8 @@
 //! giong-http's HTTP/3 server: `Server::serve_h3` on a giong-quic endpoint on every worker,
 //! one worker per CPU the process may use, all on UDP port 3012 of `BENCH_HOST`. With
 //! `REPORT=1` its workers print `tasks timers heap` every second: what each holds of the first
-//! two, and the bytes the process has allocated.
+//! two, and the bytes the process has allocated. `PARK` is `Server::park_idle_after` in
+//! milliseconds (default 1000; 0 for no parking).
 
 use giong_http::{Request, Response, Server};
 
@@ -30,7 +31,11 @@ async fn report() {
 
 fn main() {
     let reports = std::env::var_os("REPORT").is_some();
-    let config = giong_quic::ServerConfig::new(bench_h3::server_tls()).expect("a QUIC server configuration");
+    let park = std::env::var("PARK").map_or(1000, |v| v.parse().expect("PARK in ms"));
+    let pem = |name| std::fs::read(std::env::var(name).expect(name)).expect(name);
+    let config = giong_quic::ServerConfig::from_pem(&pem("TLS_CERT"), &pem("TLS_KEY"))
+        .expect("a QUIC server configuration")
+        .alpn(&[b"h3"]);
     let addr = bench_h3::addr();
     bench_h3::users();
     let rt = giong::Builder::new()
@@ -46,7 +51,7 @@ fn main() {
                 giong::spawn(report());
             }
             let endpoint = giong_quic::Endpoint::server(addr, config).expect("bind");
-            Server::new().serve_h3(endpoint, handle).await;
+            Server::new().park_idle_after(std::time::Duration::from_millis(park)).serve_h3(endpoint, handle).await;
         }
     })
     .expect("run");

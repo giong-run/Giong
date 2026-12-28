@@ -17,6 +17,8 @@ use rustls::quic::{self, DirectionalKeys, KeyChange, Keys, Secrets};
 
 use super::assemble::{Assembler, Refused};
 use super::frame::code;
+use super::keys::{self, Raw};
+use super::pack::Pack;
 use super::params::{self, TransportParams};
 use super::ranges::RangeSet;
 use super::space::SpaceId;
@@ -45,7 +47,12 @@ pub enum Event {
     /// Packets of the Handshake space can be protected and opened.
     HandshakeKeys(Keys),
     /// 1-RTT keys, and the secrets later key updates derive from.
-    OneRttKeys { keys: Keys, next: Secrets },
+    /// `raw`: what the keys were made of, if they were made here.
+    OneRttKeys {
+        keys: Keys,
+        next: Secrets,
+        raw: Option<Box<Raw>>,
+    },
     /// The handshake is complete (RFC 9001, 4.1.1). For a server this is
     /// when HANDSHAKE_DONE is due; a client waits for that frame to
     /// confirm it.
@@ -334,6 +341,42 @@ impl Handshake {
         }
     }
 
+    /// A server's handshake that is over ([`Handshake::settled`]), for
+    /// [`Handshake::pack`] to fill in.
+    pub fn over() -> Handshake {
+        Handshake {
+            tls: None,
+            is_server: true,
+            complete: true,
+            alpn: None,
+            #[cfg(test)]
+            group: None,
+        }
+    }
+
+    /// The most bytes [`Handshake::pack`] writes beyond a number.
+    pub fn packed(&self) -> usize {
+        self.alpn.as_ref().map_or(0, |a| a.len())
+    }
+
+    /// The handshake of a connection at rest: of a server, over.
+    pub fn pack(&mut self, p: &mut Pack<'_>) {
+        let Handshake {
+            tls: _,
+            is_server: _,
+            complete: _,
+            alpn,
+            #[cfg(test)]
+                group: _,
+        } = self;
+        // No protocol, or its length and one more.
+        let mut len = alpn.as_ref().map_or(0, |a| a.len() + 1);
+        p.count(&mut len);
+        if len > 0 {
+            p.raw(alpn.get_or_insert_with(|| vec![0; len - 1].into()));
+        }
+    }
+
     /// CRYPTO data received in `space`.
     pub fn on_crypto(&mut self, space: SpaceId, offset: u64, data: &[u8]) -> Result<(), Error> {
         let Some(tls) = &mut self.tls else {
@@ -417,11 +460,20 @@ impl Handshake {
                 Some(KeyChange::Handshake { keys }) => {
                     tls.write_space = SpaceId::Handshake;
                     tls.read_space = SpaceId::Handshake;
+                    keys::forget_made();
                     tls.events.push_back(Event::HandshakeKeys(keys));
                 }
                 Some(KeyChange::OneRtt { keys, next }) => {
                     tls.write_space = SpaceId::Data;
-                    tls.events.push_back(Event::OneRttKeys { keys, next });
+                    // Only a server's connection rests ([`super::conn`]).
+                    let raw = match self.is_server {
+                        true => Raw::of(tls.conn.negotiated_cipher_suite(), &keys),
+                        false => {
+                            keys::forget_made();
+                            None
+                        }
+                    };
+                    tls.events.push_back(Event::OneRttKeys { keys, next, raw });
                 }
                 None => break,
             }
@@ -484,7 +536,6 @@ impl Handshake {
     }
 
     /// Whether the TLS connection is gone ([`Handshake::settle`]).
-    #[cfg(test)]
     pub(crate) fn settled(&self) -> bool {
         self.tls.is_none()
     }
@@ -534,7 +585,9 @@ impl Handshake {
     /// 0-RTT keys, when rustls has them (a client resuming with early data,
     /// a server that accepted it).
     pub fn zero_rtt_keys(&self) -> Option<DirectionalKeys> {
-        self.tls.as_ref()?.conn.zero_rtt_keys()
+        let keys = self.tls.as_ref()?.conn.zero_rtt_keys();
+        keys::forget_made();
+        keys
     }
 }
 
@@ -597,7 +650,16 @@ pub(crate) mod tests {
     }
 
     fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-        Arc::new(rustls::crypto::ring::default_provider())
+        with_our_keys(rustls::crypto::ring::default_provider())
+    }
+
+    /// `provider` with the suites whose keys can be put away, as in the
+    /// configurations giong-quic builds for this engine.
+    fn with_our_keys(
+        mut provider: rustls::crypto::CryptoProvider,
+    ) -> Arc<rustls::crypto::CryptoProvider> {
+        provider.cipher_suites = keys::suites(provider.cipher_suites);
+        Arc::new(provider)
     }
 
     pub(crate) fn configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
@@ -612,7 +674,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn post_quantum_provider() -> Arc<rustls::crypto::CryptoProvider> {
-        Arc::new(crate::pq::post_quantum(
+        with_our_keys(crate::pq::post_quantum(
             rustls::crypto::ring::default_provider(),
         ))
     }

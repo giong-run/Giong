@@ -143,13 +143,8 @@ impl Hostile {
         }
         if r.below(30) == 0 {
             // A new ID, and at times all the others taken back.
-            let seq = self
-                .p
-                .server
-                .remote_cids
-                .keys()
-                .next_back()
-                .map_or(1, |s| s + 1);
+            let held = self.p.server.remote_cids.iter();
+            let seq = held.map(|x| x.0 + 1).max().unwrap_or(1);
             let retire = if r.below(2) == 0 { seq } else { 0 };
             let b = seq as u8;
             let body = [&[8][..], &[b; 8], &[b; 16]].concat();
@@ -177,7 +172,7 @@ impl Hostile {
         d.extend_from_slice(&frames);
         d.resize(d.len().max(header + 4).max(size.saturating_sub(16)), 0);
         d.extend_from_slice(&[0; 16]);
-        packet::seal(&mut d, at, pn, &c.keys[2].as_ref().unwrap().local).unwrap();
+        packet::seal(&mut d, at, pn, c.keys[2].as_ref().unwrap().local()).unwrap();
         self.books.entry(from).or_default().got += d.len();
         if let Some(there) = proves {
             self.books.entry(there).or_default().proven = true;
@@ -210,17 +205,10 @@ impl Hostile {
             if h.kind != Kind::Short {
                 continue;
             }
-            let keys = &self.p.client.keys[2].as_ref().unwrap().remote;
+            let keys = self.p.client.keys[2].as_ref().unwrap().remote();
             let largest = self.heard.iter().max().copied();
             let largest = largest.or(self.p.client.spaces[2].largest_received());
-            let (pn, frames) = packet::open(
-                &mut d,
-                &h,
-                keys.header.as_ref(),
-                keys.packet.as_ref(),
-                largest,
-            )
-            .unwrap();
+            let (pn, frames) = packet::open(&mut d, &h, keys.0, keys.1, largest).unwrap();
             self.heard.push(pn);
             let mut rest = &d[frames];
             while !rest.is_empty() {

@@ -130,6 +130,8 @@ pub mod record;
 #[path = "record_off.rs"]
 mod record;
 pub mod sandbox;
+#[doc(hidden)]
+pub mod shelf;
 #[cfg(unix)]
 pub mod signal;
 pub mod sync;

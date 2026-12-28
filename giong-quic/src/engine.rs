@@ -46,7 +46,7 @@ pub(crate) enum Engine {
 }
 
 /// Whether endpoints bound now get the native engine.
-fn native() -> io::Result<bool> {
+pub(crate) fn native() -> io::Result<bool> {
     asks_for_native(std::env::var_os("GIONG_QUIC_ENGINE").as_deref())
 }
 
@@ -245,6 +245,41 @@ impl Engine {
 
     pub(crate) fn forget_stream(&self, h: usize, s: Sid, write: bool) {
         each!(self, sh => sh.forget_stream(h, s, write))
+    }
+}
+
+/// Connections put away with their handles.
+#[cfg_attr(not(feature = "unstable-native-quic"), allow(unused_variables))]
+impl Engine {
+    /// Whether [`park`](Self::park) can be asked for. Not of quinn-proto: it
+    /// keeps nearly all that a silent connection holds, too much for the rest
+    /// to be worth the way there and back.
+    pub(crate) fn can_park(&self) -> bool {
+        !matches!(self, Engine::Quinn(_))
+    }
+
+    pub(crate) fn park(&self, h: usize, waker: &std::task::Waker) {
+        match self {
+            Engine::Quinn(_) => unreachable!("it cannot park"),
+            #[cfg(feature = "unstable-native-quic")]
+            Engine::Native(sh) => sh.park(h, waker),
+        }
+    }
+
+    pub(crate) fn unpark(&self, h: usize, streams: impl Iterator<Item = u64>) -> u32 {
+        match self {
+            Engine::Quinn(_) => unreachable!("it cannot park"),
+            #[cfg(feature = "unstable-native-quic")]
+            Engine::Native(sh) => sh.unpark(h, streams),
+        }
+    }
+
+    pub(crate) fn abandon(&self, h: usize) {
+        match self {
+            Engine::Quinn(_) => unreachable!("it cannot park"),
+            #[cfg(feature = "unstable-native-quic")]
+            Engine::Native(sh) => sh.abandon(h),
+        }
     }
 }
 

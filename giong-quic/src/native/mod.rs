@@ -18,7 +18,11 @@ pub mod endpoint;
 pub mod frame;
 pub mod hello;
 #[cfg(feature = "unstable-native-quic")]
+pub mod keys;
+#[cfg(feature = "unstable-native-quic")]
 pub mod mtu;
+#[cfg(feature = "unstable-native-quic")]
+pub mod pack;
 pub mod packet;
 #[cfg(feature = "unstable-native-quic")]
 pub mod params;

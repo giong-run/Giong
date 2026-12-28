@@ -151,7 +151,7 @@ fn initial([dcid, scid]: [&[u8]; 2], token: &[u8], pn: u64, frames: &[u8], size:
     let (head, at) = made.expect("an Initial packet");
     d[head..head + frames.len()].copy_from_slice(frames);
     let keys = initial_keys(dcid, rustls::Side::Client).local;
-    packet::seal(&mut d, at, pn, &keys).unwrap();
+    packet::seal(&mut d, at, pn, keys::pair(&keys)).unwrap();
     d
 }
 
@@ -649,7 +649,8 @@ impl<S: Server> World<S> {
         d.truncate(head + len + 16);
         d[head..head + frames.len()].copy_from_slice(&frames);
         let c = self.clients.iter().rev().find(|c| c.c.zero_rtt.is_some());
-        packet::seal(&mut d, at, pn, c.unwrap().c.zero_rtt.as_ref().unwrap()).unwrap();
+        let keys = c.unwrap().c.zero_rtt.as_ref().unwrap();
+        packet::seal(&mut d, at, pn, keys::pair(keys)).unwrap();
         self.old.push(d.clone());
         self.reaches(from, &d);
     }
