@@ -13,6 +13,7 @@
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -153,16 +154,26 @@ fn start(bin: &Path) -> PathBuf {
     socket
 }
 
-/// A new directory for a server, and the one in it for its socket.
+/// A new directory for a server, and the one in it for its socket. Its name
+/// is not made of the clock, which two tests that start at the same moment
+/// can read alike (#1310).
 fn new_dir() -> (PathBuf, PathBuf) {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("giong-durable-pg-{}-{stamp}", std::process::id()));
-    let socket = dir.join("socket");
-    std::fs::create_dir_all(&socket).unwrap();
-    (dir, socket)
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("giong-durable-pg-{}-{n}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                let socket = dir.join("socket");
+                std::fs::create_dir(&socket).unwrap();
+                return (dir, socket);
+            }
+            // Left behind by an earlier process with the same id.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => panic!("cannot create {}: {e}", dir.display()),
+        }
+    }
 }
 
 /// Makes a cluster in `data` in `dir`.

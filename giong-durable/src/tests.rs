@@ -941,10 +941,16 @@ fn random_faults_lose_nothing_and_repeat_nothing_recorded() {
 }
 
 const WORKFLOWS: u64 = 12;
+/// How long the calls of a history fail. An engine waits twice as long after
+/// each failure in a row, up to 10 s, so that with bad luck alone a history
+/// could last for minutes. In this time no wait begins that is longer than
+/// 3.2 s, so that one which does not finish well within its limit hangs.
+const FAULTS_LAST: Duration = Duration::from_secs(5);
 
 async fn one_random_history(seed: u64) {
     let memory = MemoryJournal::new();
     let calm = Rc::new(Cell::new(false));
+    let began = Instant::now();
     // What each step returned: once one of its values was used by a later
     // step, it must stay the same. And its key.
     let seen: Rc<RefCell<HashMap<(u64, u32), u64>>> = Rc::default();
@@ -957,8 +963,11 @@ async fn one_random_history(seed: u64) {
         let is_open = open.clone();
         let rng = RefCell::new(random(seed * 31 + worker + 7));
         let journal = faulty(&memory, move |call| {
+            if calm.get() || began.elapsed() > FAULTS_LAST {
+                return Fate::Works;
+            }
             // `open` says when it cannot register, or claim.
-            if calm.get() || (!is_open.get() && ["register", "claim"].contains(&call)) {
+            if !is_open.get() && ["register", "claim"].contains(&call) {
                 return Fate::Works;
             }
             match rng.borrow_mut()(20) {
