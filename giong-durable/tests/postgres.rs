@@ -844,16 +844,24 @@ fn a_worker_that_was_replaced_records_no_failure_for_its_successor() {
         at.sql("CREATE TABLE payment (id INT, who TEXT)");
         life(async {
             let log = Log::default();
-            // Those whose number is odd fail by themselves too.
+            // Those whose number is odd fail by themselves too. The new one's
+            // steps are tried again: a serializable database refuses one now
+            // and then over what the others do.
             let open = async |who: &'static str, gate: &Rc<giong::sync::Notify>| {
                 let (gate, log) = (gate.clone(), log.clone());
+                let retry = match who {
+                    "old" => Retry::never(),
+                    _ => Retry::new().attempts(100).first_wait(MS),
+                };
                 Durable::builder(at.journal().await)
                     .workflow("w", async move |run: &mut PgRun, id: i32| {
-                        let paid = run.tx_step_with("pay", Retry::never(), async |tx| {
+                        let paid = run.tx_step_with("pay", retry, async |tx| {
                             tx.execute("INSERT INTO payment VALUES ($1, $2)", &[&id, &who])
                                 .await?;
                             log.add(who);
-                            gate.notified().await;
+                            if log.len() <= 4 {
+                                gate.notified().await;
+                            }
                             match who == "old" && id % 2 == 1 {
                                 true => Err(Failure::permanent("it lost")),
                                 false => Ok(who.to_owned()),
