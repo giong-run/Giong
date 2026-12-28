@@ -539,7 +539,6 @@ pub(crate) async fn watch(
     let first = sentinels.last.load(Ordering::Relaxed) % all.len();
     let known = Known {
         epoch: Cell::new(0),
-        primary: RefCell::new(None),
         told: all.iter().map(|_| Cell::new(None)).collect(),
         begun: Cell::new(false),
         changed: Cell::new(false),
@@ -576,8 +575,6 @@ pub(crate) async fn watch(
 struct Known<'a, F> {
     /// Of the newest configuration that a sentinel told of.
     epoch: Cell<u64>,
-    /// The primary in that one.
-    primary: RefCell<Option<(String, u16)>>,
     /// For each sentinel the epoch it told last, `None` while the watch is not
     /// subscribed to it.
     told: Vec<Cell<Option<u64>>>,
@@ -659,8 +656,9 @@ impl<F: FnMut((String, u16))> Known<'_, F> {
         let told = named.epoch.unwrap_or(0);
         self.told[i].set(Some(told));
         self.changed.set(true);
-        let differs = self.primary.borrow().as_ref() != Some(&named.primary);
-        let as_new = told == self.epoch.get() && !(differs && self.is_known_by_another(i));
+        // Of the same configuration as another one that is there: nothing new.
+        // Nor is it if they differ, which they do only without their epochs.
+        let as_new = told == self.epoch.get() && !self.is_known_by_another(i);
         if told > self.epoch.get() || as_new {
             self.epoch.set(told);
             self.believe(i, named.primary);
@@ -722,7 +720,6 @@ impl<F: FnMut((String, u16))> Known<'_, F> {
         // New connections ask this sentinel first: another one may be behind,
         // and would lead them back to the old primary.
         self.sentinels.last.store(i, Ordering::Relaxed);
-        self.primary.replace(Some(primary.clone()));
         (self.primary_is.borrow_mut())(primary);
     }
 

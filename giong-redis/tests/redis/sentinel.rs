@@ -907,6 +907,12 @@ fn a_new_connection_asks_the_sentinel_that_told_of_the_failover() {
             assert_eq!(port_of(&held).await, old);
             let asked = || first.says.asked.load(Ordering::SeqCst);
             until("the watch asks the first", || asked() == 1).await;
+            // It knows no more than the first one, which stays the one to ask.
+            until("the watch asks the second", || {
+                second.says.asked.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            giong::time::sleep(Duration::from_millis(50)).await;
             let late = on_its_way.then(|| {
                 first.says.silent.store(true, Ordering::SeqCst);
                 let pool = pool.clone();
