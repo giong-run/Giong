@@ -2382,6 +2382,10 @@ impl Run<PgJournal> {
                     return Ok(value);
                 }
                 Err(Broken::Step(failure)) => failure,
+                Err(Broken::Early) => {
+                    self.ensure_started().await;
+                    continue;
+                }
                 Err(Broken::Lost(e, failure)) => {
                     // The workflow was read from the journal again after each
                     // of those before.
@@ -2501,6 +2505,12 @@ impl Run<PgJournal> {
                     false => None,
                 };
                 let away = cause.into_iter().chain(&closed).find(|e| is_down(e));
+                // `SET TRANSACTION` comes before all queries, and there was
+                // one that the step does not know of.
+                let early = cause.is_some_and(|e| e.server_code() == Some("25001"));
+                if self.unstarted && early {
+                    return Err(Broken::Early);
+                }
                 return Err(match away.cloned() {
                     // The database is away, not the step wrong.
                     Some(e) => Broken::Lost(e, failure),
@@ -2552,6 +2562,9 @@ impl Run<PgJournal> {
 enum Broken {
     /// The step failed, and may be tried again.
     Step(Failure),
+    /// The step has to be the first to ask something in its transaction, and
+    /// was not: whether the workflow ran before was asked ahead of it.
+    Early,
     /// The database went away under the step, as it seems; or it is what the
     /// step did that fails, as this says.
     Lost(giong_postgres::Error, Failure),

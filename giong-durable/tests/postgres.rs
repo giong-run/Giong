@@ -2130,6 +2130,34 @@ fn a_step_does_not_run_again_while_the_disk_is_full() {
     });
 }
 
+/// A step may say what its transaction is, which has to come before all
+/// queries of it: also as the first of a workflow that is called, for which
+/// the engine asks first whether it ran before.
+#[test]
+fn a_first_step_sets_its_isolation_level() {
+    let Some(at) = Pg::new("isolation") else {
+        return;
+    };
+    life(async {
+        let d = builder(&at).await;
+        let d = d.workflow("w", async |run: &mut PgRun, _: ()| {
+            let is = run.tx_step_with("s", Retry::never(), async |tx| {
+                tx.batch_execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+                    .await?;
+                let row = tx.query_one("SHOW transaction_isolation", &[]).await?;
+                Ok(row.get::<String>(0)?)
+            });
+            Ok(is.await?)
+        });
+        let d = d.open().await.unwrap();
+        let is = d.call::<_, String>("w", "called", &()).await;
+        assert_eq!(is.unwrap(), "serializable");
+        d.start("w", "started", &()).await.unwrap();
+        let is = d.call::<_, String>("w", "started", &()).await;
+        assert_eq!(is.unwrap(), "serializable");
+    });
+}
+
 /// A finished workflow is answered from the journal at once: also if its
 /// first step takes long, or writes what cannot be written twice.
 #[test]
