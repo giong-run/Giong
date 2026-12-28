@@ -297,7 +297,12 @@ impl TestCluster {
     /// reads an older message in which that one is still a replica
     /// (`clusterDelNodeSlots`), and gives them back at the next one.
     async fn owner_if_any(&self, slot: u16) -> Option<u16> {
-        let c = connect(self.nodes[0].port).await;
+        self.owner_seen_by(self.nodes[0].port, slot).await
+    }
+
+    /// The same as the node at `port` sees it.
+    async fn owner_seen_by(&self, port: u16, slot: u16) -> Option<u16> {
+        let c = connect(port).await;
         let slots: Vec<(i64, i64, u16)> = c
             .query(&cmd("CLUSTER").arg("SLOTS"))
             .await
@@ -1214,11 +1219,15 @@ fn follows_a_failover() {
         // busy machine can put seconds after the slot has moved, and a
         // replica that never had a link to its primary does not stand for
         // election (`cluster-replica-validity-factor`): the cluster would
-        // stay down for good.
+        // stay down for good. Nor does one that has just taken the slots
+        // from its primary (see `owner_if_any`) and never hears of them
+        // again (#1314).
         let old = connect(old_primary).await;
+        let slot = slot_of(&admin, &k).await;
         wait_until("the old primary to follow the new one", || async {
             let info: Result<String, _> = old.query(&cmd("INFO").arg("replication")).await;
             info.is_ok_and(|i| i.contains("role:slave") && i.contains("master_link_status:up"))
+                && tc.owner_seen_by(old_primary, slot).await == Some(replica.port)
         })
         .await;
         drop(old);
