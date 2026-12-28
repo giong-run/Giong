@@ -1271,6 +1271,51 @@ fn a_resumed_client_sends_its_first_stream_in_early_data() {
         .unwrap();
 }
 
+/// The task that opens a connection may do it for one that waits. That one's
+/// request has room in the datagram that opens the connection, which is filled
+/// up to 1,200 bytes (RFC 9000, section 14.1).
+#[test]
+fn who_waits_for_an_early_connection_sends_in_its_first_datagram() {
+    giong::Builder::new()
+        .block_on(async {
+            let (tls, ca) = server_tls();
+            let (addr, _) = early_server(tls, true);
+            let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let cfg = ClientConfig::new(client_tls(ca)).unwrap().early_data(true);
+            // For the ticket.
+            let conn = client.connect_early(addr, "localhost", &cfg).await.unwrap();
+            assert_eq!(echo_on(&conn, b"one").await.unwrap(), b"eno");
+            drop(conn);
+
+            // Never answers.
+            let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let to = silent.local_addr().unwrap();
+            let (opened, waits) = giong::sync::oneshot::channel();
+            let sends = giong::spawn(async move {
+                let conn: giong_quic::Connection = waits.await.unwrap();
+                let (mut send, recv) = conn.open_bi().await.unwrap();
+                assert!(recv.is_early());
+                send.write_all(b"early").await.unwrap();
+                send.finish().unwrap();
+                // Turns enough for a first datagram and a second one.
+                for _ in 0..100 {
+                    giong::yield_now().await;
+                }
+                conn.stats()
+            });
+            drop(giong::spawn(async move {
+                let conn = client.connect_early(to, "localhost", &cfg).await;
+                assert!(opened.send(conn.unwrap()).is_ok());
+            }));
+            let stats = sends.await.unwrap();
+            // A small one would be the stream alone. (After a second without an
+            // answer the client sends the whole again.)
+            assert!(stats.sent_datagrams > 0);
+            assert_eq!(stats.sent_bytes, 1200 * stats.sent_datagrams, "{stats:?}");
+        })
+        .unwrap();
+}
+
 #[test]
 fn early_data_the_server_refuses_fails_its_streams_and_not_the_connection() {
     giong::Builder::new()

@@ -324,6 +324,8 @@ struct State {
     accept_wakers: Waiters,
     driver_waker: Option<Waker>,
     wake: bool,
+    /// The application was given a connection that has sent nothing yet.
+    opens: bool,
     /// When the driver has its next turn if nothing wakes it.
     comes: Option<Instant>,
     /// The `Endpoint` handle is gone: no new connections.
@@ -938,6 +940,14 @@ async fn drive((sh, sock, route): Bound<Shared>) {
     };
     let mut alarm = giong::time::Alarm::new();
     loop {
+        // Those woken for a connection with early data have a turn before the
+        // datagram that opens it is made, which has room for a request.
+        let opens = sh.st.borrow().opens;
+        if opens {
+            giong::yield_now().await;
+            // Also for one that was opened just now: its turn is this one.
+            sh.st.borrow_mut().opens = false;
+        }
         let now = Instant::now();
         let late = std::mem::take(&mut sh.st.borrow_mut().late);
         for mut d in late {
@@ -1238,6 +1248,7 @@ fn on(sock: Rc<UdpSocket>, at: SocketAddr, server: Option<Rc<ServerConfig>>) -> 
             driver_waker: None,
             comes: None,
             wake: false,
+            opens: false,
             closed: false,
             broken: false,
             abandoned: false,
@@ -1447,6 +1458,7 @@ impl Shared {
             st.put(h, conn);
             st.mark(h);
             if early {
+                st.opens = true;
                 return Ok(h);
             }
             h
