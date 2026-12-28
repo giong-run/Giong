@@ -34,7 +34,7 @@ CRATES = {
                "`fs::File` with `read_at` and `write_at`, `fs::read`, `read_dir`, `rename`",
                "`net::lookup_host` without blocking; `sync`: channels, `Mutex`, `RwLock`, `Semaphore`, `Notify`",
                "`spawn_on`, `spawn_balanced` and `bind_balanced` to spread new work",
-               "`metrics::Registry` for Prometheus; opt-in `hang_guard` and `memory_limit`"],
+               "`metrics::Registry` for Prometheus; opt-in `hang_guard`, `wait_guard` and `memory_limit`"],
         fact="one dependency on any system: `libc`, or `windows-sys` on Windows"),
     "giong-http": dict(
         layer="protocols", what="HTTP/1.1, 2 and 3, WebSocket, client",
@@ -137,12 +137,14 @@ CRATES = {
                "TLS; Redis 6 or newer (RESP3)"],
         fact="half of redis-rs's client CPU per `GET`: 0.80 µs against 1.59"),
     "giong-web": dict(
-        layer="framework", what="router, middleware, JSON, JWT",
-        short="Router, middleware and JSON on giong-http; errors as coded problem+json.",
-        lede="A router, middleware and JSON on giong-http. Handlers are plain `async fn`s; every "
+        layer="framework", what="router, JSON, forms, middleware",
+        short="Router, middleware, JSON and forms on giong-http; errors as coded problem+json.",
+        lede="A router, middleware, JSON and HTML forms on giong-http. Handlers are plain `async fn`s; every "
              "error is a coded problem+json answer.",
         items=["`Router::new().get(\"/users/{id}\", user).nest(\"/api\", api).build(state)`",
                "`req.param::<u64>(\"id\")?`, `req.query::<T>()?`, `req.json::<T>()?`",
+               "`req.form::<Login>()?` for an HTML form, a checkbox as a `bool`; "
+               "`Response::redirect(303, \"/\").cookie(SetCookie::new(\"session\", id))`",
                "`RequestId`, `Logger` (JSON lines), `Cors`, `Compression` (gzip), `Timeout`, `Metrics`, `RateLimit`",
                "`Jwt` (feature `jwt`), OpenTelemetry traces with `Otlp` (feature `otlp`), `Req::multipart`",
                "404, 405 with `Allow`, `OPTIONS` and `HEAD` answered for you; `App::handle` tests "
@@ -156,8 +158,8 @@ CRATES = {
         items=["`let _mcp = giong_mcp::start_from_env(&handle);`, on when `GIONG_MCP` is set",
                "Tools: `overview`, `workers`, `tasks`, `sources`, `profile`, `slow_requests`; `routes` with "
                "feature `web`",
-               "A worker stuck in one poll is reported with the line that spawned the task; the hang "
-               "guard's reports and the memory limit's stage in `overview`",
+               "A worker stuck in one poll is reported with the line that spawned the task; the hang and "
+               "wait guards' reports and the memory limit's stage in `overview`",
                "Loopback or a Unix socket only; `Host` and `Origin` checked; a token required on TCP"],
         fact="about 9 instructions per task poll"),
     "giong-mcp-server": dict(
@@ -179,6 +181,10 @@ CRATES = {
              "that swaps builds without refusing a request, checks and fixes in JSON, and an MCP server.",
         items=["`giong new`, `giong dev --background`, `giong check --json`, `giong test`",
                "`giong dev wait --json` returns when the code as saved serves, or with the error",
+               "`giong add postgres`, `mysql` or `redis`: the crate, the setting and a first module, with the lines "
+               "for your code printed and none of it edited",
+               "A build sandbox on Linux 5.19 or newer, on in new projects: build scripts and macros get no "
+               "network and see no home directory",
                "Every finding has a `GIONG-E50xx` code, its place in the source, the cause and the fix",
                "Loopback only, a token for the dashboard, secrets kept out of recordings, MCP read-only"],
         fact="0 failed requests over 100 restarts"),
@@ -294,12 +300,56 @@ START = dict(
         ("cmd", "giong test"),
         ("out", "default driver: 3 passed, 0 failed, 0 ignored"),
         ("out", "epoll driver: 3 passed, 0 failed, 0 ignored"),
+        ("gap", ""),
+        ("cmd", "giong add redis"),
+        ("out", "Added Redis to api:"),
+        ("out", "  changed     Cargo.toml  (+ giong-redis)"),
+        ("out", "  changed     .env.example  (+ REDIS_URL)"),
+        ("out", "  created     src/counters.rs"),
+        ("out", "Your code is not edited. These lines connect it: ..."),
     ],
     notes=[
-        "**Saved code serves in 0.6 s** (median, Linux), of which `giong dev` adds 47 ms to cargo's build.",
+        "**Saved code serves in 0.75 s** (median, Linux), 0.19 s of it because a new project builds in a sandbox. All "
+        "but 22 ms is the build.",
         "**Requests keep being answered** while a new build takes over, on Linux and macOS. A save that does "
         "not compile stops the service until the next good one, so old code never answers.",
+        "**Redis when you need it**, or PostgreSQL or MySQL in a project without a database: `giong add` brings in the "
+        "crate, the setting and a first module, and prints the lines that connect them.",
         "**One command to ship**: `giong image` writes a container image without Docker.",
+    ],
+)
+
+# The home page's band on the build sandbox. The terminal is `giong check` of a new project
+# with a vendored crate made up for it, whose build.rs opens ~/.ssh/id_ed25519 and connects
+# to an address; the fix and the link of GIONG-E5089 are shortened. The incident is the Rust
+# project's own account of it.
+BUILDS = dict(
+    h2="A build script cannot read your keys",
+    lede=("Before your code runs once, a build runs programs that strangers wrote: build scripts and macros. In August "
+          "2026 [a hijacked release of arrayref](https://blog.rust-lang.org/2026/08/20/supply-chain-attack-on-arrayref/) "
+          "brought in one that downloaded a malicious payload. On Linux, `giong` builds a new project in a sandbox, and "
+          "names the crate that asks for more than a build needs."),
+    term=[
+        ("cmd", "giong check --no-sandbox"),
+        ("out", "No problems found (cargo clippy, cargo fmt, giong's checks)."),
+        ("gap", ""),
+        ("cmd", "giong check"),
+        ("err", "error GIONG-E5089: the build script of tinyfont 0.3.10 asked for what no build needs, and the sandbox refused it"),
+        ("out", "  refused: looking for ~/.ssh/id_ed25519"),
+        ("out", "  refused: connecting to 203.0.113.7:80"),
+        ("ok", "Fix: do not build this crate outside the sandbox before you have read its source; go back to a version "
+               "you trust or remove it, and report it to its registry"),
+    ],
+    caption="a crate made up for this page, tinyfont, that wants a key",
+    points=[
+        ("On in every new project", "`giong new` switches it on where it works: Linux 5.19 or newer, on x86-64 and arm64, "
+                                    "with no root and no container. A project you already have switches it on with one "
+                                    "line in its `Cargo.toml`."),
+        ("What it costs", "On a clean build nothing one can measure: 1.01 times the CPU time of the same build outside, "
+                          "between 0.98 and 1.04 in six rounds. A save under `giong dev` takes 0.19 s longer to serve."),
+        ("What it does not stop", "The finished program and your tests run as you, with whatever a crate put in them. "
+                                  "`cargo build` and your editor do not go through `giong`. macOS and Windows have no "
+                                  "sandbox yet."),
     ],
 )
 
@@ -360,12 +410,14 @@ AGENTS = dict(
            "attached to). See https://github.com/giong-run/Giong/blob/v{version}/docs/errors/E0102.md"),
 )
 
-# {fuzz} is filled in: the number of fuzz targets in the repository.
+# {tests} and {fuzz} are filled in: the test functions of the crates, to the hundred, and the
+# fuzz targets of the repository.
 CHECKED = [
-    "More than 3,900 tests, on every io_uring setup, on epoll, on macOS and on Windows",
+    "More than {tests} tests, on every io_uring setup, on epoll, on macOS and on Windows",
     "Six real kernels from Linux 5.15 to 6.18, Docker's default profile, gVisor, musl and arm64, before a change lands",
     "ThreadSanitizer, AddressSanitizer, Miri and `loom`; proofs with Kani and Verus of the parts a test cannot settle",
-    "{fuzz} fuzz targets, ten minutes each, every night, and a two-hour soak",
+    "{fuzz} fuzz targets, ten minutes each, every night, and soaks: two hours each of the runtime and of TLS, an hour "
+    "of HTTP/3 on each QUIC engine",
     "Every case of `h2spec` and `h3spec`, and every binary case of Google's protobuf conformance suite; Autobahn, by hand",
     "[A test for every attack](https://github.com/giong-run/Giong/blob/main/docs/ATTACKS.md) published against HTTP, "
     "QUIC, TLS and DNS since 2023 that applies, with a bound on memory and CPU",
@@ -374,7 +426,7 @@ NOT_YET = [
     "**One production user** so far: its author's own service",
     "**No independent audit.** Every crate has been reviewed, its own cryptography included, but by the project's AI agents",
     "**No bare-metal run of a 1.6 release.** The newest is of 1.5, on two 8-core machines",
-    "**macOS and Windows** run every crate and are tested on every change, but are not tuned: Linux is where giong is fast",
+    "**macOS and Windows** run every crate and are tested on every change, but are tuned less than Linux, where giong is fast",
 ]
 
 # ---------------------------------------------------------------- head to head
@@ -395,6 +447,8 @@ SCOREBOARD = dict(
          1658.9, 346.5, "1.66M", "347k", "4.8×", "requests/s, 27-byte answers, bare metal", "bench/h2.sh"),
         ("PostgreSQL", "giong-postgres", "tokio-postgres, deadpool",
          390.6, 125.1, "390.6k", "125.1k", "3.1×", "statements/s, one row by key", "bench/postgres.sh"),
+        ("Uploads", "giong-web", "axum",
+         13.9, 5.8, "13.9k", "5.8k", "2.4×", "900 KB bodies/s, read whole", "bench/results/request-bodies/README.md"),
         ("MySQL", "giong-mysql", "mysql_async",
          185.8, 117.0, "185.8k", "117.0k", "1.6×", "statements/s, one row by key", "bench/mysql.sh"),
         ("gRPC", "giong-grpc", "tonic",
@@ -419,15 +473,19 @@ SCOREBOARD = dict(
         "statements/s) unless `Config::gather_answers` is on.",
         "**A hand-written loop.** On one bare-metal core giong-http serves 488k requests/s; the same answer "
         "written straight onto Tokio's sockets, with no HTTP library, serves 518k.",
+        "**Streamed bodies.** An upload the handler reads piece by piece is up to 17% slower than with axum, and an "
+        "answer streamed over HTTP/1.1 3% to 22% slower in a Linux VM, 38% to 51% on a Mac without TLS. To a distant server, a "
+        "900 KB upload over HTTP/2 takes one round trip more. Over HTTP/1.1 giong-http's client fetches 900 KB 11% slower "
+        "than reqwest, and posts it over TLS 8% slower.",
         "**WebSocket.** Bun holds an idle one in 0.99 KB against giong's 1.25, and sends bursts to a "
         "thousand subscribers at almost twice the rate.",
         "**QUIC.** On one bare-metal core quinn moves 14.8 Gbit/s in bulk and a test server on giong's sockets 10.5, "
         "and quinn answers 680k small requests/s against 498k. giong-quic's own raw streams have been measured only "
         "in a VM: level on small requests, and in bulk, both sending with `write_chunk`, 5% behind quinn over one "
-        "connection and 14% ahead over four (with `write_all` on both sides 24% behind and 8% ahead).",
+        "connection and 12% to 14% ahead over four (with `write_all` on both sides 24% behind, and 3% to 8% ahead).",
     ],
     foot=("In the HTTP/2 and HTTPS rows axum has a router and serialises with serde, and giong-http returns a "
-          "fixed string; the routing row compares like with like. On 8 KB answers HTTP/2 is 2.4 times axum and "
+          "fixed string; the upload and routing rows compare like with like. On 8 KB answers HTTP/2 is 2.4 times axum and "
           "HTTP/3 level with quinn. deadpool gives every statement a connection of its own; giong-postgres sends "
           "the statements of 64 tasks over 3. "
           "One core per side on a 4-vCPU cloud VM, or on an 8-core AMD EPYC 4345P where a row says bare "
@@ -445,11 +503,12 @@ DEVKIT_BENCH = dict(
     lede="What `giong dev` and a project from `giong new` cost and save.",
     tables=[
         dict(title="From a save to the new code",
-             note=("A project straight from `giong new`, 21 saves on a loaded 4-vCPU VM with Linux 6.18. "
-                   "`giong dev` itself adds 47 ms to cargo's build. macOS tells it of a save too (not measured "
-                   "here); on Windows it looks for changes every 50 to 250 ms."),
-             head=["Median", "Fastest", "Slowest"],
-             rows=[["608 ms", "385 ms", "1,261 ms"]],
+             note=("A project straight from `giong new`, 21 saves each way on a quiet 4-vCPU VM with Linux 6.18, "
+                   "with giong 1.6.41. All but 22 ms of a save is the build. macOS tells `giong dev` of a save too (not "
+                   "measured here); on Windows it looks for changes every 50 to 250 ms."),
+             head=["", "Median", "Fastest", "Slowest"],
+             rows=[["In the build sandbox, as a new project is", "750 ms", "661 ms", "860 ms"],
+                   ["Outside it", "560 ms", "488 ms", "968 ms"]],
              src="bench/results/dev-loop/README.md"),
         dict(title="Restarts under load",
              note=("`giong dev` saved 100 times while 16 clients kept opening new connections; Linux 6.18 "
@@ -538,6 +597,38 @@ fn main() -> std::io::Result<()> {
             let listener = TcpListener::bind("0.0.0.0:8080").expect("bind");
             Server::new().serve(listener, app).await;
         })
+}'''),
+    dict(
+        tab="Login form", crate="giong-web", file="src/login.rs",
+        foot="`open_session` is your own lookup. A cookie is `HttpOnly`, `Secure` and `SameSite=Lax` unless you say "
+             "otherwise.",
+        src='''use std::time::Duration;
+use giong_web::{Error, Req, Response, SetCookie};
+
+#[derive(serde::Deserialize)]
+struct Login {
+    user: String,
+    password: String,
+    #[serde(default)]
+    remember: bool,                  // a checkbox
+}
+
+async fn login(req: Req) -> Result<Response, Error> {
+    let form: Login = req.form()?;   // a missing field is a 422 that names it
+    let session = open_session(&form.user, &form.password)
+        .ok_or_else(|| Error::unauthorized("bad_login", "unknown user or wrong password"))?;
+    let mut cookie = SetCookie::new("session", session);
+    if form.remember {
+        cookie = cookie.max_age(Duration::from_secs(30 * 24 * 3600));
+    }
+    Ok(Response::redirect(303, "/").cookie(cookie))
+}
+
+async fn home(req: Req) -> Result<Response, Error> {
+    match req.cookie("session") {
+        Some(_) => Ok(Response::text("welcome back")),
+        None => Ok(Response::redirect(303, "/login")),
+    }
 }'''),
     dict(
         tab="HTTP server", crate="giong-http", file="src/main.rs",
@@ -748,6 +839,11 @@ CAVEATS = [
     "and HTTP/3 numbers, one with the load generator on its other cores for HTTPS and HTTP/2. The CPU figures "
     "under 5,000 connections are from an earlier rental, before 1.0. No 1.6 release has been measured there. "
     "**Not measured:** disks; the file benchmark reads cached data only.",
+    "**macOS and Windows** are not in these charts. On an M4 Mac small requests are level with Tokio or ahead with one "
+    "worker, and about 5% behind on raw TCP with four on a full machine; large answers streamed over plain HTTP/1.1 are 38% to 51% "
+    "behind axum. On Windows Server 2025, in a VM with one CPU for the server, it answers "
+    "more small requests than Tokio from 16 connections on, and fewer with one. Both are in "
+    "[the benchmark tables](https://giong.run/docs/benchmark-tables/).",
     "**8 KB responses:** giong and Monoio serve 63k to 64k requests/s, giong-http 58k, and raw Tokio, epoll "
     "and Glommio 35k to 37k. Most of that gap comes from the virtual machine: on bare metal it was 5% to 10%, and giong-http was level with raw Tokio and epoll.",
     "**`/compute` is about the same for every Rust server**, as it should be: the time goes into the function, "
@@ -791,9 +887,9 @@ REQS = [
     ("Linux", "**Production.** io_uring on kernel 6.0 or newer, 6.1+ recommended; developed and tested on "
               "6.18. Elsewhere giong runs on its epoll driver, tested down to 5.15."),
     ("macOS", "**Development.** A kqueue driver, tested on macOS 15 and 26 on Apple Silicon. Every "
-              "crate; correct, not tuned."),
+              "crate; correct, tuned less than Linux."),
     ("Windows", "**Services that have to run there.** I/O completion ports, tested on Windows Server "
-                "2022 and 2025. Every crate; correct, not tuned."),
+                "2022 and 2025. Every crate; correct, tuned less than Linux."),
     ("Rust", "1.80 or newer. 1.85 for giong-quic and giong-http's `http3`, 1.89 for the SQLite project of "
              "`giong new` and giong-gateway's `jobs`, 1.100 for the `allocator-api` feature."),
     ("Docker", "Docker's default seccomp profile blocks io_uring, so giong runs on epoll there by "
@@ -833,14 +929,17 @@ SERVICE = ("rest-api", "A whole service on `giong-web`: users kept in PostgreSQL
 
 LIMITS = [
     ("Tuned for Linux", "io_uring on 6.0 or newer, epoll elsewhere; on epoll giong is as fast as other "
-                        "epoll runtimes, not faster. macOS and Windows run every crate, correct but not tuned."),
+                        "epoll runtimes, not faster. macOS and Windows run every crate, correct but tuned less "
+                        "than Linux."),
     ("Not Tokio's ecosystem", "Crates that need the Tokio runtime (sqlx, reqwest, tonic's transport) "
                               "do not run on giong. Crates generic over a Tokio or futures-io stream "
                               "(h2, tokio-rustls) run through `giong-compat`, at the cost of a copy."),
     ("TLS certificates", "Certificates are not reloaded for you. Kernel TLS is off by default: it "
                          "pays off for large files, not for data in memory."),
     ("Running tasks stay put", "New work can go to the least busy worker (`spawn_balanced`, "
-                               "`bind_balanced`), but a task never moves once it has started."),
+                               "`bind_balanced`), but a task never moves once it has started. With "
+                               "`Server::spread_connections` (opt-in) a worker of giong-http that has too much of the load "
+                               "closes some of its connections, so that clients open new ones."),
     ("Some gaps", "Names come from `/etc/hosts` and DNS, not mDNS or LDAP. Also missing: "
                   "multicast, file locks."),
     ("Memory limit", "`Builder::memory_limit` (opt-in) reads the cgroup every millisecond near the limit: "
@@ -864,8 +963,8 @@ FAQ = [
      "limits on this page."),
     ("Does it run on macOS or Windows?",
      "Yes, every crate. macOS has a kqueue driver, tested on macOS 15 and 26 on Apple Silicon; Windows "
-     "uses I/O completion ports, tested on Windows Server 2022 and 2025. Both are correct but not "
-     "tuned: Linux is where giong is fast."),
+     "uses I/O completion ports, tested on Windows Server 2022 and 2025. Both are correct and "
+     "tuned less than Linux, where giong is fast."),
     ("Which Linux kernel do I need?",
      "For io_uring, 6.0 or newer, 6.1 or newer recommended. giong tries three ring setups in order: "
      "`DEFER_TASKRUN` (6.1+), `COOP_TASKRUN` (6.0), then no flags. On an older kernel, or where "
@@ -983,6 +1082,9 @@ Local development is one runner per project, like `npm run dev`:
   compiler's text) and the last panics and `5xx` (`recent_errors`, with route and cause);
   `giong dev logs` the service's output (`--follow` to keep reading); `giong dev stop` at the end.
 - Never `cargo run`, `cargo build --release`, Docker or a second terminal for the service.
+- `GIONG-E5089`: a dependency's build script or macro asked for something the build sandbox
+  refuses, such as the network or a file in the home directory. The sandbox is on in new projects
+  on Linux 5.19 or newer. Read that crate's source before you build it with `--no-sandbox`.
 - Run `giong check --json` before calling a change done."""
 CLI_TASKS = [
     ("Start a project", "giong new api --template web", "new"),

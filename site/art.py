@@ -397,6 +397,46 @@ def request():
                "request")
 
 
+# ------------------------------------------------------------------ the build sandbox
+def sandbox():
+    """What a build script reaches from inside the sandbox: four walls and one door."""
+    b = []
+    wall, top, step = 176, 26, 44
+    rows = [("the network", "nothing sent or fetched", False),
+            ("your home directory", "~/.ssh, browser logins", False),
+            (".env and tokens", "files and variables", False),
+            ("other crates' output", "cannot be written", False),
+            ("its own output", "what a build is for", True)]
+    bottom = top + step * len(rows)
+    b.append(text(0, 12, "the sandbox", "te tb"))
+    b.append(text(wall + 22, 12, "your machine", "t3 tb"))
+    b.append(rect(0, top, wall, bottom - top, "wall", 8))
+    mid = (top + bottom) / 2
+    b.append(rect(12, top + 12, 88, bottom - top - 24, "box", 6))
+    b.append(line(24, mid, 88, mid, "faint"))
+    b.append(text(24, mid - 48, "build.rs", "t1 tb"))
+    b.append(text(24, mid - 32, "of a crate", "t3 ts"))
+    b.append(text(24, mid + 38, "macros", "t1 tb"))
+    b.append(text(24, mid + 54, "in rustc", "t3 ts"))
+    for n, (what, sub, allowed) in enumerate(rows):
+        y = top + step * n + step / 2
+        if allowed:
+            b.append(rect(wall - 3, y - 13, 6, 26, "door"))
+            b.append(arrow(101, y, wall + 16, y, "em", 6))
+        else:
+            b.append(line(103, y, wall - 8, y, "probe"))
+            b.append(f'<g class="stop" transform="translate({wall} {_a(y)})"><circle r="6"/>'
+                     f'<line x1="-2.6" y1="-2.6" x2="2.6" y2="2.6"/><line x1="2.6" y1="-2.6" x2="-2.6" y2="2.6"/></g>')
+            b.append(f'<circle cx="104" cy="{_a(y)}" r="3" class="tok anim knock"{d(n * 0.9)}/>')
+        b.append(text(wall + 22, y - 2, what, "te tb" if allowed else "t2"))
+        b.append(text(wall + 22, y + 12, sub, "t3 ts"))
+    return svg(bottom + 4, "".join(b),
+               "Build scripts and macros run inside the sandbox. The network, your home directory, .env "
+               "files and tokens, and the output of other crates are refused; only their own output is "
+               "open to them.",
+               "sandbox")
+
+
 # ------------------------------------------------------------------ how the numbers are measured
 def bench_setup():
     b = []

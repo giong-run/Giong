@@ -343,6 +343,8 @@ pre.code.sm { padding: 0.9rem 1.1rem; font-size: 0.8125rem; line-height: 1.6; }
 /* ================================================================ agents */
 .duo { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(1rem, 2vw, 1.75rem); }
 .duo > * { min-width: 0; }
+.duo > .ill-wrap { display: grid; place-items: center; padding: clamp(1.25rem, 3vw, 2.25rem); border: 1px solid var(--rule); }
+.duo > .ill-wrap .ill { max-width: 29rem; }
 .rows { margin-top: clamp(2rem, 4vw, 3.5rem); display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 clamp(1.25rem, 3vw, 2.5rem); }
 .rows li { padding-block: 1.1rem 1.6rem; border-top: 1px solid var(--rule-2); display: grid; gap: 0.4rem; align-content: start; }
 .rows p { color: var(--fg-2); font-size: 0.9688rem; line-height: 1.58; }
@@ -770,6 +772,11 @@ thead th { border-bottom: 1px solid var(--rule-2); font-weight: 600; }
 .ill .link-em { fill: none; stroke: var(--ember); stroke-width: 1.5; }
 .ill .x-mark line { stroke: var(--fg-3); stroke-width: 2; stroke-linecap: round; }
 .ill .tok { fill: var(--ember); opacity: 0; }
+.ill .probe { stroke: var(--fg-3); stroke-width: 1.4; stroke-dasharray: 3 4; }
+.ill .stop circle { fill: var(--page); stroke: var(--fg-2); stroke-width: 1.4; }
+.ill .stop line { stroke: var(--fg-2); stroke-width: 1.6; stroke-linecap: round; }
+.ill .door { fill: var(--page); }
+.ill .wall { fill: color-mix(in srgb, var(--ember) 7%, var(--page)); stroke: var(--ember); stroke-width: 1.5; }
 .ill .tok-buf { fill: var(--ember); }
 .ill .r-on { fill: var(--ember); }
 .ill .r-bar { fill: var(--bar); }
@@ -787,6 +794,7 @@ thead th { border-bottom: 1px solid var(--rule-2); font-weight: 600; }
 .ill .travel { animation: ill-travel 6s ease-in-out infinite; }
 .ill .walk { animation: ill-walk 7s ease-in-out infinite; }
 .ill .hop { animation: ill-hop 2.6s linear infinite; }
+.ill .knock { animation: ill-knock 3.6s ease-out var(--d, 0s) infinite; }
 @keyframes ill-drop { 0% { transform: translateY(-4px); opacity: 0; } 15% { opacity: 1; } 70% { transform: translateY(24px); opacity: 1; } 85%, 100% { transform: translateY(24px); opacity: 0; } }
 @keyframes ill-spin { to { transform: rotate(360deg); } }
 @keyframes ill-flash { 0%, 100% { opacity: 0.35; } 6%, 14% { opacity: 1; } 24% { opacity: 0.35; } }
@@ -794,6 +802,7 @@ thead th { border-bottom: 1px solid var(--rule-2); font-weight: 600; }
 @keyframes ill-fill-out { 0%, 54% { fill: var(--seg-off); } 56%, 92% { fill: var(--ember); } 96%, 100% { fill: var(--seg-off); } }
 @keyframes ill-pulse { 0%, 38% { opacity: 0.25; } 42%, 50% { opacity: 1; } 56%, 100% { opacity: 0.25; } }
 @keyframes ill-pulse-late { 0%, 46% { opacity: 0.25; } 50%, 58% { opacity: 1; } 64%, 100% { opacity: 0.25; } }
+@keyframes ill-knock { 0% { transform: none; opacity: 0; } 6% { opacity: 1; } 30% { transform: translateX(62px); opacity: 1; } 42%, 100% { transform: translateX(44px); opacity: 0; } }
 @keyframes ill-take { 0%, 100% { opacity: 0.15; } 10%, 30% { opacity: 1; } 42% { opacity: 0.15; } }
 .ill-wrap { position: relative; }
 .ill-stop { position: absolute; right: 0; bottom: 0; min-height: 2rem; padding: 0.35rem 0.6rem; border: 0; background: none; color: inherit; opacity: 0.75; font: 600 0.8125rem/1 var(--sans); cursor: pointer; }

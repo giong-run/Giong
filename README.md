@@ -46,7 +46,8 @@ giong dev stop
 ```
 
 It needs [Rust](https://rustup.rs) 1.89 or newer and nothing else: no database and no container to
-start. `giong image` then builds a container image without Docker, and `--push` sends it to a
+start. `giong add redis` puts Redis into the project later, or PostgreSQL or MySQL into one without
+a database. `giong image` builds a container image without Docker, and `--push` sends it to a
 registry. Every other command is in [giong-cli](giong-cli/README.md).
 
 Without the command, giong is a library like any other:
@@ -105,6 +106,12 @@ src/users.rs:145:5: warning GIONG-E5006: std::thread::sleep blocks the worker in
   never runs on a worker
 ```
 
+**A build script cannot read your keys.** A build runs programs that strangers wrote: the build
+script of every dependency, and every macro. On Linux 5.19 or newer, `giong` builds a new project in
+[a sandbox](giong-cli/README.md#the-build-sandbox) where they have no network and see neither your
+home directory nor your `.env`, and it names the crate that tries. A project you already have
+switches it on with one line. It stops what happens at build time, not what the finished program does.
+
 **The service answers questions.** [giong-mcp](giong-mcp/README.md) lets a coding agent look
 inside a running service: which task blocks a worker and the line that spawned it, which tasks
 leak, how full the pools are, where a slow route spends its time.
@@ -153,6 +160,7 @@ Against the Tokio crate that each giong crate replaces, one core per side:
 | **File reads**, 4 KiB reads/s, cached | 1.21M (giong::fs) | 158k (Tokio, spawn_blocking) | **7.7×**, [bench/fs.sh](bench/fs.sh) |
 | **HTTP/2 over TLS**, requests/s, 27-byte answers, bare metal | 1.66M (giong-http) | 347k (axum) | **4.8×**, [bench/h2.sh](bench/h2.sh) |
 | **PostgreSQL**, statements/s, one row by key | 390.6k (giong-postgres) | 125.1k (tokio-postgres, deadpool) | **3.1×**, [bench/postgres.sh](bench/postgres.sh) |
+| **Uploads**, 900 KB bodies/s, read whole | 13.9k (giong-web) | 5.8k (axum) | **2.4×**, [raw results](bench/results/request-bodies/README.md) |
 | **MySQL**, statements/s, one row by key | 185.8k (giong-mysql) | 117.0k (mysql_async) | **1.6×**, [bench/mysql.sh](bench/mysql.sh) |
 | **gRPC**, 100-byte unary calls/s, tonic's client | 259.0k (giong-grpc) | 172.8k (tonic) | **1.5×**, [bench/grpc.sh](bench/grpc.sh) |
 | **HTTPS**, requests/s, 27-byte answers, bare metal | 393.2k (giong-http + giong-tls) | 304.2k (axum + rustls) | **1.3×**, [bench/tls.sh](bench/tls.sh) |
@@ -165,9 +173,9 @@ Against the Tokio crate that each giong crate replaces, one core per side:
 </details>
 
 In the HTTP/2 and HTTPS rows axum has a router and serialises with serde, and giong-http returns a
-fixed string; the routing row compares like with like. On 8 KB answers HTTP/2 is 2.4 times axum and
-HTTP/3 level with quinn. deadpool gives every statement a connection of its own; giong-postgres
-sends the statements of 64 tasks over 3.
+fixed string; the upload and routing rows compare like with like. On 8 KB answers HTTP/2 is 2.4
+times axum and HTTP/3 level with quinn. deadpool gives every statement a connection of its own;
+giong-postgres sends the statements of 64 tasks over 3.
 
 **Where giong loses:**
 
@@ -181,6 +189,10 @@ sends the statements of 64 tasks over 3.
   `Config::gather_answers` is on.
 - An HTTP answer written by hand straight onto Tokio's sockets beats giong-http, 518k requests/s
   against 488k on one bare-metal core.
+- Bodies sent in pieces over HTTP/1.1 are slower than with axum: on Linux
+  [answers](bench/results/downloads/README.md) by 3 to 22% and
+  [uploads](bench/results/request-bodies/README.md) by up to 17%. Over HTTP/1.1 giong-http's client
+  gets answers of 900 KB 11% slower than reqwest.
 - Bun holds an idle WebSocket in less memory (0.99 KB against 1.25) and broadcasts bursts about
   twice as fast.
 - Quinn is faster over QUIC on one bare-metal core: 14.8 Gbit/s against 10.5 in bulk, and 680k small
@@ -199,7 +211,7 @@ Eighteen crates, released together under one version number:
 | Crate | What it gives you | Instead of |
 |---|---|---|
 | [`giong`](docs/API.md) | The runtime: tasks, TCP, UDP, Unix sockets, files, timers, DNS, locks, channels, processes, signals | tokio |
-| [`giong-web`](giong-web/README.md) | Router, middleware, JSON, uploads, JWT, rate limits, metrics, traces | axum, tower-http |
+| [`giong-web`](giong-web/README.md) | Router, middleware, JSON, forms, uploads, JWT, rate limits, metrics, traces | axum, tower-http |
 | [`giong-http`](giong-http/README.md) | HTTP/1.1, HTTP/2 and HTTP/3, server and client, and WebSocket | hyper, reqwest, h3 |
 | [`giong-tls`](giong-tls/README.md) | TLS 1.2 and 1.3, post-quantum by default, no OpenSSL | tokio-rustls |
 | [`giong-grpc`](giong-grpc/README.md), [`giong-grpc-build`](giong-grpc-build/README.md) | gRPC servers and clients, generated without `protoc` | tonic |
@@ -262,8 +274,9 @@ claude mcp add --transport http giong http://127.0.0.1:7777/mcp \
 | Tested on | six kernels from 5.15 to 6.18, x86-64 and arm64 | macOS 15 and 26, Apple Silicon | Windows Server 2022 and 2025 |
 | Use it for | production | developing on a Mac | services that have to run there |
 
-Every crate runs on all three. Linux is where giong is tuned and measured most. On an M4 Mac it is
-level with Tokio or ahead with one worker, and about 5% behind with four on a full machine
+Every crate runs on all three. Linux is where giong is tuned and measured most. On an M4 Mac
+small requests are level with Tokio or ahead with one worker and about 5% behind on raw TCP with four
+on a full machine, and large answers streamed without TLS are 38 to 51% behind axum
 ([numbers](docs/BENCHMARKS.md#macos)); the first numbers for Windows come from shared virtual
 machines ([numbers](docs/BENCHMARKS.md#windows)). Some features are Linux only
 ([the differences](docs/design/portability.md)).
@@ -278,7 +291,7 @@ project of `giong new` and giong-gateway's `jobs` 1.89, and the `allocator-api` 
 ## Is it ready?
 
 The API has been frozen since 1.0, and [every change is tested](docs/TESTING.md) with more than
-3,900 tests on both Linux drivers, macOS and Windows, with sanitizers, model checkers, proofs, more
+5,700 tests on both Linux drivers, macOS and Windows, with sanitizers, model checkers, proofs, more
 than 80 fuzz targets and nightly soaks. It is also young: one service runs on it in production so
 far, its author's, and nobody outside the project has audited it. [docs/LIMITS.md](docs/LIMITS.md)
 lists what giong does not do. Measure your own workload before you switch.
