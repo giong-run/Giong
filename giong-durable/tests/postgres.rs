@@ -72,7 +72,17 @@ impl Pg {
         let (url, sql) = (self.url.clone(), sql.to_owned());
         giong::block_on(async move { pool(&url).batch_execute(&sql).await.unwrap() });
     }
+
+    /// What the transactions of the database are if they do not say it.
+    fn isolation(&self, is: &str) {
+        self.sql(&format!(
+            "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET default_transaction_isolation = %L',
+             current_database(), '{is}'); END $$"
+        ));
+    }
 }
+
+const ISOLATIONS: [&str; 3] = ["read committed", "repeatable read", "serializable"];
 
 async fn number(p: &Pool, sql: &str) -> i64 {
     p.query_one(sql, &[]).await.unwrap().get(0).unwrap()
@@ -648,103 +658,248 @@ fn a_transactional_step_whose_place_is_taken_did_not_fail() {
 /// commit the step either: no record of it is left to tell.
 #[test]
 fn a_step_of_a_forgotten_workflow_commits_nothing() {
-    let Some(at) = Pg::new("replaced_gone") else {
-        return;
-    };
-    at.sql("CREATE TABLE effect (who TEXT)");
-    life(async {
-        let gate = Rc::new(giong::sync::Notify::new());
-        let open = async |who: &'static str, waits: bool| {
-            let gate = gate.clone();
-            Durable::builder(at.journal().await)
-                .workflow("w", async move |run: &mut PgRun, _: ()| {
-                    run.tx_step("s", async |tx| {
-                        if waits {
-                            gate.notified().await;
-                        }
-                        tx.execute("INSERT INTO effect VALUES ($1)", &[&who])
-                            .await?;
+    for (n, isolation) in ISOLATIONS.into_iter().enumerate() {
+        let Some(at) = Pg::new(&format!("replaced_gone_{n}")) else {
+            return;
+        };
+        at.isolation(isolation);
+        at.sql("CREATE TABLE effect (who TEXT)");
+        life(async {
+            let (gate, log) = (Rc::new(giong::sync::Notify::new()), Log::default());
+            let open = async |who: &'static str, waits: bool| {
+                let (gate, log) = (gate.clone(), log.clone());
+                Durable::builder(at.journal().await)
+                    .workflow("w", async move |run: &mut PgRun, _: ()| {
+                        run.tx_step("s", async |tx| {
+                            tx.execute("INSERT INTO effect VALUES ($1)", &[&who])
+                                .await?;
+                            log.add(who);
+                            if waits && log.len() == 1 {
+                                gate.notified().await;
+                            }
+                            Ok(())
+                        })
+                        .await?;
                         Ok(())
                     })
-                    .await?;
-                    Ok(())
-                })
-                .lease(Duration::from_secs(60))
-                .poll(20 * MS)
-                .open()
+                    .lease(Duration::from_secs(60))
+                    .poll(20 * MS)
+                    .open()
+                    .await
+                    .unwrap()
+            };
+            let slow = open("slow", true).await;
+            slow.start("w", 1, &()).await.unwrap();
+            until(async || log.len() == 1).await;
+            let p = slow.journal().pool().clone();
+            p.batch_execute(&format!("UPDATE {WORKERS} SET until = 1"))
                 .await
-                .unwrap()
+                .unwrap();
+            let quick = open("quick", false).await;
+            until(async || quick.status("w", 1).await.unwrap() == Some(Status::Done)).await;
+            until(async || quick.forget(Duration::ZERO).await.unwrap() == 1).await;
+            gate.notify_one();
+            until(async || slow.running() == 0).await;
+            assert!(slow.stuck().is_empty());
+            let of = |who| format!("SELECT count(*) FROM effect WHERE who = '{who}'");
+            assert_eq!(number(&p, &of("quick")).await, 1, "{isolation}");
+            assert_eq!(number(&p, &of("slow")).await, 0, "{isolation}");
+            assert_eq!(number(&p, &rows(STEPS)).await, 0, "{isolation}");
+        });
+    }
+}
+
+/// A step that a replaced worker commits while its workflow is taken over
+/// was done: its successor reads the journal once the step is there, and does
+/// not begin it again. The step of an application that may be done only once
+/// would fail there each time, and nothing would tell why.
+#[test]
+fn a_step_that_commits_during_a_take_over_was_done() {
+    for (n, isolation) in ISOLATIONS.into_iter().enumerate() {
+        let Some(at) = Pg::new(&format!("replaced_late_{n}")) else {
+            return;
         };
-        let slow = open("slow", true).await;
-        slow.start("w", 1, &()).await.unwrap();
-        giong::time::sleep(50 * MS).await;
-        let p = slow.journal().pool().clone();
-        p.batch_execute(&format!("UPDATE {WORKERS} SET until = 1"))
-            .await
-            .unwrap();
-        let quick = open("quick", false).await;
-        until(async || quick.status("w", 1).await.unwrap() == Some(Status::Done)).await;
-        until(async || quick.forget(Duration::ZERO).await.unwrap() == 1).await;
-        gate.notify_one();
-        until(async || slow.running() == 0).await;
-        assert!(slow.stuck().is_empty());
-        let of = |who| format!("SELECT count(*) FROM effect WHERE who = '{who}'");
-        assert_eq!(number(&p, &of("quick")).await, 1);
-        assert_eq!(number(&p, &of("slow")).await, 0);
-        assert_eq!(number(&p, &rows(STEPS)).await, 0);
-    });
+        at.isolation(isolation);
+        // A record waits in its commit for whoever has this lock.
+        at.sql(&format!(
+            "CREATE TABLE payment (id INT PRIMARY KEY, who TEXT);
+             CREATE FUNCTION waits() RETURNS trigger LANGUAGE plpgsql
+             AS 'BEGIN PERFORM pg_advisory_xact_lock(1); RETURN NULL; END';
+             CREATE CONSTRAINT TRIGGER waits AFTER INSERT ON {STEPS}
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION waits()"
+        ));
+        life(async {
+            let log = Log::default();
+            let open = async |who: &'static str| {
+                let log = log.clone();
+                Durable::builder(at.journal().await)
+                    .workflow("w", async move |run: &mut PgRun, _: ()| {
+                        let pays = run.tx_step("s", async |tx| {
+                            log.add(who);
+                            tx.execute("INSERT INTO payment VALUES (1, $1)", &[&who])
+                                .await?;
+                            Ok(who.to_owned())
+                        });
+                        pays.await.map_err(Failure::from)
+                    })
+                    .lease(Duration::from_secs(60))
+                    .poll(20 * MS)
+                    .open()
+                    .await
+                    .unwrap()
+            };
+            let old = open("old").await;
+            let p = old.journal().pool().clone();
+            let mut lock = p.get().await.unwrap();
+            let lock = lock.transaction().await.unwrap();
+            lock.batch_execute("SELECT pg_advisory_xact_lock(1)")
+                .await
+                .unwrap();
+            old.start("w", 1, &()).await.unwrap();
+            let commits = "SELECT count(*) FROM pg_stat_activity
+                           WHERE datname = current_database() AND wait_event = 'advisory'";
+            until(async || number(&p, commits).await == 1).await;
+            p.batch_execute(&format!("UPDATE {WORKERS} SET until = 1"))
+                .await
+                .unwrap();
+            // It has looked once when it is open.
+            let new = open("new").await;
+            assert_eq!(new.running(), 0, "{isolation}");
+            lock.commit().await.unwrap();
+            until(async || new.status("w", 1).await.unwrap() == Some(Status::Done)).await;
+            assert_eq!(log.take(), ["old"], "{isolation}");
+            let done = new.call::<_, String>("w", 1, &()).await.unwrap();
+            assert_eq!(done, "old", "{isolation}");
+        });
+    }
 }
 
 /// Nor does it commit a step that its successor is still in: the successor
 /// may run other code, and would find a step there that is not its own.
 #[test]
 fn a_worker_that_was_replaced_records_no_step_for_its_successor() {
-    let Some(at) = Pg::new("replaced_step") else {
-        return;
-    };
-    at.sql("CREATE TABLE effect (step TEXT)");
-    life(async {
-        let log = Log::default();
-        let open = async |step: &'static str, gate: &Rc<giong::sync::Notify>| {
-            let (gate, log) = (gate.clone(), log.clone());
-            Durable::builder(at.journal().await)
-                .workflow("w", async move |run: &mut PgRun, _: ()| {
-                    run.tx_step(step, async |tx| {
-                        log.add(step);
-                        gate.notified().await;
-                        tx.execute("INSERT INTO effect VALUES ($1)", &[&step])
-                            .await?;
+    for (n, isolation) in ISOLATIONS.into_iter().enumerate() {
+        let Some(at) = Pg::new(&format!("replaced_step_{n}")) else {
+            return;
+        };
+        at.isolation(isolation);
+        at.sql("CREATE TABLE effect (step TEXT)");
+        life(async {
+            let log = Log::default();
+            let open = async |step: &'static str, gate: &Rc<giong::sync::Notify>| {
+                let (gate, log) = (gate.clone(), log.clone());
+                Durable::builder(at.journal().await)
+                    .workflow("w", async move |run: &mut PgRun, _: ()| {
+                        run.tx_step(step, async |tx| {
+                            tx.execute("INSERT INTO effect VALUES ($1)", &[&step])
+                                .await?;
+                            log.add(step);
+                            if log.len() <= 2 {
+                                gate.notified().await;
+                            }
+                            Ok(())
+                        })
+                        .await?;
                         Ok(())
                     })
-                    .await?;
-                    Ok(())
-                })
-                .lease(Duration::from_secs(60))
-                .poll(20 * MS)
-                .open()
+                    .lease(Duration::from_secs(60))
+                    .poll(20 * MS)
+                    .open()
+                    .await
+                    .unwrap()
+            };
+            let gates = [(); 2].map(|()| Rc::new(giong::sync::Notify::new()));
+            let old = open("old", &gates[0]).await;
+            old.start("w", 1, &()).await.unwrap();
+            until(async || log.len() == 1).await;
+            let p = old.journal().pool().clone();
+            p.batch_execute(&format!("UPDATE {WORKERS} SET until = 1"))
                 .await
-                .unwrap()
+                .unwrap();
+            let new = open("new", &gates[1]).await;
+            until(async || log.len() == 2).await;
+            gates[0].notify_one();
+            until(async || old.running() == 0).await;
+            gates[1].notify_one();
+            until(async || new.running() == 0).await;
+            assert!(new.stuck().is_empty(), "{:?}", new.stuck());
+            assert_eq!(new.status("w", 1).await.unwrap(), Some(Status::Done));
+            let of = |step| format!("SELECT count(*) FROM effect WHERE step = '{step}'");
+            assert_eq!(number(&p, &of("new")).await, 1, "{isolation}");
+            assert_eq!(number(&p, &of("old")).await, 0, "{isolation}");
+        });
+    }
+}
+
+/// Nor does it record that a step failed, which its successor is in: it may
+/// have failed over just that. A conflict with what the successor wrote would
+/// be the end of a workflow that has nothing wrong.
+#[test]
+fn a_worker_that_was_replaced_records_no_failure_for_its_successor() {
+    for (n, isolation) in ISOLATIONS.into_iter().enumerate() {
+        let Some(at) = Pg::new(&format!("replaced_fails_{n}")) else {
+            return;
         };
-        let gates = [(); 2].map(|()| Rc::new(giong::sync::Notify::new()));
-        let old = open("old", &gates[0]).await;
-        old.start("w", 1, &()).await.unwrap();
-        until(async || log.len() == 1).await;
-        let p = old.journal().pool().clone();
-        p.batch_execute(&format!("UPDATE {WORKERS} SET until = 1"))
-            .await
-            .unwrap();
-        let new = open("new", &gates[1]).await;
-        until(async || log.len() == 2).await;
-        gates[0].notify_one();
-        until(async || old.running() == 0).await;
-        gates[1].notify_one();
-        until(async || new.running() == 0).await;
-        assert!(new.stuck().is_empty(), "{:?}", new.stuck());
-        assert_eq!(new.status("w", 1).await.unwrap(), Some(Status::Done));
-        let of = |step| format!("SELECT count(*) FROM effect WHERE step = '{step}'");
-        assert_eq!(number(&p, &of("new")).await, 1);
-        assert_eq!(number(&p, &of("old")).await, 0);
-    });
+        at.isolation(isolation);
+        at.sql("CREATE TABLE payment (id INT, who TEXT)");
+        life(async {
+            let log = Log::default();
+            // Those whose number is odd fail by themselves too. The new one's
+            // steps are tried again: a serializable database refuses one now
+            // and then over what the others do.
+            let open = async |who: &'static str, gate: &Rc<giong::sync::Notify>| {
+                let (gate, log) = (gate.clone(), log.clone());
+                let retry = match who {
+                    "old" => Retry::never(),
+                    _ => Retry::new().attempts(100).first_wait(MS),
+                };
+                Durable::builder(at.journal().await)
+                    .workflow("w", async move |run: &mut PgRun, id: i32| {
+                        let paid = run.tx_step_with("pay", retry, async |tx| {
+                            tx.execute("INSERT INTO payment VALUES ($1, $2)", &[&id, &who])
+                                .await?;
+                            log.add(who);
+                            if log.len() <= 4 {
+                                gate.notified().await;
+                            }
+                            match who == "old" && id % 2 == 1 {
+                                true => Err(Failure::permanent("it lost")),
+                                false => Ok(who.to_owned()),
+                            }
+                        });
+                        Ok(paid.await?)
+                    })
+                    .lease(Duration::from_secs(60))
+                    .poll(20 * MS)
+                    .open()
+                    .await
+                    .unwrap()
+            };
+            let gates = [(); 2].map(|()| Rc::new(giong::sync::Notify::new()));
+            let old = open("old", &gates[0]).await;
+            for id in 0..2 {
+                old.start("w", id, &id).await.unwrap();
+            }
+            until(async || log.len() == 2).await;
+            let p = old.journal().pool().clone();
+            p.batch_execute(&format!("UPDATE {WORKERS} SET until = 1"))
+                .await
+                .unwrap();
+            let new = open("new", &gates[1]).await;
+            until(async || log.len() == 4).await;
+            gates[0].notify_waiters();
+            until(async || old.running() == 0).await;
+            gates[1].notify_waiters();
+            for id in 0..2 {
+                let by = new.call::<_, String>("w", id, &id).await;
+                assert_eq!(by.unwrap(), "new", "{isolation}, {id}");
+            }
+            let paid = "SELECT count(*) FROM payment WHERE who = 'new'";
+            assert_eq!(number(&p, paid).await, 2, "{isolation}");
+            let paid = "SELECT count(*) FROM payment";
+            assert_eq!(number(&p, paid).await, 2, "{isolation}");
+        });
+    }
 }
 
 /// A worker that was replaced ends no workflow under its successor: not one
@@ -1020,9 +1175,8 @@ fn workers_share_the_work() {
     });
 }
 
-/// Workflows of an owner that has no row, or one that was looked through
-/// before they were there, are found by the next worker that comes: a crash
-/// while a lease is lost leaves them so.
+/// Workflows of an owner that has no row are found by the next worker that
+/// comes: a crash while a lease is lost leaves them so.
 #[test]
 fn workflows_of_an_unknown_owner_are_found() {
     let Some(at) = Pg::new("orphans") else { return };
@@ -1035,21 +1189,15 @@ fn workflows_of_an_unknown_owner_are_found() {
             let d = builder(&at).await.lease(LONG).workflow("w", wait);
             d.open().await.unwrap()
         };
-        let ways = [
-            format!("DELETE FROM {WORKERS}"),
-            format!("UPDATE {WORKERS} SET remaining = '{{other}}'"),
-        ];
-        for (id, left) in (1..).zip(ways) {
-            let first = open().await;
-            first.start("w", id, &()).await.unwrap();
-            first.shutdown(Duration::ZERO).await.unwrap();
-            pool(&at.url).batch_execute(&left).await.unwrap();
-            let second = open().await;
-            until(async || second.running() == 1).await;
-            second.send("w", id, "v", &5u32).await.unwrap();
-            assert_eq!(second.call::<_, u32>("w", id, &()).await.unwrap(), 5);
-            second.shutdown(LONG).await.unwrap();
-        }
+        let first = open().await;
+        first.start("w", 1, &()).await.unwrap();
+        first.shutdown(Duration::ZERO).await.unwrap();
+        let lost = format!("DELETE FROM {WORKERS}");
+        pool(&at.url).batch_execute(&lost).await.unwrap();
+        let second = open().await;
+        until(async || second.running() == 1).await;
+        second.send("w", 1, "v", &5u32).await.unwrap();
+        assert_eq!(second.call::<_, u32>("w", 1, &()).await.unwrap(), 5);
     });
 }
 
@@ -1165,6 +1313,84 @@ fn a_batch_of_several_statements_is_committed() {
     });
 }
 
+/// A transaction of several statements ends soon if its worker is suspended
+/// in the middle of it: others wait for what it has locked. But not while a
+/// large statement of it is on its way over a slow line.
+#[test]
+fn a_transaction_of_several_statements_has_a_limit() {
+    let Some(at) = Pg::new("limits") else { return };
+    at.sql(&format!(
+        "CREATE TABLE seconds (what TEXT, most INT);
+         CREATE FUNCTION look() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+             INSERT INTO seconds SELECT TG_OP || ' ' || TG_TABLE_NAME, setting::int / 1000
+             FROM pg_settings WHERE name = 'idle_in_transaction_session_timeout';
+             RETURN NULL;
+         END $$;
+         CREATE TRIGGER look AFTER INSERT ON {STEPS} EXECUTE FUNCTION look();
+         CREATE TRIGGER look AFTER INSERT ON {INBOX} EXECUTE FUNCTION look();
+         CREATE TRIGGER look AFTER UPDATE OF owner ON {WORKFLOWS} EXECUTE FUNCTION look();
+         CREATE TRIGGER gone AFTER DELETE ON {WORKFLOWS} EXECUTE FUNCTION look()"
+    ));
+    life(async {
+        let p = pool(&at.url);
+        let seconds = async |what: &str| {
+            let sql = format!(
+                "WITH s AS (DELETE FROM seconds RETURNING *)
+                 SELECT min(most), max(most) FROM s WHERE what = '{what}'"
+            );
+            let row = p.query_one(&sql, &[]).await.unwrap();
+            [0, 1].map(|at| row.get::<Option<i32>>(at).unwrap().unwrap_or(-1))
+        };
+        const LARGE: usize = 12_000_000;
+        let open = async || {
+            let d = builder(&at).await.lease(LONG * 3).poll(20 * MS);
+            let d = d.workflow("w", async |run: &mut PgRun, _: ()| {
+                run.step("s", async |_| Ok("x".repeat(LARGE))).await?;
+                run.recv::<String>("m", LONG * 9).await?;
+                run.recv::<String>("m", LONG * 9).await?;
+                Ok(())
+            });
+            d.open().await.unwrap()
+        };
+        let d = open().await;
+        // Two at once: more than one statement has.
+        for step in ["start", "send"] {
+            let both = [1, 2].map(|id| {
+                let d = d.clone();
+                giong::spawn(async move {
+                    match step {
+                        "start" => d.start("w", id, &()).await.map(drop),
+                        _ => d.send("w", id, "m", &"x".repeat(LARGE)).await,
+                    }
+                })
+            });
+            for one in both {
+                one.await.unwrap().unwrap();
+            }
+            if step == "start" {
+                let steps = format!("SELECT count(*) FROM {STEPS} WHERE name = 's'");
+                until(async || number(&p, &steps).await == 2).await;
+                // A wait may have written its end already, alone.
+                let [_, most] = seconds(&format!("INSERT {STEPS}")).await;
+                assert_eq!(most, 130);
+            }
+        }
+        assert_eq!(seconds(&format!("INSERT {INBOX}")).await, [130; 2]);
+        // The locks of a take-over, and of what is forgotten.
+        d.shutdown(Duration::ZERO).await.unwrap();
+        seconds("").await;
+        let d = open().await;
+        until(async || d.running() == 2).await;
+        assert_eq!(seconds(&format!("UPDATE {WORKFLOWS}")).await, [10; 2]);
+        for id in [1, 2] {
+            d.send("w", id, "m", &String::new()).await.unwrap();
+            d.call::<_, ()>("w", id, &()).await.unwrap();
+        }
+        assert_eq!(d.forget(Duration::ZERO).await.unwrap(), 2);
+        assert_eq!(seconds(&format!("DELETE {WORKFLOWS}")).await, [10; 2]);
+    });
+}
+
 /// An input, a message and an output that are larger than a result are read in
 /// parts, too.
 #[test]
@@ -1241,7 +1467,8 @@ fn messages_stored_in_two_orders_are_all_stored() {
 #[test]
 fn a_batch_that_loses_again_and_again_is_stored() {
     let Some(at) = Pg::new("loses") else { return };
-    // A sequence does not go back with the transaction.
+    // A sequence does not go back with the transaction. AFTER: once for an
+    // insert that becomes an update.
     at.sql(&format!(
         "CREATE SEQUENCE tries;
          CREATE FUNCTION lose() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
@@ -1254,7 +1481,7 @@ fn a_batch_that_loses_again_and_again_is_stored() {
              FOR EACH ROW EXECUTE FUNCTION lose();
          CREATE TRIGGER lose BEFORE INSERT ON {INBOX}
              FOR EACH ROW EXECUTE FUNCTION lose();
-         CREATE TRIGGER lose BEFORE INSERT OR UPDATE ON {WORKERS}
+         CREATE TRIGGER lose AFTER INSERT OR UPDATE ON {WORKERS}
              FOR EACH ROW EXECUTE FUNCTION lose()"
     ));
     life(async {
@@ -1507,10 +1734,7 @@ fn many_migrate_at_once() {
         }
     };
     for isolation in ["read committed", "serializable"] {
-        at.sql(&format!(
-            "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET default_transaction_isolation = %L',
-             current_database(), '{isolation}'); END $$"
-        ));
+        at.isolation(isolation);
         for _ in 0..5 {
             at.sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public");
             run(8);
@@ -1914,6 +2138,34 @@ fn a_step_does_not_run_again_while_the_disk_is_full() {
     });
 }
 
+/// A step may say what its transaction is, which has to come before all
+/// queries of it: also as the first of a workflow that is called, for which
+/// the engine asks first whether it ran before.
+#[test]
+fn a_first_step_sets_its_isolation_level() {
+    let Some(at) = Pg::new("isolation") else {
+        return;
+    };
+    life(async {
+        let d = builder(&at).await;
+        let d = d.workflow("w", async |run: &mut PgRun, _: ()| {
+            let is = run.tx_step_with("s", Retry::never(), async |tx| {
+                tx.batch_execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+                    .await?;
+                let row = tx.query_one("SHOW transaction_isolation", &[]).await?;
+                Ok(row.get::<String>(0)?)
+            });
+            Ok(is.await?)
+        });
+        let d = d.open().await.unwrap();
+        let is = d.call::<_, String>("w", "called", &()).await;
+        assert_eq!(is.unwrap(), "serializable");
+        d.start("w", "started", &()).await.unwrap();
+        let is = d.call::<_, String>("w", "started", &()).await;
+        assert_eq!(is.unwrap(), "serializable");
+    });
+}
+
 /// A finished workflow is answered from the journal at once: also if its
 /// first step takes long, or writes what cannot be written twice.
 #[test]
@@ -2184,10 +2436,7 @@ fn a_serializable_database_is_as_good() {
     let Some(at) = Pg::new("serializable") else {
         return;
     };
-    at.sql(
-        "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET default_transaction_isolation = %L',
-         current_database(), 'serializable'); END $$",
-    );
+    at.isolation("serializable");
     const N: u64 = 100;
     let work = |worker: u64, url: String| async move {
         let ran = Rc::new(Cell::new(0));
@@ -2270,6 +2519,10 @@ fn a_long_backlog_of_one_workflow_slows_nobody() {
                 let v: Option<u64> = run.recv("v", LONG * 9).await?;
                 Ok(n + v.unwrap())
             })
+            .workflow("sends", async |run: &mut PgRun, n: u64| {
+                run.send("w", n, "v", &n).await?;
+                Ok(())
+            })
             .open()
             .await
             .unwrap()
@@ -2303,13 +2556,24 @@ fn a_long_backlog_of_one_workflow_slows_nobody() {
         let send = format!(
             "BEGIN; SET LOCAL enable_seqscan = off;
              INSERT INTO {INBOX} (run, topic, data)
-                 SELECT run, 'v', input FROM {WORKFLOWS} WHERE key LIKE 'w/%'; COMMIT"
+                 SELECT run, 'v', input FROM {WORKFLOWS} WHERE key LIKE 'w/1%'; COMMIT"
         );
         at_once(&at, &send).await;
+        // And as its own workflows send them.
+        let sent: Vec<u64> = (0..N)
+            .filter(|id| !id.to_string().starts_with('1'))
+            .collect();
+        for id in &sent {
+            d.start("sends", id, id).await.unwrap();
+        }
         for id in 0..N {
             assert_eq!(d.call::<_, u64>("w", id, &id).await.unwrap(), 2 * id);
         }
-        assert_eq!(d.forget(Duration::ZERO).await.unwrap(), N);
+        for id in &sent {
+            d.call::<_, ()>("sends", id, id).await.unwrap();
+        }
+        let all = N + sent.len() as u64;
+        assert_eq!(d.forget(Duration::ZERO).await.unwrap(), all);
         d.shutdown(LONG).await.unwrap();
         drop(d);
         assert_eq!(whole_reads(&at).await, before);
@@ -2443,6 +2707,70 @@ fn a_look_for_few_workflows_reads_no_other() {
         assert_eq!(d.forget(Duration::from_secs(3600)).await.unwrap(), 0);
         let read = rows_read(&p, WORKFLOWS).await - before;
         assert!(read < 1000, "{read} rows read");
+    });
+}
+
+/// What dead workers left of workflows that this worker does not run costs
+/// it next to nothing, however much it is and however often it looks: not
+/// while it takes over what it does run, 64 at a time, and not after that.
+///
+/// It has a server of its own, as `a_backlog_is_read_once` has: each look
+/// would read what was taken over again for as long as another test's
+/// transaction keeps its old rows.
+#[test]
+fn what_others_left_is_not_read_again_and_again() {
+    if !alone("what_others_left_is_not_read_again_and_again") {
+        return;
+    }
+    let Some(at) = Pg::new("left") else { return };
+    // An ANALYZE by the server would keep them too.
+    at.sql(&format!(
+        "ALTER TABLE {WORKFLOWS} SET (autovacuum_enabled = false)"
+    ));
+    // One with very many, and many with some, before and after the one that
+    // had what is taken over.
+    const TAKEN: i64 = 640;
+    at.sql(&format!(
+        r"INSERT INTO {WORKERS} (id, until) SELECT n, 1 FROM generate_series(1, 21) n;
+          INSERT INTO {WORKFLOWS} (key, run, owner, input)
+          SELECT CASE WHEN n % 2 = 0 THEN 'a/' ELSE 'x/' END || n, gen_random_uuid(),
+                 CASE WHEN n > 10000 THEN 1 + n % 21 ELSE 1 END, '\x00'
+          FROM generate_series(1, 12000) n;
+          INSERT INTO {WORKFLOWS} (key, run, owner, input)
+          SELECT 'w/' || n, gen_random_uuid(), 11, '\x00' FROM generate_series(1, {TAKEN}) n;
+          SELECT setval(pg_get_serial_sequence('{WORKERS}', 'id'), 100)"
+    ));
+    life(async {
+        let p = pool(&at.url);
+        let before = rows_read(&p, WORKFLOWS).await;
+        let lease = 100 * MS;
+        let d = builder(&at).await.lease(lease).poll(10 * MS);
+        let ran = Rc::new(Cell::new(0));
+        let runs = ran.clone();
+        let d = d.workflow("w", async move |_: &mut PgRun, _: ()| {
+            runs.set(runs.get() + 1);
+            Ok(())
+        });
+        let d = d.open().await.unwrap();
+        until(async || ran.get() == TAKEN && d.running() == 0).await;
+        report(d.journal().pool()).await;
+        let taken = rows_read(&p, WORKFLOWS).await;
+        let each = (taken - before) / TAKEN;
+        assert!(each < 40, "{each} rows read for each that was taken over");
+        // And then two for each worker that is gone, and no transaction.
+        let ends = async || {
+            let sql = "SELECT xact_commit + xact_rollback FROM pg_stat_database
+                       WHERE datname = current_database()";
+            number(&p, sql).await
+        };
+        let (ended, looks) = (ends().await, Instant::now());
+        giong::time::sleep(10 * lease).await;
+        report(d.journal().pool()).await;
+        let looks = (looks.elapsed().as_millis() / 10) as i64 + 1;
+        let each = (rows_read(&p, WORKFLOWS).await - taken) / looks;
+        assert!(each < 100, "{each} rows read for each look");
+        let each = (ends().await - ended) as f64 / looks as f64;
+        assert!(each < 8.0, "{each} transactions for each look");
     });
 }
 

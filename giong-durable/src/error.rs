@@ -60,7 +60,10 @@ impl Error {
     pub(crate) fn conflict(key: &str, seq: u32) -> Self {
         Error::new(
             Code::DurableConflict,
-            format!("another execution of workflow {key} recorded its step {seq} first"),
+            format!(
+                "another execution of workflow {key} recorded its step {seq} first, or has the \
+                 workflow now"
+            ),
             "nothing to do: this execution stops, and the workflow goes on from the journal \
              with its owner. If it happens often, workers lose their lease while they still \
              run: give the engine a longer lease.",

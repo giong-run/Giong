@@ -708,6 +708,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         use crate::observe::clock_ns;
+        use crate::runtime;
 
         const CONNECTIONS: usize = 8;
         let _fake = crate::runtime::fake_cpu::set(Some(|worker, started| {
@@ -777,6 +778,13 @@ mod tests {
                     let port = *port.lock().unwrap();
                     crate::net::TcpListener::bind_balanced(("127.0.0.1", port)).unwrap()
                 };
+                // The others know what a worker has to run from the start of
+                // its last turn. The quiet one goes on until that is only
+                // this: it blocks here, and on a crowded machine it may get
+                // no CPU until the first connections are there.
+                while worker == 0 && runtime::with_worker(|w| w.rt.counts_of(0).1 > 1) {
+                    crate::yield_now().await;
+                }
                 ready.wait();
                 let accept = async {
                     loop {
