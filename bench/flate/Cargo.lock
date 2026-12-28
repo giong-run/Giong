@@ -35,7 +35,7 @@ dependencies = [
 
 [[package]]
 name = "giong-flate"
-version = "1.6.40"
+version = "1.6.41"
 
 [[package]]
 name = "libdeflate-sys"
