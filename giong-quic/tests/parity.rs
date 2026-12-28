@@ -1020,9 +1020,18 @@ fn ipv4_and_ipv6_meet_on_sockets_of_both() {
     } else {
         "127.0.0.1"
     };
+    // `[::]` at a port that is free on `v4` as well. For port 0 macOS looks
+    // only at IPv6 sockets: another test's server on `127.0.0.1` can have
+    // the port it gives, and gets what is sent there (#1316). A port asked
+    // for by number it refuses then, and an IPv4 socket gets none that a
+    // socket on `[::]` has.
+    let both = || {
+        let free = giong::net::UdpSocket::bind(SocketAddr::new(v4.parse().unwrap(), 0));
+        let port = free.unwrap().local_addr().unwrap().port();
+        SocketAddr::new("::".parse().unwrap(), port)
+    };
     giong::block_on(async {
-        let both: SocketAddr = "[::]:0".parse().unwrap();
-        let Ok(probe) = giong::net::UdpSocket::bind(both) else {
+        let Ok(probe) = giong::net::UdpSocket::bind(both()) else {
             eprintln!("no IPv6 here; skipped");
             return;
         };
@@ -1034,14 +1043,22 @@ fn ipv4_and_ipv6_meet_on_sockets_of_both() {
             eprintln!("IPv6 sockets take no IPv4 here; skipped");
             return;
         }
-        for (client, host) in [("0.0.0.0:0", v4), ("[::]:0", v4), ("[::]:0", "::1")] {
+        for (client, host) in [("0.0.0.0", v4), ("::", v4), ("::", "::1")] {
             if giong::net::UdpSocket::bind(SocketAddr::new(host.parse().unwrap(), 0)).is_err() {
                 eprintln!("no {host} here; skipped");
                 continue;
             }
             let what = format!("a client at {client} to {host}");
-            let mut e = ends_at(both, TransportConfig::default(), TransportConfig::default());
-            e.client = Endpoint::client(client.parse().unwrap()).unwrap();
+            let mut e = ends_at(
+                both(),
+                TransportConfig::default(),
+                TransportConfig::default(),
+            );
+            let from = match client {
+                "::" => both(),
+                _ => SocketAddr::new(client.parse().unwrap(), 0),
+            };
+            e.client = Endpoint::client(from).unwrap();
             e.addr = SocketAddr::new(host.parse().unwrap(), e.addr.port());
             let (c, s) = within(10, &what, e.pair()).await;
             assert_eq!(c.remote_addr().ip().to_canonical(), e.addr.ip(), "{what}");

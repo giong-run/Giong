@@ -1022,12 +1022,17 @@ mod tests {
             s.skip_numbers();
             let mut last = 0;
             let mut skipped = Vec::new();
-            for i in 0..100_000 {
+            for i in 0.. {
                 let pn = s.on_sent(t0, 1200, true, true, i, false);
                 if pn > last + 1 {
                     skipped.push(pn - 1);
                 }
                 last = pn;
+                // Not where the number after the last packet is left out:
+                // the space refuses that one then, and `skipped` lacks it.
+                if i >= 99_999 && s.next_pn == last + 1 {
+                    break;
+                }
             }
             assert!(skipped[0] <= 65 && skipped.len() < 60, "{skipped:?}");
             firsts.insert(skipped[0]);

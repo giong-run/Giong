@@ -632,7 +632,7 @@ fn the_install_scripts_command_is_replaced_by_the_release_archive() {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let exe = bin.join("giong");
-    std::fs::copy(crate::harness::GIONG, &exe).unwrap();
+    crate::harness::copy_program(crate::harness::GIONG.as_ref(), &exe);
     // The release: an archive laid out as the release workflow makes it.
     let next = "1.99.0";
     let name = format!("giong-{next}-{triple}");
@@ -708,7 +708,6 @@ fn the_install_scripts_command_is_replaced_by_the_release_archive() {
 #[cfg(unix)]
 #[test]
 fn the_command_itself_is_not_built_past_the_sandbox_of_the_machine() {
-    use std::os::unix::fs::PermissionsExt;
     if !toolchain("the_command_itself_is_not_built_past_the_sandbox_of_the_machine") {
         return;
     }
@@ -719,19 +718,17 @@ fn the_command_itself_is_not_built_past_the_sandbox_of_the_machine() {
     let cargo_home = f.home.join("cargo");
     std::fs::create_dir_all(cargo_home.join("bin")).unwrap();
     let exe = cargo_home.join("bin/giong");
-    std::fs::copy(crate::harness::GIONG, &exe).unwrap();
+    crate::harness::copy_program(crate::harness::GIONG.as_ref(), &exe);
     let asked = f.home.join("asked");
-    let cargo = f.home.join("cargo.sh");
     let real = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    std::fs::write(
+    let cargo = f.home.join("cargo.sh");
+    crate::harness::write_program(
         &cargo,
-        format!(
+        &format!(
             "#!/bin/sh\n[ \"$1\" = install ] || exec '{real}' \"$@\"\necho \"$@\" >> '{}'\nexit 1\n",
             asked.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let run = |args: &[&str], variable: Option<&str>| {
         let _ = std::fs::remove_file(&asked);
         let run = f

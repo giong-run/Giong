@@ -487,7 +487,6 @@ fn a_crate_of_another_platform_may_be_missing() {
 /// project once for its build and its run.
 #[test]
 fn what_a_build_in_the_sandbox_asks_is_asked_once() {
-    use std::os::unix::fs::PermissionsExt;
     if !sandbox_here("what_a_build_in_the_sandbox_asks_is_asked_once") {
         return;
     }
@@ -500,7 +499,7 @@ fn what_a_build_in_the_sandbox_asks_is_asked_once() {
         .find(|p| p.is_file())
         .unwrap();
     let asked = dir.write("asked", "");
-    let counts = dir.write(
+    dir.program(
         "bin/cargo",
         &format!(
             "#!/bin/sh\n[ \"$1\" != metadata ] || echo \"$*\" >>\"{}\"\nexec \"{}\" \"$@\"\n",
@@ -508,7 +507,6 @@ fn what_a_build_in_the_sandbox_asks_is_asked_once() {
             cargo.display()
         ),
     );
-    std::fs::set_permissions(counts, PermissionsExt::from_mode(0o755)).unwrap();
     let path = format!("{}:{}", dir.join("bin").display(), path.to_string_lossy());
     for words in [
         &["test", "--quick"][..],
