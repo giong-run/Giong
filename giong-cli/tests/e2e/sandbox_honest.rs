@@ -1,7 +1,6 @@
 //! What honest projects ask of the build sandbox: each builds in it as it does
 //! without it, and what it may not do is told in words that fit.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -55,9 +54,7 @@ fn commit(at: &Path) {
 }
 
 fn program(dir: &TempDir, file: &str, text: &str) -> PathBuf {
-    let file = dir.write(file, text);
-    std::fs::set_permissions(&file, PermissionsExt::from_mode(0o755)).unwrap();
-    file
+    dir.program(file, text)
 }
 
 /// Many a workspace is a directory of a larger repository: its crates build
@@ -367,8 +364,7 @@ fn main() {
     // locks that one.
     dir.write("repo/rust/src/main.rs", "fn main() { }\n");
     let hook = format!("#!/bin/sh\ncd rust && exec '{GIONG}' check --no-clippy --sandbox >&2\n");
-    let hook = dir.write("repo/.git/hooks/pre-commit", &hook);
-    std::fs::set_permissions(hook, PermissionsExt::from_mode(0o755)).unwrap();
+    dir.program("repo/.git/hooks/pre-commit", &hook);
     for (i, args) in [
         &["commit", "-aqm", "all of it", "--no-gpg-sign"][..],
         &["commit", "-qm", "one", "--no-gpg-sign", "rust/src/main.rs"],
