@@ -3396,6 +3396,69 @@ mod tests {
             .any(|g| g.name() == rustls::NamedGroup::X25519));
     }
 
+    /// The groups of the key shares in a ClientHello, and its size.
+    #[cfg(not(feature = "post-quantum"))]
+    fn key_shares(config: Arc<ClientConfig>) -> (Vec<u16>, usize) {
+        let mut client =
+            rustls::ClientConnection::new(config, "localhost".try_into().unwrap()).unwrap();
+        let mut hello = Vec::new();
+        while client.wants_write() {
+            client.write_tls(&mut hello).unwrap();
+        }
+        let number = |at: usize| usize::from(hello[at]) << 8 | usize::from(hello[at + 1]);
+        // The headers of the record and of the message, the version and the
+        // random; the session id, the cipher suites, the compression methods
+        // and the length of the extensions.
+        let mut at = 5 + 4 + 2 + 32;
+        at += 1 + usize::from(hello[at]);
+        at += 2 + number(at);
+        at += 1 + usize::from(hello[at]) + 2;
+        let mut shares = Vec::new();
+        while at < hello.len() {
+            let (kind, end) = (number(at), at + 4 + number(at + 2));
+            at += 4;
+            if kind == 51 {
+                at += 2;
+                while at < end {
+                    shares.push(number(at) as u16);
+                    at += 4 + number(at + 2);
+                }
+            }
+            at = end;
+        }
+        (shares, hello.len())
+    }
+
+    /// rustls 0.23.48 and 0.23.49 changed which groups come first and which
+    /// key shares a client sends. X25519's has to be there, for a server
+    /// without the hybrids to answer in one round trip, and the 1,665 bytes of
+    /// the second hybrid's are not worth their place.
+    #[cfg(not(feature = "post-quantum"))]
+    #[test]
+    fn a_client_sends_the_key_shares_that_most_servers_take() {
+        // About the default: the other settings of GIONG_TLS_KX have groups of
+        // their own.
+        if pq::kx() != pq::Kx::Hybrid {
+            return;
+        }
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let connector = TlsConnector::with_root_pem(key.cert.pem().as_bytes()).unwrap();
+        let (shares, size) = key_shares(connector.config);
+        assert_eq!(shares, [0x11ec, 0x001d]);
+        assert!(size < 1600, "{size}");
+        let names: Vec<_> = provider().kx_groups.iter().map(|g| g.name()).collect();
+        for (group, name) in provider().kx_groups.iter().zip(&names) {
+            // As rustls reads it from a peer's list.
+            assert_eq!(
+                rustls::NamedGroup::from(u16::from(*name)),
+                *name,
+                "{group:?}"
+            );
+        }
+        let at = |name| names.iter().position(|n| *n == name).unwrap();
+        assert!(at(rustls::NamedGroup::X25519) < at(rustls::NamedGroup::secp384r1));
+    }
+
     #[cfg(feature = "unstable-grants")]
     #[test]
     fn a_secret_goes_over_tls_only_to_the_name_connected_to() {

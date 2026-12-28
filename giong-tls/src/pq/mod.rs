@@ -200,6 +200,7 @@ pub(crate) fn portable<R>(f: impl FnOnce() -> R) -> R {
 pub(crate) fn post_quantum(mut provider: CryptoProvider) -> CryptoProvider {
     match kx() {
         Kx::Hybrid => {
+            fastest_first(&mut provider.kx_groups);
             own_x25519(&mut provider.kx_groups);
             for group in &mut provider.kx_groups {
                 if group.name() == NamedGroup::secp384r1 {
@@ -207,9 +208,19 @@ pub(crate) fn post_quantum(mut provider: CryptoProvider) -> CryptoProvider {
                 }
             }
             provider.kx_groups.insert(0, &X25519MLKEM768);
-            provider.kx_groups.insert(1, &SECP384R1MLKEM1024);
+            // Second, as peers have seen it so far. But rustls 0.23.49 sends a
+            // key share of the first group that it does not count as a
+            // post-quantum one, too, and it does not count this one: X25519,
+            // whose share is a part of the first group's, goes before it there.
+            let shared_second = NamedGroup::from(0x11ed) != NamedGroup::Unknown(0x11ed);
+            let x25519 = |g: &&dyn SupportedKxGroup| g.name() == NamedGroup::X25519;
+            let at = match provider.kx_groups.iter().position(x25519) {
+                Some(x25519) if shared_second => x25519 + 1,
+                _ => 1,
+            };
+            provider.kx_groups.insert(at, &SECP384R1MLKEM1024);
         }
-        Kx::Classical => {}
+        Kx::Classical => fastest_first(&mut provider.kx_groups),
         Kx::PostQuantumOnly => provider.kx_groups = vec![&X25519MLKEM768, &SECP384R1MLKEM1024],
     }
     if !sig_classical() {
@@ -743,6 +754,19 @@ fn with_ml_dsa(algorithms: WebPkiSupportedAlgorithms) -> WebPkiSupportedAlgorith
     }
 }
 
+/// X25519, secp256r1, secp384r1, and what else there is behind them: *ring*'s
+/// order until rustls 0.23.48, which puts secp384r1 first. A client sends a
+/// key share of the first alone, and a server without that group asks for
+/// another in a round trip of its own.
+fn fastest_first(groups: &mut [&'static dyn SupportedKxGroup]) {
+    groups.sort_by_key(|group| match group.name() {
+        NamedGroup::X25519 => 0,
+        NamedGroup::secp256r1 => 1,
+        NamedGroup::secp384r1 => 2,
+        _ => 3,
+    });
+}
+
 /// `groups` with this module's X25519 in the place of any other.
 fn own_x25519(groups: &mut [&'static dyn SupportedKxGroup]) {
     for group in groups {
@@ -909,8 +933,11 @@ pub(crate) struct HybridP384;
 
 pub(crate) static SECP384R1MLKEM1024: HybridP384 = HybridP384;
 
-/// The codepoint of SecP384r1MLKEM1024, which rustls has no name for.
-pub(crate) const SECP384R1_MLKEM1024: NamedGroup = NamedGroup::Unknown(0x11ed);
+/// The codepoint of SecP384r1MLKEM1024. rustls has a name for it since
+/// 0.23.49, and `Unknown` with the same number is not equal to that.
+pub(crate) fn secp384r1_mlkem1024() -> NamedGroup {
+    NamedGroup::from(0x11ed)
+}
 
 /// The secret of SecP384r1MLKEM1024: the ECDH secret (the x coordinate of
 /// the shared point), then ML-KEM's: the curve's half comes first in this
@@ -961,7 +988,7 @@ impl SupportedKxGroup for HybridP384 {
     }
 
     fn name(&self) -> NamedGroup {
-        SECP384R1_MLKEM1024
+        secp384r1_mlkem1024()
     }
 
     /// TLS 1.3 only: the group is not defined for TLS 1.2.
@@ -1007,7 +1034,7 @@ impl ActiveKeyExchange for ActiveP384 {
     }
 
     fn group(&self) -> NamedGroup {
-        SECP384R1_MLKEM1024
+        secp384r1_mlkem1024()
     }
 }
 
@@ -1170,7 +1197,7 @@ fn check_key_shares_1024(input: &[u8]) {
         match SECP384R1MLKEM1024.start_and_complete(share) {
             Ok(done) => {
                 assert!(well_formed, "a server took a malformed key share");
-                assert_eq!(done.group, SECP384R1_MLKEM1024);
+                assert_eq!(done.group, secp384r1_mlkem1024());
                 assert_eq!(done.pub_key.len(), SERVER_SHARE_1024);
                 assert_eq!(done.secret.secret_bytes().len(), 80);
             }
@@ -1754,7 +1781,7 @@ mod tests {
     fn both_sides_of_the_p384_hybrid_agree() {
         for _ in 0..10 {
             let client = SECP384R1MLKEM1024.start().unwrap();
-            assert_eq!(client.group(), NamedGroup::Unknown(0x11ed));
+            assert_eq!(client.group(), NamedGroup::from(0x11ed));
             let server = SECP384R1MLKEM1024
                 .start_and_complete(client.pub_key())
                 .unwrap();
