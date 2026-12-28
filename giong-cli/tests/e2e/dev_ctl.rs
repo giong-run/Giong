@@ -1591,8 +1591,10 @@ fn a_worktree_that_lost_its_port_takes_the_next() {
                 .env("E2E_NAME", "lost")
                 .run()
         };
-        at(&["--background"]).expect_code(0);
-        assert_eq!(body_of(port).as_deref(), Some("lost"));
+        let first = at(&["--background"]);
+        first.expect_code(0);
+        let body = body_of(port);
+        assert_eq!(body.as_deref(), Some("lost"), "{port} {}\nagain {:?}\n{}", first.dump(), body_of(port), dir.read(".giong/runner.log"));
         assert_eq!(port_notes(&dir), [""; 0]);
 
         dir.write("src/main.rs", "fn main() { let x: u32 = \"no\"; }\n");
