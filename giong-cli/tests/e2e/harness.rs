@@ -105,6 +105,37 @@ impl TempDir {
     pub fn read(&self, rel: &str) -> String {
         std::fs::read_to_string(self.path.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"))
     }
+
+    /// Writes a script that is to be run, making its directories.
+    #[cfg(unix)]
+    pub fn program(&self, rel: &str, text: &str) -> PathBuf {
+        let p = self.path.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        write_program(&p, text);
+        p
+    }
+}
+
+/// Writes a script that is to be run ([`copy_program`]).
+#[cfg(unix)]
+pub fn write_program(p: &Path, text: &str) {
+    let name = p.file_name().unwrap().to_str().unwrap();
+    let source = p.with_file_name(format!(".{name}.txt"));
+    std::fs::write(&source, text).unwrap();
+    copy_program(&source, p);
+    std::fs::remove_file(source).unwrap();
+}
+
+/// Makes the program `to` of the file `from`. `cp` writes it, never this
+/// process: a child that another test's thread forks while a file is open for
+/// writing here keeps it open until its own exec, and running the file then
+/// fails with ETXTBSY ("Text file busy").
+#[cfg(unix)]
+pub fn copy_program(from: &Path, to: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let cp = Command::new("cp").arg(from).arg(to).status().expect("cp");
+    assert!(cp.success(), "cp {} {}", from.display(), to.display());
+    std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 impl Drop for TempDir {
@@ -442,27 +473,21 @@ fn run_with_timeout(
 /// put first on `PATH`.
 pub fn fake_tool(dir: &Path, name: &str, unix: &str, windows: &str) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
-    if cfg!(windows) {
+    #[cfg(windows)]
+    let p = {
+        let _ = unix;
         let p = dir.join(format!("{name}.cmd"));
         std::fs::write(&p, format!("@echo off\r\n{windows}\r\n")).unwrap();
         p
-    } else {
-        // The script is written by `cp`, never through a file this process
-        // holds open for writing: a child another test thread forks in the
-        // meantime inherits that descriptor until it execs, and running the
-        // script then fails with ETXTBSY ("Text file busy").
+    };
+    #[cfg(unix)]
+    let p = {
+        let _ = windows;
         let p = dir.join(name);
-        let text = dir.join(format!(".{name}.txt"));
-        std::fs::write(&text, format!("#!/bin/sh\n{unix}\n")).unwrap();
-        let cp = Command::new("cp").arg(&text).arg(&p).status().expect("cp");
-        assert!(cp.success(), "cp {} {}", text.display(), p.display());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        write_program(&p, &format!("#!/bin/sh\n{unix}\n"));
         p
-    }
+    };
+    p
 }
 
 /// `PATH` with `dir` first.

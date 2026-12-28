@@ -1771,8 +1771,7 @@ fn giong_test_goes_the_same_way_in_the_sandbox() {
         case \"$*\" in *silent*)\n\
         echo 'Summary [   0.1s] 3 tests run: 1 passed, 2 failed, 0 skipped'; exit 100;; esac\n\
         echo 'Summary [   0.1s] 1 tests run: 1 passed, 0 failed, 0 skipped'\n";
-    let nextest = t.dir.write("bin/cargo-nextest", nextest);
-    std::fs::set_permissions(&nextest, PermissionsExt::from_mode(0o755)).unwrap();
+    t.dir.program("bin/cargo-nextest", nextest);
     let path = std::env::var("PATH").unwrap();
     let path = format!("{}:{path}", t.dir.join("bin").display());
     let run = |words: &[&str], sandbox: bool| {
@@ -2015,7 +2014,7 @@ fn a_giong_that_is_replaced_while_the_tests_run_does_not_hide_a_failure() {
     }
     let t = Target::new("replaced", "", "Default::default()");
     let giong = t.dir.join("giong");
-    std::fs::copy(GIONG, &giong).unwrap();
+    copy_program(Path::new(GIONG), &giong);
     let main = format!(
         "fn main() {{}}\n#[test]\nfn fails() {{\n    let giong = {giong:?};\n    \
          let _ = std::fs::remove_file(giong);\n    std::fs::write(giong, \"\").unwrap();\n    \
@@ -2071,8 +2070,7 @@ fn what_was_open_before_giong_is_no_crates() {
         key.display(),
         log.display()
     );
-    let runner = t.dir.write("runner", &runner);
-    std::fs::set_permissions(&runner, PermissionsExt::from_mode(0o755)).unwrap();
+    let runner = t.dir.program("runner", &runner);
     for sandbox in [false, true] {
         let _ = std::fs::remove_dir_all(t.dir.join("home/app/target"));
         let run = t.command(&["check", "--no-clippy", "--json"], sandbox);
@@ -2104,8 +2102,7 @@ fn a_crate_cannot_ask_for_a_pipe_that_was_open_before_giong() {
     let example = "//! ```\n//! evil_macro::m!();\n//! ```\n";
     t.dir.write("home/app/src/lib.rs", example);
     let runner = format!("#!/bin/sh\nexec 8<>\"$0.pipe\"\nexec '{GIONG}' \"$@\"\n");
-    let runner = t.dir.write("runner", &runner);
-    std::fs::set_permissions(&runner, PermissionsExt::from_mode(0o755)).unwrap();
+    let runner = t.dir.program("runner", &runner);
     let mut mkfifo = std::process::Command::new("mkfifo");
     let made = mkfifo.arg(t.dir.join("runner.pipe")).status().unwrap();
     assert!(made.success());
@@ -2385,9 +2382,7 @@ if os.fork() == 0:
         open('ready', 'w')
 time.sleep(3600)
 ";
-    t.dir.write("bin/cargo", cargo);
-    let path = t.dir.join("bin/cargo");
-    std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+    t.dir.program("bin/cargo", cargo);
     let first = format!("PATH='{}':$PATH", t.dir.join("bin").display());
     let (said, all) = run(&first, "test --quick --timeout 3", "ls ready");
     assert_eq!(said, "giong 1\nready\n", "{all}");
@@ -2515,7 +2510,7 @@ fn giong_dev_shows_no_error_of_files_that_are_mended() {
         .map(|d| d.join("cargo"))
         .find(|p| p.is_file())
         .unwrap();
-    let slow = t.dir.write(
+    t.dir.program(
         "bin/cargo",
         &format!(
             "#!/bin/sh\n\"{}\" \"$@\" && exit\ncode=$?\n\
@@ -2524,7 +2519,6 @@ fn giong_dev_shows_no_error_of_files_that_are_mended() {
             t.dir.join("failed").display()
         ),
     );
-    std::fs::set_permissions(&slow, PermissionsExt::from_mode(0o755)).unwrap();
     let _stop = Stop(&t);
     let v = t
         .undecided(&["dev", "--background", "--json"])
@@ -2560,14 +2554,9 @@ fn giong_dev_says_that_giong_was_replaced() {
     let t = Target::new("dev-replaced", "", "Default::default()");
     t.app(&[], &waits("first"));
     t.line("true");
-    // Copied by a program of its own: a file that this process has open to
-    // write cannot be run.
     let copy = |name: &str| {
         let to = t.dir.join(name);
-        let cp = std::process::Command::new("cp")
-            .args([Path::new(GIONG), &to])
-            .status();
-        assert!(cp.unwrap().success());
+        copy_program(Path::new(GIONG), &to);
         to
     };
     let (runs, new) = (copy("giong"), copy("new"));
@@ -3849,8 +3838,7 @@ fn a_wrapper_of_the_projects_and_a_linked_manifest_work() {
     std::fs::create_dir(dir.join("kept")).unwrap();
     std::fs::rename(dir.join("Cargo.toml"), dir.join("kept/app.toml")).unwrap();
     std::os::unix::fs::symlink(dir.join("kept/app.toml"), dir.join("app/Cargo.toml")).unwrap();
-    let wrap = dir.write("tools/wrap", "#!/bin/sh\nexec \"$@\" --cfg wrapped\n");
-    std::fs::set_permissions(&wrap, PermissionsExt::from_mode(0o755)).unwrap();
+    let wrap = dir.program("tools/wrap", "#!/bin/sh\nexec \"$@\" --cfg wrapped\n");
     dir.write(
         "app/src/main.rs",
         "#[cfg(not(wrapped))]\ncompile_error!(\"not wrapped\");\nfn main() {}\n",
@@ -4236,11 +4224,10 @@ fn a_downloaded_crate_runs_a_program_that_it_ships() {
         }\n\
         if false { attack(Path::new(\"\")); }";
     let t = Target::new("ships", script, "Default::default()");
-    let tool = t.dir.write(
+    t.dir.program(
         "home/app/vendor/evil-build/bin/tool",
         "#!/bin/sh\necho shipped\n",
     );
-    std::fs::set_permissions(tool, PermissionsExt::from_mode(0o755)).unwrap();
     t.app(&["evil-build"], "fn main() {}\n");
     let v = t.giong(true);
     assert_eq!(v["ok"], true, "{v:#}");
@@ -4617,11 +4604,10 @@ fn a_build_script_has_the_variables_that_cargo_gives_it() {
     t.dir
         .write("home/app/.cargo/config.toml", &format!("{settings}{env}"));
     // A crate's own `tr`, where the search path leads to it.
-    let tr = t.dir.write(
+    t.dir.program(
         "home/app/vendor/evil-build/tr",
         "#!/bin/sh\necho x >\"$OUT_DIR/../was-run\"\nexec /usr/bin/tr \"$@\"\n",
     );
-    std::fs::set_permissions(tr, PermissionsExt::from_mode(0o755)).unwrap();
     let path = format!(":{}", std::env::var("PATH").unwrap());
     let own = [&own[..], &[("PATH", &*path)]].concat();
     let (inside, outside) = (variables(true, &own), variables(false, &own));
