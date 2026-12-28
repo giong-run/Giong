@@ -161,6 +161,7 @@ dependencies = [
  "ring",
  "rustls",
  "rustls-pki-types",
+ "tracing",
 ]
 
 [[package]]

@@ -44,6 +44,9 @@ bytes = "1.11.1"
 # `CertificateDer` and `PrivateKeyDer` in the stable API: rustls-pki-types
 # stays at 1.x whatever rustls does.
 rustls-pki-types = { version = "1.12", features = ["std"] }
+# The events of the native engine, as quinn-proto writes its own: already in
+# the tree through it.
+tracing = { version = "0.1.40", default-features = false, features = ["std"] }
 # The stateless reset key (HMAC-SHA256), as quinn-proto takes it. Already in
 # the tree through rustls.
 ring = { version = "0.17.14", default-features = false }

@@ -1007,11 +1007,20 @@ call in a state nobody tried may hold another:
   waits at least, quinn-proto only once the handshake is over.
 - `TransportConfig::max_streams`: quinn-proto makes room for every stream it
   allows when a connection starts, the native engine for those there are.
-- quinn-proto writes `tracing` events and the native engine none. What a
-  subscriber loses is mostly the packets: a connection that opens, closes or
-  times out shows on quinn-proto at TRACE only (171 events for one that opens,
-  both ends together). A failed handshake is a line at DEBUG with the reason,
-  without the peer's address.
+- Both write `tracing` events, but not the same ones. quinn-proto has one or
+  more for every packet and frame at TRACE (171 for a connection that opens,
+  both ends together), and shows a connection that opens, closes or times out
+  at that level only. The native engine has none for a packet that is as it
+  should be: at DEBUG a connection that is there, moves or ends, with the
+  peer's address and the reason, and the clients turned away; at TRACE what
+  is lost, probed for, does not open or comes from elsewhere
+  (`tests/events.rs`). `conn` names the connection in each: the connection ID
+  the client chose for the server first, which both ends know and which stays
+  when the IDs in use change. Of what the peer chooses the length of, a
+  reason and a list of versions, a line has the start. Where nobody listens a
+  transfer of 16 MiB takes 424.9 M instructions with them and 424.4 M without
+  (both ends, medians of 16 runs that lie 1.9% apart), small requests and
+  handshakes the same to 0.02%.
 - A quinn-proto server also takes the drafts 29 to 34 of QUIC, the native
   one version 1 alone.
 - Seven transport error codes read shorter on the native engine:
