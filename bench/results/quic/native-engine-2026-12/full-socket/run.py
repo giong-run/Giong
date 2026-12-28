@@ -5,9 +5,12 @@
 
 PROGRAM is net.rs, built; ENGINE is quinn or native. WORKERS in the environment
 is how many workers, and so sockets, the server has, 1 if unset; BUSY, for how
-many microseconds of each pass a worker does something else. Two network
-namespaces are joined by a veth pair whose server end sends 50 Mbit/s, or MBIT
-(tbf, a queue of 1 MB for each two workers, which nothing overflows). SCENARIO:
+many microseconds of each pass a worker does something else; DOWNLOADS, for how
+many there are in `small`. Two network namespaces are joined by a veth pair whose
+server end sends 50 Mbit/s, or MBIT (tbf, a queue of 1 MB for each two workers,
+which nothing overflows). With FAIR in the environment it takes turns by
+connection, as `fq_codel` does (htb, a class for each remainder of the client's
+port by 64; this needs `tc`). SCENARIO:
 
     small    20 downloads for 12 s; from the 3rd to the 11th second a request of
              100 bytes on a connection of its own, again 100 ms after each answer
@@ -37,7 +40,7 @@ RATE = int(sys.argv[4] if len(sys.argv) > 4 else 50) * 1_000_000 // 8
 WORKERS = int(os.environ.get("WORKERS", 1))
 QUEUE = 1_000_000 * ((WORKERS + 1) // 2)
 SERVER, CLIENT = "10.9.0.1", "10.9.0.2"
-SCENARIOS = {"small": (20, 0), "mid3": (3, 100), "mid20": (20, 100)}
+SCENARIOS = {"small": (int(os.environ.get("DOWNLOADS", 20)), 0), "mid3": (3, 100), "mid20": (20, 100)}
 libc = ctypes.CDLL(None, use_errno=True)
 
 
@@ -80,7 +83,7 @@ class Netlink:
         info = attr(18, attr(1, b"veth\0") + attr(2, peer))
         self.do(16, 0x600, self.link() + attr(3, name.encode() + b"\0") + info)
 
-    def tbf(self, name, rate, queue, burst=20_000):
+    def tbf(self, name, rate, queue, burst=20_000, flags=0x600):
         def ticks(size):
             return int(size * 1e6 / rate * 15.625)
 
@@ -92,7 +95,23 @@ class Netlink:
         table = b"".join(struct.pack("I", max(1, ticks((i + 1) << log))) for i in range(256))
         options = attr(1, parms) + attr(2, table) + attr(6, struct.pack("I", burst))
         head = struct.pack("BxxxiIII", 0, socket.if_nametoindex(name), 0x10000, 0xFFFFFFFF, 0)
-        self.do(36, 0x600, head + attr(1, b"tbf\0") + attr(2, options))
+        self.do(36, flags, head + attr(1, b"tbf\0") + attr(2, options))
+
+
+def fair(name, rate):
+    top = f"rate {rate}bps ceil {rate}bps burst 20000 cburst 20000"
+    each = f"rate 1000bps ceil {rate}bps burst 1600 cburst 20000 quantum 1514"
+    lines = [
+        f"qdisc add dev {name} root handle 1: htb",
+        f"class add dev {name} parent 1: classid 1:1 htb {top}",
+    ]
+    for i in range(64):
+        to = f"1:{256 + i:x}"
+        lines.append(f"class add dev {name} parent 1:1 classid {to} htb {each}")
+        lines.append(
+            f"filter add dev {name} parent 1: protocol ip u32 match ip dport {i} 0x3f flowid {to}"
+        )
+    subprocess.run(["tc", "-batch", "-"], input="\n".join(lines) + "\n", text=True, check=True)
 
 
 def relay(delay):
@@ -185,7 +204,10 @@ def run(program, engine, scenario):
     nl.address("server", SERVER)
     nl.up("lo")
     nl.up("server")
-    nl.tbf("server", RATE, QUEUE)
+    if os.environ.get("FAIR"):
+        fair("server", RATE)
+    else:
+        nl.tbf("server", RATE, QUEUE)
     os.write(start, b"1")
     os.read(told, 1)
     server = subprocess.Popen([program, "server", cert, SERVER + ":4433"])
@@ -220,4 +242,5 @@ def main():
     )
 
 
-main()
+if __name__ == "__main__":
+    main()

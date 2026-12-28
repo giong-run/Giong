@@ -783,13 +783,16 @@ out:
   each interface knows each rate.
 
 On an interface of 50 Mbit/s that lost nothing, 20 downloads from four workers
-had 1,170 to 1,420 packets declared lost, a request of 100 bytes beside them took
-0.12 s and up to 2.8 s; none, 10 ms and up to 40 ms now. An answer of 1 MB beside
-them, with 100 ms on the way, took 1.4 to 3.0 s and takes 0.94 s. Beside 3
-downloads it takes 0.80 to 0.83 s where it took 0.79 to 0.92 s, and those get 62 MB
-in 12 s instead of 37 to 53, which the false losses had kept them at. What that
-costs is an answer beside them from a worker that is away for 3 ms at a time: 1.02 s
-instead of 0.85 (`bench/results/quic/native-engine-2026-12`).
+had 1,150 to 1,340 packets declared lost in 12 s, and a request of 100 bytes beside
+them took 0.12 s and up to 1.8 s; none, 12 ms and up to 42 ms now. An answer of 1 MB
+beside them, with 100 ms on the way, took 1.4 to 1.8 s and takes 0.94 to 0.96 s.
+Beside 3 downloads it takes 0.80 to 0.87 s where it took 0.79 to 0.88 s, and those
+get 62 MB in 12 s instead of 39 to 53, which the false losses had kept them at. What
+that costs is an answer beside them from a worker that is away for 3 ms at a time:
+0.94 s instead of 0.87, and 1.02 s instead of 0.86 on the native engine. While the
+interface changed between 5 and 200 Mbit/s every 20 s, 142,502 of 16.4 million
+packets were declared lost, and 16 of 16.2 million now
+(`bench/results/quic/native-engine-2026-12`).
 
 `idle_timeout(0)` was a fault of each in its own way: the default engine's
 server answered nobody, the native one ended every connection at once.
