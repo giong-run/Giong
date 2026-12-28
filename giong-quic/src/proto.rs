@@ -3086,7 +3086,9 @@ mod tests {
             // The driver has a turn, and knows of its idle timeout.
             giong::time::sleep(Duration::from_millis(5)).await;
             assert!(sh.st.borrow().comes.is_some());
-            let now = Instant::now();
+            // The connection's clock, which stands still: its deadlines are
+            // after it, however long the turn above was in coming.
+            let now = peer.now();
             let late = now + Duration::from_secs(3_600);
             for (comes, wakes) in [(Some(now), false), (Some(late), true), (None, true)] {
                 {
