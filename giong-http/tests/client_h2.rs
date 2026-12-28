@@ -1013,6 +1013,160 @@ fn refused_requests_are_sent_again_whatever_their_method() {
 }
 
 #[test]
+fn a_large_body_is_sent_whole_again_after_a_refusal_or_a_redirect() {
+    giong::block_on(async {
+        let base = scripted(|_, mut h2| async move {
+            let mut requests = 0;
+            let mut body = Vec::new();
+            while let Some(f) = h2.frame().await {
+                match f.kind {
+                    SETTINGS if f.flags & 1 == 0 => h2.send(frame(SETTINGS, 1, 0, &[])).await,
+                    HEADERS => {
+                        requests += 1;
+                        body.clear();
+                    }
+                    // Refused with a part of the body here, and more on its
+                    // way.
+                    DATA if requests == 1 => {
+                        if body.is_empty() {
+                            h2.reset(f.stream, 0x7).await;
+                        }
+                        body.push(0);
+                        let more = (f.payload.len() as u32).to_be_bytes();
+                        h2.send(frame(WINDOW_UPDATE, 0, 0, &more)).await;
+                    }
+                    DATA => {
+                        body.extend_from_slice(&f.payload);
+                        let more = (f.payload.len() as u32).to_be_bytes();
+                        if more != [0; 4] {
+                            h2.send(frame(WINDOW_UPDATE, 0, 0, &more)).await;
+                        }
+                        if f.flags & END_STREAM != 0 {
+                            let right = body == text_of(300_000);
+                            let to = [(":status", "307"), ("location", "/there")];
+                            match requests {
+                                2 if right => h2.respond(f.stream, &to, b"").await,
+                                _ if right => h2.respond(f.stream, OK, b"right").await,
+                                _ => h2.respond(f.stream, OK, b"wrong").await,
+                            }
+                        } else if more != [0; 4] {
+                            h2.send(frame(WINDOW_UPDATE, 0, f.stream, &more)).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let client = h2c();
+        let request = client.post(&base).body(text_of(300_000));
+        let response = request.send().await.unwrap();
+        assert_eq!(response.text().unwrap(), "right");
+        assert!(response.url().ends_with("/there"), "{}", response.url());
+        assert_eq!(client.connections(&base), (1, 1));
+    });
+}
+
+/// A redirect that comes before the server has read the body, while the
+/// connection still sends it: the body goes to the new address whole.
+#[test]
+fn a_large_body_is_sent_whole_after_a_redirect_that_came_early() {
+    giong::block_on(async {
+        let base = scripted(|_, mut h2| async move {
+            let (mut first, mut body) = (None, Vec::new());
+            while let Some(f) = h2.frame().await {
+                match f.kind {
+                    SETTINGS if f.flags & 1 == 0 => h2.send(frame(SETTINGS, 1, 0, &[])).await,
+                    DATA => {
+                        let more = (f.payload.len() as u32).to_be_bytes();
+                        if more != [0; 4] {
+                            h2.send(frame(WINDOW_UPDATE, 0, 0, &more)).await;
+                        }
+                        let answered = first.is_some();
+                        if *first.get_or_insert(f.stream) == f.stream {
+                            // Its window stays as it is and the answer goes
+                            // on, so the connection keeps the body.
+                            if !answered {
+                                let to = block(&[(":status", "307"), ("location", "/there")]);
+                                let mut out = frame(HEADERS, END_HEADERS, f.stream, &to);
+                                out.extend(frame(PING, 0, 0, &[7; 8]));
+                                h2.send(out).await;
+                            }
+                            continue;
+                        }
+                        body.extend_from_slice(&f.payload);
+                        if f.flags & END_STREAM != 0 {
+                            let right = body == text_of(300_000);
+                            let answer: &[u8] = if right { b"right" } else { b"wrong" };
+                            h2.respond(f.stream, OK, answer).await;
+                        } else if more != [0; 4] {
+                            h2.send(frame(WINDOW_UPDATE, 0, f.stream, &more)).await;
+                        }
+                    }
+                    // The client has the head: only now the answer ends.
+                    PING if f.flags & 1 != 0 => {
+                        h2.send(frame(DATA, END_STREAM, first.unwrap(), b"moved"))
+                            .await;
+                    }
+                    // A request with no body at all.
+                    HEADERS if f.flags & END_STREAM != 0 => {
+                        h2.respond(f.stream, OK, b"empty").await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let client = h2c();
+        let request = client.post(&base).body(text_of(300_000));
+        let response = request.send().await.unwrap();
+        assert_eq!(response.text().unwrap(), "right");
+        assert!(response.url().ends_with("/there"), "{}", response.url());
+    });
+}
+
+#[test]
+fn frames_cut_anywhere_are_put_back_together() {
+    giong::block_on(async {
+        let base = scripted(|_, mut h2| async move {
+            h2.tcp.set_nodelay(true).unwrap();
+            let mut seed = 1u64;
+            let mut below = move |n: usize| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (seed >> 33) as usize % n
+            };
+            while let Some(stream) = h2.request().await {
+                // Under the window of a stream, in frames of every size.
+                let body = text_of(500_000);
+                let mut wire = frame(HEADERS, END_HEADERS, stream, &block(OK));
+                let mut rest = &body[..];
+                while !rest.is_empty() {
+                    let n = [0, 1, 300, 5_000, 16_384][below(5)].min(rest.len());
+                    wire.extend(frame(DATA, 0, stream, &rest[..n]));
+                    rest = &rest[n..];
+                }
+                wire.extend(frame(DATA, END_STREAM, stream, b""));
+                let mut rest = &wire[..];
+                while !rest.is_empty() {
+                    let n = [1, 9, 12, 2_000, 16_000, 100_000][below(6)].min(rest.len());
+                    h2.send(rest[..n].to_vec()).await;
+                    rest = &rest[n..];
+                    if below(4) == 0 {
+                        // Long enough for the client to read what it has.
+                        giong::yield_now().await;
+                        giong::yield_now().await;
+                    }
+                }
+            }
+        });
+        let client = h2c();
+        for _ in 0..10 {
+            let response = client.get(&base).send().await.unwrap();
+            assert!(response.body() == text_of(500_000));
+        }
+        assert_eq!(client.connections(&base), (1, 1));
+    });
+}
+
+#[test]
 fn a_reset_stream_fails_its_request_alone() {
     giong::block_on(async {
         let connections = Rc::new(Cell::new(0));
@@ -1783,6 +1937,320 @@ async fn polled_once_then_dropped<F: Future>(fut: F) -> bool {
     std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx).is_pending())).await
 }
 
+/// Polls `fut` once and keeps it, as a `select!` that turns to something else
+/// does: returns whether it is still pending.
+async fn polled_once<F: Future + Unpin>(fut: &mut F) -> bool {
+    std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::pin::Pin::new(&mut *fut).poll(cx).is_pending())
+    })
+    .await
+}
+
+/// The first request to an origin has the connection opened that all others
+/// wait for. It did so in its own future: kept without being polled again, it
+/// stopped every other request until that one's timeout.
+#[test]
+fn a_first_request_that_is_not_polled_again_holds_up_no_other() {
+    giong::block_on(async {
+        let seen = Seen::default();
+        let plain = serve(Server::new(), seen.handler());
+        let (h2, h2_tls, _) = counted_tls(&seen, true);
+        let (h1, h1_tls, _) = counted_tls(&seen, false);
+        for (client, url, version) in [
+            (h2c(), plain, Version::Http2),
+            (Client::builder().tls(h2_tls).build(), h2, Version::Http2),
+            (Client::builder().tls(h1_tls).build(), h1, Version::Http11),
+        ] {
+            let mut first = Box::pin(client.get(&url).send());
+            assert!(polled_once(&mut first).await, "{url}: answered already");
+            for other in burst(&client, &url, 3) {
+                assert_eq!(other.await.unwrap().0, version, "{url}");
+            }
+            // It was not given up.
+            assert_eq!(first.await.unwrap().version(), version, "{url}");
+            if version == Version::Http2 {
+                assert_eq!(client.connections(&url), (1, 1), "{url}");
+            }
+        }
+    });
+}
+
+/// As above, for the one whose turn it is once the opening failed.
+#[test]
+fn a_request_in_line_that_is_not_polled_again_holds_up_no_other() {
+    giong::block_on(async {
+        let seen = Seen::default();
+        let (acceptor, tls) = tls_pair();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = listener.local_addr().unwrap();
+        let handler = seen.handler();
+        giong::spawn(async move { Server::new().serve_tls(listener, acceptor, handler).await });
+        let base = format!("https://localhost:{}", closes_the_first_connection(server));
+        let client = Client::builder().tls(tls).build();
+        let mut first = Box::pin(client.preconnect(&base));
+        assert!(polled_once(&mut first).await);
+        let mut kept: Vec<_> = (0..2).map(|_| Box::pin(client.get(&base).send())).collect();
+        for kept in &mut kept {
+            assert!(polled_once(kept).await);
+        }
+        let others = burst(&client, &base, 3);
+        let e = first.await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Connect, "{e}");
+        for other in others {
+            assert_eq!(other.await.unwrap(), (Version::Http2, b"HTTP/2".to_vec()));
+        }
+        for kept in kept {
+            assert_eq!(kept.await.unwrap().version(), Version::Http2);
+        }
+        assert_eq!((seen.connections(), seen.requests.get()), (1, 5));
+        assert_eq!(client.connections(&base), (1, 1));
+    });
+}
+
+/// As above, once the origin's connection closed and left its place.
+#[test]
+fn a_place_left_by_a_connection_is_not_kept_by_a_request_that_is_not_polled() {
+    giong::block_on(async {
+        let received = Rc::new(Cell::new(0));
+        let (close, closes) = giong::sync::oneshot::channel::<()>();
+        let closes = Rc::new(RefCell::new(Some(closes)));
+        let base = scripted({
+            let received = received.clone();
+            move |n, mut h2| {
+                let (received, closes) = (received.clone(), closes.clone());
+                async move {
+                    if n > 0 {
+                        answer_requests(h2, |_| None).await;
+                        return;
+                    }
+                    // One stream at a time.
+                    let mut one = 3u16.to_be_bytes().to_vec();
+                    one.extend(1u32.to_be_bytes());
+                    h2.send(frame(SETTINGS, 0, 0, &one)).await;
+                    let stream = h2.request().await.expect("the first request");
+                    h2.respond(stream, OK, b"ok").await;
+                    h2.request().await.expect("the second request");
+                    received.set(2);
+                    let closes = closes.borrow_mut().take().unwrap();
+                    let _ = closes.await;
+                }
+            }
+        });
+        let client = Client::builder()
+            .http2_prior_knowledge(true)
+            .max_connections_per_host(1)
+            .build();
+        client.get(&base).send().await.unwrap();
+        let running = burst(&client, &base, 1);
+        eventually("the second request", || received.get() == 2).await;
+        let mut kept = Box::pin(client.get(&base).send());
+        assert!(polled_once(&mut kept).await);
+        let others = burst(&client, &base, 3);
+        giong::yield_now().await;
+        close.send(()).unwrap();
+        for other in running.into_iter().chain(others) {
+            assert_eq!(other.await.unwrap().1, b"ok");
+        }
+        assert_eq!(kept.await.unwrap().text().unwrap(), "ok");
+        assert_eq!(client.connections(&base), (1, 1));
+    });
+}
+
+/// As above, once a stream ended and left its room on the connection.
+#[test]
+fn room_on_a_connection_is_not_lost_with_a_request_that_is_not_polled() {
+    giong::block_on(async {
+        let (end, ends) = giong::sync::oneshot::channel::<()>();
+        let ends = Rc::new(RefCell::new(Some(ends)));
+        let running = Rc::new(Cell::new(false));
+        let base = serve(Server::new().max_concurrent_streams(1), {
+            let running = running.clone();
+            move |req: Request| {
+                let ends = (req.path() == "/held").then(|| ends.borrow_mut().take());
+                running.set(ends.is_some());
+                async move {
+                    if let Some(ends) = ends.flatten() {
+                        let _ = ends.await;
+                    }
+                    Response::text("ok")
+                }
+            }
+        });
+        let client = Client::builder()
+            .http2_prior_knowledge(true)
+            .max_connections_per_host(1)
+            .build();
+        client.get(&base).send().await.unwrap();
+        let held = burst(&client, &format!("{base}/held"), 1);
+        eventually("the held request", || running.get()).await;
+        let mut kept: Vec<_> = (0..3).map(|_| Box::pin(client.get(&base).send())).collect();
+        for kept in &mut kept {
+            assert!(polled_once(kept).await);
+        }
+        let others = burst(&client, &base, 3);
+        giong::yield_now().await;
+        end.send(()).unwrap();
+        for other in held.into_iter().chain(others) {
+            assert_eq!(other.await.unwrap().1, b"ok");
+        }
+        for kept in kept {
+            assert_eq!(kept.await.unwrap().text().unwrap(), "ok");
+        }
+        assert_eq!(client.connections(&base), (1, 1));
+    });
+}
+
+/// The request that had a connection opened may come to it only when the server
+/// has turned it away already. It does not dial for as long as its timeout
+/// lasts then, and says what the server said.
+#[test]
+fn a_server_that_turns_connections_away_is_not_dialled_for_ever() {
+    giong::block_on(async {
+        let dials = Rc::new(Cell::new(0));
+        let dialled = dials.clone();
+        let base = scripted(move |_, h2| {
+            dialled.set(dialled.get() + 1);
+            async move {
+                h2.goaway(0, 11).await;
+                h2.drain().await;
+            }
+        });
+        let client = h2c();
+        let mut request = Box::pin(client.get(&base).send());
+        let e = loop {
+            let poll = std::future::poll_fn(|cx| std::task::Poll::Ready(request.as_mut().poll(cx)));
+            match poll.await {
+                std::task::Poll::Ready(done) => break done.unwrap_err(),
+                std::task::Poll::Pending => sleep(Duration::from_millis(5)).await,
+            }
+        };
+        assert_eq!(e.kind(), ErrorKind::Closed, "{e}");
+        assert!(e.to_string().contains("GOAWAY"), "{e}");
+        assert_eq!(dials.get(), 6, "{e}");
+    });
+}
+
+/// The request that had a connection opened is part of the connection's first
+/// write, not of one more after it.
+#[test]
+fn a_first_request_goes_out_with_the_first_bytes_of_its_connection() {
+    giong::block_on(async {
+        let first_bytes = Rc::new(RefCell::new(Vec::new()));
+        let read = first_bytes.clone();
+        let base = scripted(move |_, h2| {
+            read.replace(h2.buf.clone());
+            async move {
+                answer_requests(h2, |_| None).await;
+            }
+        });
+        h2c().get(&base).send().await.unwrap();
+        let mut left = &first_bytes.borrow()[..];
+        let mut kinds = Vec::new();
+        while let [a, b, c, kind, ..] = *left {
+            kinds.push(kind);
+            left = &left[9 + u32::from_be_bytes([0, a, b, c]) as usize..];
+        }
+        assert_eq!(kinds, [SETTINGS, WINDOW_UPDATE, HEADERS]);
+    });
+}
+
+/// A connection that is being opened belongs to those who wait for it: it is
+/// not lost with the request that was there first, and is given up with the
+/// last one.
+#[test]
+fn an_opening_goes_on_while_a_request_waits_for_it() {
+    giong::block_on(async {
+        for (http2, version) in [(true, Version::Http2), (false, Version::Http11)] {
+            let seen = Seen::default();
+            let (base, tls, dials) = counted_tls(&seen, http2);
+            let client = Client::builder().tls(tls).build();
+            let mut first = Box::pin(client.get(&base).send());
+            let mut second = Box::pin(client.get(&base).send());
+            assert!(polled_once(&mut first).await);
+            assert!(polled_once(&mut second).await);
+            eventually("a connection", || dials.get() == 1).await;
+            drop(first);
+            assert_eq!(second.await.unwrap().version(), version);
+            assert_eq!((dials.get(), seen.requests.get()), (1, 1), "{version:?}");
+            assert_eq!(client.connections(&base), (1, 1), "{version:?}");
+        }
+
+        // A server that never says a word.
+        let client = Client::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "https://localhost:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let mut first = Box::pin(client.get(&url).send());
+        let mut second = Box::pin(client.get(&url).send());
+        assert!(polled_once(&mut first).await);
+        assert!(polled_once(&mut second).await);
+        let conn = listener.accept().await.unwrap();
+        drop(first);
+        assert_eq!(client.connections(&url), (1, 0), "the second waits for it");
+        drop(second);
+        assert_eq!(client.connections(&url), (0, 0), "nobody waits for it");
+        let closed = async { while conn.recv().await.is_ok_and(|chunk| !chunk.is_empty()) {} };
+        let closed = timeout(Duration::from_secs(20), closed).await;
+        assert!(closed.is_ok(), "it is still open");
+    });
+}
+
+/// The error of an opening is for the request that it was for. The others try
+/// again in turn, and one whose time is up meanwhile is not told that the
+/// server is slow.
+#[test]
+fn requests_that_cannot_connect_say_so_also_when_their_time_is_up() {
+    giong::block_on(async {
+        let (_, tls) = tls_pair();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "https://localhost:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let dials = Rc::new(Cell::new(0));
+        let accepted = dials.clone();
+        giong::spawn(async move {
+            // Closes four connections, and says nothing on the others.
+            let mut silent = Vec::new();
+            while let Ok(conn) = listener.accept().await {
+                accepted.set(accepted.get() + 1);
+                if accepted.get() > 4 {
+                    silent.push(conn);
+                }
+            }
+        });
+        let client = Client::builder().tls(tls).build();
+        // The fifth waits all the while, however long the others take: the
+        // client forgets an origin that nobody asks for.
+        let (tell, mut told) = giong::sync::mpsc::unbounded();
+        let requests: Vec<_> = (0..5)
+            .map(|_| {
+                let (client, url, tell) = (client.clone(), url.clone(), tell.clone());
+                giong::spawn(async move {
+                    let _ = tell.send(client.get(&url).send().await.unwrap_err());
+                })
+            })
+            .collect();
+        for _ in 0..4 {
+            let e = told.recv().await.unwrap();
+            assert_eq!(e.kind(), ErrorKind::Connect, "{e}");
+        }
+
+        let late = client.get(&url).timeout(Duration::from_millis(50)).send();
+        let e = late.await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Timeout, "{e}");
+        let says = format!("did not finish within 50ms: no connection to {url} is open");
+        assert!(e.to_string().contains(&says), "{e}");
+
+        assert_eq!(client.connections(&url), (1, 0), "the fifth one's");
+        requests.iter().for_each(|request| request.abort());
+        assert_eq!(client.connections(&url), (0, 0), "nobody waits for it");
+        assert!(dials.get() <= 5, "{} connections", dials.get());
+    });
+}
+
 /// A small deterministic generator, so that a failing round can be named
 /// and replayed.
 struct XorShift(u64);
@@ -2120,6 +2588,43 @@ fn a_connection_is_outside_the_budget_of_the_request_that_opened_it() {
         let response = other.await.expect("sent while the tenant's I/O waits");
         assert_eq!(response.text().unwrap(), "hello");
         stuck.abort();
+    });
+}
+
+/// So is the opening of one, which everybody in line waits for: it goes on
+/// while the I/O of the request that needed it first has to wait.
+#[test]
+fn an_opening_is_outside_the_budget_of_the_request_that_needed_it_first() {
+    giong::block_on(async {
+        let h2c_url = serve(Server::new(), |_| async { Response::text("hello") });
+        let (tls_url, tls) = serve_tls(|_| async { Response::text("hello") });
+        let alpn = Client::builder().tls(tls).build();
+        for (client, url) in [(h2c(), h2c_url), (alpn, tls_url)] {
+            let tenant = Budget::new("tenant", Limits::new().io(1));
+            // Its only I/O slot goes to a write that nobody reads.
+            let (stream, _unread) = UnixStream::pair().unwrap();
+            let stuck = tenant.spawn(async move { stream.write_all(vec![0; 64 << 20]).await.0 });
+            let stuck = stuck.await;
+            while tenant.stats().io.used == 0 {
+                sleep(Duration::from_millis(1)).await;
+            }
+            let begun = Rc::new(Cell::new(false));
+            let (begins, opens, to) = (begun.clone(), client.clone(), url.clone());
+            let first = tenant.spawn(async move {
+                begins.set(true);
+                opens.get(&to).send().await
+            });
+            let first = first.await;
+            while !begun.get() {
+                giong::yield_now().await;
+            }
+            let other = client.get(&url).timeout(Duration::from_secs(20)).send();
+            let response = other.await.expect("the opening waits for the tenant's I/O");
+            assert_eq!(response.version(), Version::Http2);
+            assert_eq!(client.connections(&url).0, 1);
+            stuck.abort();
+            assert_eq!(first.await.unwrap().unwrap().text().unwrap(), "hello");
+        }
     });
 }
 

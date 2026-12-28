@@ -3353,10 +3353,13 @@ Raised by giong-postgres, `Pool::get` and the pool's statement methods (`Pool::q
 
 No pooled connection became free within the pool's wait timeout (5 seconds by default). Every connection was busy the whole time: taken with `Pool::get`, or, for `get`, running shared statements that did not finish in time. The message says which.
 
+Or the pool could not open one. The message then says that none is open, or that all that are open are taken, how many are being opened, and with what error the last attempt to open one failed (`GIONG-E3002` or another). After a failure the pool makes one attempt at a time, and the other tasks wait for it. A server that takes connections and does not answer shows here rather than as `GIONG-E3002` when the wait timeout is shorter than the connect timeout (10 seconds by default).
+
 Tasks waiting in `get` are served in the order they asked, and shared statements stop using a connection while a `get` waits for it, so a `get` waits for the `get`s before it and for the statements already running, not for new ones. The statement methods wait only when every connection is taken with `get` or already carries 1024 statements.
 
 ## How to fix it
 
+- If the message says that none is open, or that the last attempt to open one failed, look at the server and at that error first (see [GIONG-E3002](E3002.md)): a larger pool does not help.
 - Look for statements that hold connections for long: slow queries, transactions left open while doing other work, a `PooledClient` kept after its work is done.
 - Size the pool to the database's cores, not to the number of tasks; more connections than cores make every statement slower.
 - Raise the wait timeout only if requests can afford to wait longer.
@@ -3583,14 +3586,17 @@ The pool also closes a connection given back from `Pool::get` whose session it c
 "#),
     (3109, r#"# GIONG-E3109: MySQL pool wait timed out
 
-Raised by giong-mysql, `Pool::get`. In code: `giong::error::Code::MysqlPoolTimeout`.
+Raised by giong-mysql, `Pool::get` and the pool's statement methods (`Pool::query` and the others). In code: `giong::error::Code::MysqlPoolTimeout`.
 
 ## What happened
 
-No pooled connection became free within the pool's wait timeout (5 seconds by default). Every connection was busy the whole time.
+No pooled connection became free within the pool's wait timeout (5 seconds by default). Every connection was busy the whole time: taken with `Pool::get`, or, for `get`, running shared statements that did not finish in time.
+
+Or the pool could not open one. The message then says that none is open, or that all that are open are taken, how many are being opened, and with what error the last attempt to open one failed (`GIONG-E3102` or another). After a failure the pool makes one attempt at a time, and the other tasks wait for it. A server that takes connections and does not answer shows here rather than as `GIONG-E3102` when the wait timeout is shorter than the connect timeout (10 seconds by default).
 
 ## How to fix it
 
+- If the message says that none is open, or that the last attempt to open one failed, look at the server and at that error first (see [GIONG-E3102](E3102.md)): a larger pool does not help.
 - Look for statements that hold connections for long: slow queries, transactions left open while doing other work.
 - Size the pool to the database's cores, not to the number of tasks; more connections than cores make every statement slower.
 - Raise the wait timeout only if requests can afford to wait longer.
@@ -3781,10 +3787,13 @@ Raised by giong-redis, `Pool::take` and the pool's command methods. In code: `gi
 
 ## What happened
 
-No pooled connection became available within the pool's wait timeout (5 seconds by default): every connection was taken with `Pool::take`, or being opened, the whole time.
+No pooled connection became available within the pool's wait timeout (5 seconds by default): every connection was taken with `Pool::take` the whole time, or, for `take`, carrying shared commands that were not answered in time.
+
+Or the pool could not open one. The message then says that none is open, or that all that are open are taken, how many are being opened, and with what error the last attempt to open one failed (`GIONG-E3202` or another). After a failure the pool makes one attempt at a time, and the other tasks wait for it. A server that takes connections and does not answer shows here rather than as `GIONG-E3202` when the wait timeout is shorter than the connect timeout (10 seconds by default).
 
 ## How to fix it
 
+- If the message says that none is open, or that the last attempt to open one failed, look at the server and at that error first (see [GIONG-E3202](E3202.md)): a larger pool does not help.
 - Look for tasks that hold a `PooledClient` for long, such as one waiting in a blocking command.
 - Commands sent with the pool's methods share connections and seldom wait; take a connection only for `WATCH` and blocking commands.
 - Raise the pool's size or its wait timeout if the load really needs it.
@@ -5535,6 +5544,8 @@ Another `giong dev` is running for the same project: `.giong/dev.json` names its
 
 `giong dev stop` gives it when the one that runs is another user's, in a project that several users share: only that user can stop it.
 
+It is also this error when the one that runs builds in the [build sandbox](E5089.md) and the new command is for builds outside it, or the other way round. A running `giong dev` keeps to the flag or the `GIONG_BUILD_SANDBOX` that it was started with. A line of `Cargo.toml` it reads again when the file changes.
+
 ## How to fix it
 
 - Use the one that runs: it rebuilds and restarts on every save. `giong dev status` says where it serves and how its last build went; `giong dev logs` prints the service's output (all of it is in `.giong/dev.log`).
@@ -6027,6 +6038,49 @@ Most often the page was opened without the printed address: by typing `127.0.0.1
 
 [All error codes](README.md)
 "#),
+    (5052, r#"# GIONG-E5052: the build sandbox cannot be used here
+
+Raised by the `giong` command (giong-cli), only when the build sandbox is switched on (by `--sandbox`, `GIONG_BUILD_SANDBOX=1` or a line in the project's `Cargo.toml`), or when that line cannot be read as on or off. In JSON output: `"code": "GIONG-E5052"`. The command could not do its job: it exits with 2 and nothing was built.
+
+## What happened
+
+The build sandbox is a build in which build scripts and procedural macros have no network and do not see your home directory. Something asked for it, and the message says what, in brackets: the flag, the variable, or `build-sandbox` with the file and the line. giong then builds that way or not at all, and here it cannot:
+
+- the system is not Linux, or its processor is neither x86-64 nor arm64;
+- the kernel is older than Linux 5.19: before 5.13 it has no Landlock, and the first version of that lets no program move a file to another directory, which every compiler run does;
+- Landlock is not built in, or it is turned off at boot (`landlock` is missing from the `lsm=` list), or a container's seccomp profile refuses it;
+- giong itself runs inside so many sandboxes that the kernel has no place for more: Landlock takes 16 of them, one in another, and a build needs two;
+- system calls cannot be handed to giong to judge (seccomp's user notification): a container's seccomp profile refuses that, or something around giong, such as a container manager that answers system calls itself, already has the one place there is for it;
+- the project's directory, or that of its vendored crates, holds your home directory, so there is no way to let the one be read and hide the other;
+- the target directory (`CARGO_TARGET_DIR`, `build.target-dir`, `build.build-dir`) has the project, your home directory or cargo's in it: every crate reads what a build makes, so it needs a directory of its own;
+- `HOME` is not set, so giong does not know what to hide, or a path is not valid UTF-8;
+- the project has so many `.env` files, or so many parts, that their paths together are longer than 120,000 characters, which giong passes on in one variable;
+- the `giong` program was replaced or removed while it ran, as an update under a running `giong dev` does: cargo would start the new one around compilers and build scripts, for a build that the old one began;
+- the project's line was saved while `giong test` ran: the tests for the second driver would be built in the sandbox after the first ones were built outside it, so run it again;
+- the command builds in a way the sandbox does not cover yet: `giong dev --warm`, a cross build with `cargo zigbuild`, another project's `--manifest-path` after `--`, and `giong upgrade` where it builds the `giong` command itself with `cargo install` (only the variable counts there: a project's line is for the builds of the project, and giong says that this one is not in the sandbox).
+
+On macOS and Windows, which have no sandbox yet, only the flag and the variable end in this error. A project's line does not, since a team shares the file: the build goes on without the sandbox and says so, on standard error and as a note in `build_sandbox` of the JSON document.
+
+The line itself is this error when it says neither on nor off: a value that is not `true` or `false`, a key that giong does not know in `[workspace.metadata.giong]` or `[package.metadata.giong]`, or two lines in one file that contradict each other. The message names the file and the line.
+
+`the build sandbox could not run a part of this build` means that one compiler run or build script could not be put in its sandbox, so that program did not run and the build failed. In cargo's own output the same is `the build sandbox could not start, so nothing ran`. The reason follows: the kernel's, that a profile has `rpath = true`, which the sandbox does not cover, or that the compiler was to read arguments from a file (`@file`), which the sandbox does not see.
+
+## How to fix it
+
+- To build without the sandbox: `--no-sandbox` for this build, `GIONG_BUILD_SANDBOX=0` for this machine, or `build-sandbox = false` in the project's `Cargo.toml` for everyone who works on it. The flag goes before the variable, and that before the project's line. `giong upgrade` has no flag; the variable works there too.
+- Write the line as `build-sandbox = true` or `build-sandbox = false`, under `[workspace.metadata.giong]` in the workspace's `Cargo.toml`, or under `[package.metadata.giong]` in that of a package that is in no workspace.
+- Start giong again when it was updated: `giong dev stop`, then `giong dev`.
+- `giong doctor` says whether the sandbox works on this machine, or why not, and has this error when the project or the variable asks for one that does not.
+- Run giong outside the sandboxes it is in, or fewer of them, where the message says that there are too many.
+- To update a `giong` command that came from `cargo install`: take the published binary with the install script, or `GIONG_BUILD_SANDBOX=0 giong upgrade`.
+- `cat /sys/kernel/security/lsm` lists what the kernel has; `landlock` must be in it. In a container the host's kernel counts, and the container's seccomp profile must let `landlock_create_ruleset`, `landlock_add_rule`, `landlock_restrict_self` and `seccomp` through. Where the reason names seccomp's user notification, turn off the container manager's interception of system calls for this container, or build in another one.
+- Move a project out of the home directory's top level into a directory of its own.
+- Give the build a target directory of its own, `target` in the project as cargo has it or one that nothing else is in.
+- Leave `rpath` out of the profiles in `Cargo.toml`, and `-C rpath` out of `RUSTFLAGS`.
+- Write flags into `RUSTFLAGS` themselves instead of `@file`. If you set no such flag, a build script did (`cargo::rustc-cfg=@...`), which no honest one has a reason for: read the `build.rs` of the crate that did not compile.
+
+[All error codes](README.md)
+"#),
     (5053, r#"# GIONG-E5053: the dashboard's port is in use
 
 Raised by the `giong` command (giong-cli): `giong dashboard`. In JSON output: `"code": "GIONG-E5053"`.
@@ -6514,10 +6568,13 @@ Raised by the `giong` command (giong-cli): `giong fix`. In JSON output: `"code":
 
 A fix found by `giong check` names bytes of a file that no longer hold the code it was found in (the file changed after the check), or two fixes change the same code. That fix was not applied; the others were.
 
+With the build sandbox on (`--sandbox`, `GIONG_BUILD_SANDBOX=1`, or `build-sandbox = true` in `Cargo.toml`) there is a second cause, and the finding says so: the suggestion is the compiler's, and procedural macros of crates that are not yours ran in that compiler. A macro can write what looks like a suggestion of the compiler, and `giong fix` would put it into your source, where it stays. The finding shows the change instead.
+
 ## How to fix it
 
 - Run `giong fix` again: it checks the code afresh first.
 - If it repeats, apply the fix by hand from `giong check`'s message.
+- When macros are the cause: read the change in the finding, and make it by hand if it is right. `giong fix --no-sandbox` applies all of them; those macros then also run without a sandbox.
 
 [All error codes](README.md)
 "#),
@@ -6575,11 +6632,13 @@ Raised by the `giong` command (giong-cli): `giong test`. In JSON output: `"code"
 
 A run of the suite went on longer than `--timeout` seconds (1800 by default), so `giong test` stopped cargo and every test process it had started. The finding names the tests libtest reported as running for over 60 seconds. A test that waits for a reply, a lock or a message that never comes runs for ever.
 
+With [the build sandbox](../design/build-sandbox.md) on, the tests are built before the first run, and that counts to its time. When the limit is reached while they are built, the finding says so.
+
 ## How to fix it
 
 - Run the named test alone: `cargo test <name> -- --nocapture`, and see where it waits.
 - Give every wait for another party a deadline: `giong::time::timeout(duration, fut)`. A test then fails with the reason instead of hanging.
-- For a suite that is slow rather than stuck, raise the limit: `giong test --timeout 3600`, or `--timeout 0` for none.
+- For a suite that is slow rather than stuck, raise the limit: `giong test --timeout 3600`, or `--timeout 0` for none. The same goes for a first build that has much to compile.
 
 [All error codes](README.md)
 "#),
@@ -6604,12 +6663,83 @@ Raised by the `giong` command (giong-cli): `giong test`. In JSON output: `"code"
 
 ## What happened
 
-`.env` holds the service's configuration (`DATABASE_URL`, `REDIS_URL`, ...), and `giong test` gives its variables to the tests. A variable that changes how cargo or rustc build (`RUSTFLAGS`, `RUSTDOCFLAGS`, anything starting with `CARGO`, `RUSTC` or `RUSTUP_`) would change the build of the tests, and only under `giong test`, so it was left out.
+`.env` holds the service's configuration (`DATABASE_URL`, `REDIS_URL`, ...), and `giong test` gives its variables to the tests. A variable that changes how cargo or rustc build (`RUSTFLAGS`, `RUSTDOCFLAGS`, anything starting with `CARGO`, `RUSTC` or `RUSTUP_`, `GIONG_BUILD_SANDBOX`, and `RUSTDOC` in the [build sandbox](E5089.md), which has a program of its own around rustdoc) would change the build of the tests, and only under `giong test`, so it was left out.
 
 ## How to fix it
 
 - Put build settings where cargo reads them for every command: `.cargo/config.toml` (`[build] rustflags = [...]`, `[build] target-dir = "..."`), or the shell.
+- Whether builds run in the build sandbox is for a flag, the shell or a line of `Cargo.toml` to say: `build-sandbox = true` under `[package.metadata.giong]`, or `GIONG_BUILD_SANDBOX=1` in the shell.
 - Delete the variable from `.env`.
+
+[All error codes](README.md)
+"#),
+    (5089, r#"# GIONG-E5089: the build sandbox refused what a crate did at build time
+
+Raised by the `giong` command (giong-cli) and printed inside cargo's own output, only when the build sandbox is on: by `--sandbox`, by `GIONG_BUILD_SANDBOX=1`, or by `build-sandbox = true` in the project's `Cargo.toml`, which `giong new` writes on Linux. In JSON output: `"code": "GIONG-E5089"`. An error: the build stops, and the command exits with 1, or with 2 where it could not do its job without the build (`giong fix`, `bench`, `image`).
+
+## What happened
+
+A build runs code of your dependencies: their build scripts (`build.rs`) and their procedural macros, which run inside the compiler. With the sandbox on, that code has no network, sees neither your home directory nor the `.env` files of your project nor variables that look like secrets, and writes only its own output.
+
+The crate the finding names asked for something else. Each line under it is one thing the sandbox refused, such as `connecting to 203.0.113.7:80`, `looking up a host on the network` (for a download, mostly), `reading /home/you/.ssh/id_ed25519`, `running a program it had made`, or `writing to` another crate's output. None of it took place.
+
+Some lines are not about what is in a file:
+
+| The line begins with | What the crate tried |
+|---|---|
+| `making`, `removing`, `renaming`, `linking to` | to make or remove a file, a directory or a link, or to give a file another name, where it may only read |
+| `changing the mode of`, `the owner of`, `the times of`, `the attributes of`, `the flags of`, `the length of` | `chmod`, `chown`, `touch`, `setfacl` or `setfattr`, `chattr`, `truncate`, on a file that is not its own. An access list opens a file to others as a mode does, and by a source's time cargo decides what to build again |
+| `reading the attributes of` | extended attributes of a file that it may not read. `ls -l` does this too, so it does not fail a build |
+| `changing the priority or the limits of` | of a process that the build did not start, or (`another process`) the limits of one that it did: a program may set its own only |
+| `typing into the terminal` | commands for the shell that you go back to after the build |
+| `reading the variable ...`, `reading a variable, maybe one of those that it does not get` | the program ended over an environment variable that giong keeps from it, since it looks like a secret (below). The second is said when the program did not name the variable: one of the list, or one that is set nowhere |
+| `asking ... for something else than data (ioctl ...)` | a request to a device or a file system that giong does not know as harmless |
+| `a system call that this giong does not know` | a call of a kernel newer than this giong. The program was told that the kernel does not have it, and most programs then do without |
+| `running a 32-bit program` | to start one that is made for 32-bit processors. Each of its system calls is refused, so it ends at once |
+
+Which variables are kept from it: those that lead to your session (`SSH_AUTH_SOCK`, `DOCKER_HOST`, `KUBECONFIG`, `XDG_...` and others), and those that may hold a secret. That is judged by a word in the name (`TOKEN`, `SECRET`, `PASSWORD`, `PASS`, `CREDENTIALS`, `AUTH`, `JWT`, `DSN` and others, or `KEY` after a word such as `API` or `ACCESS`; `..._PWD` when it is not a directory), or by the value: a URL with a password in it, a well-known kind of token, or a connection string or header with one in it (`password=...`, `authorization: basic ...`).
+
+There are two kinds, told apart by the title:
+
+- *asked for what no build needs*: the build fails even when the crate hid the refusal and ended well. This is what a hijacked crate looks like: on 2026-08-20, arrayref 0.3.10 and two other crates were published with a dependency whose build script fetched a program from a raw address, ran it and read the browser's saved logins.
+- *failed after the sandbox refused something it asked for*: the build script or the compiler failed by itself, and what was refused may be why (a library in a place the sandbox does not know, or a variable that it does not get, say).
+
+The crates of your own project get the same sandbox. They, and the macros they use, may also read the project (but no `.env` in it, nor a file of it that a `.env` is a link to) and ask git about it, with the settings in `/etc/gitconfig` and without those in your home directory. The project is the whole git repository that the workspace is in, or the workspace where there is none or where your home directory is in the repository too; the same goes for a path dependency, if its `Cargo.toml` is in git there, and any other gets its own directory. One of these files that is committed just as it is can be read, since `.git` has it. giong asks git about both, so it needs `git` in the `PATH`.
+
+`an example in the documentation of ...` is your own code: rustdoc compiles and runs the examples in one go, so they are in the sandbox too, unlike the other tests.
+
+For a procedural macro, the crate is found from the code on the compiler's stack at the moment of the call, so its name is the library's (`evil_macro` for `evil-macro`).
+
+`writing cargo's message ... in cargo's place` is different: code in a compiler printed a line that looks like one of cargo's own messages, such as the one that says which program was built, which `giong dev` starts. Nothing tells which macro wrote it, so the line names all that the crate uses. `the build's output says that the program ... is ...` is the same thing found later: a message named a file that is not where cargo puts the project's programs. giong neither started nor copied it.
+
+## How to fix it
+
+- For a message in cargo's place: read the source of the macros it names, and of the macros that those crates use, starting with what was added or updated last.
+- For the first kind: do not build the crate outside the sandbox before you have read its source (`~/.cargo/registry/src/*/<crate>-<version>/`, starting with `build.rs`). Go back to a version you trust with `cargo update <crate> --precise <version>`, or remove the crate, and report it to its registry.
+- If it is a crate that is meant to do this, there is no permission for a single crate yet. What to do instead:
+  - It downloads something (a prebuilt library, the files of a web page): most such crates take what you have downloaded yourself, by a variable with a path or a feature, which their documentation names. `utoipa-swagger-ui` has the feature `vendored`.
+  - It is a macro that asks a database about a query, as `sqlx::query!` does: run `cargo sqlx prepare` and build with `SQLX_OFFLINE=true`. sqlx 0.8 also reads a `.env` beside the `Cargo.toml` then, and ends when it may not, so the file has to have another name or place.
+  - It builds a C library with its own `configure` script, which runs small programs that it has just compiled (`running a program it had made`, in the crate's own `out` directory): the allocators `tikv-jemalloc-sys` and `jemalloc-sys` do that. Use the library of your system, where the crate has a feature or a variable for it (for those two `JEMALLOC_OVERRIDE`, with the path of the library).
+  - Otherwise build without the sandbox (below).
+- For a request or a system call that giong does not know, in a crate you trust: a newer giong may know it. If not, report the number that the line gives.
+- For the second kind: the path in the finding says what was missing. Install the library or tool in a system directory (`/usr`, `/opt`), or build without the sandbox.
+- For a variable that is no secret and only has a name like one, also in `[env]` of cargo's settings, give it another name. One that is a secret is better read by the program when it starts than built into it.
+- For a crate of your own: have its build script do without what the line names, such as by reading a file of the project in place of one in your home directory, by writing generated code to `OUT_DIR` in place of the source tree, or by removing what is in `OUT_DIR` and not that directory itself.
+- For a file beside the workspace that is a part of your project: put the whole into one git repository (`git init` at the top will do, as in a container whose image was made without `.git`). For a file outside the directory of a path dependency, in its workspace, say: add that one's `Cargo.toml` to its repository (`git add`, after `git init` where there is none). That is of no use without `git` in the `PATH`, nor where `.git` is a link or was made with `--separate-git-dir`.
+- For a file with `(a .env leads to it)` behind its name: `git add` it as it is, or let the `.env` be a file of its own.
+- For a file that the project's own crates may read, in a directory with a `.env` in it: it was made or replaced while the build ran. Build again.
+- For a file of a very large repository (more than a million names beside the workspace and its packages): directories beside the workspace are closed there. Move the file into the workspace, or build without the sandbox.
+- For `running` a program that lies beside a linker, outside the system's directories: only the linker that your settings name is known. Install both in a system directory (`/usr`, `/opt`).
+- For `running` a script of the project: start it with its interpreter (`sh tools/gen.sh`), since the project is read and not run.
+- For a linker map or another file that flags have the linker or the compiler write (`-Wl,-Map=...`): leave the flag out, or build without the sandbox.
+- For `~/.cargo/config.toml`, when a build script of yours or a macro starts cargo: the file has something in it that is called a secret or looks like one, so it stays closed. Tokens belong into `~/.cargo/credentials.toml` (`cargo login` writes them there).
+- To build without the sandbox: `--no-sandbox` for one build, `GIONG_BUILD_SANDBOX=0` for this machine, or `build-sandbox = false` in the project's `Cargo.toml` for everyone who works on it. There is no switch for a single crate: every build script and macro of the project then runs with your files, your variables and the network.
+
+## What it says of an earlier build
+
+Nothing. cargo does not run a build script or compile a crate again when nothing changed, so what was built before the sandbox was switched on, or by an editor or a plain `cargo build` in the same target directory, is taken as it is. To have everything built in the sandbox once, run `cargo clean` first.
+
+What the sandbox covers, and what it does not: [docs/design/build-sandbox.md](../design/build-sandbox.md).
 
 [All error codes](README.md)
 "#),
@@ -6721,6 +6851,7 @@ Raised by the `giong` command (giong-cli): `giong upgrade`. In JSON output: `"co
 
 - Update it the way it was installed: `curl -fsSL https://giong.run/install.sh | GIONG_VERSION=<v> sh` (Windows: `install.ps1` with `$env:GIONG_VERSION`), or `cargo install giong-cli --locked --version <v>`.
 - For a project, `giong upgrade --to <this command's version>` moves it without updating the command.
+- `cargo install` builds outside the [build sandbox](E5052.md), so with `GIONG_BUILD_SANDBOX=1` the update ends in `GIONG-E5052` instead.
 - Behind a mirror of the release downloads, set `GIONG_DOWNLOAD_URL`, as for the install script.
 
 [All error codes](README.md)

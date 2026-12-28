@@ -229,6 +229,22 @@ async fn exchange(a: &TlsStream, b: &TlsStream) {
         assert!(back == pieces, "the pieces are handed back");
         assert!(got == whole, "vectored write");
     }
+    // Into a buffer with less room than a record has data, and with more.
+    for (from, to, most) in [(a, b, 10_000), (b, a, 100_000)] {
+        let into = async {
+            let mut got = Vec::new();
+            while got.len() < whole.len() {
+                got.reserve_exact(most);
+                let (received, back) = to.recv_into(got).await;
+                assert_ne!(received.unwrap(), 0, "closed early");
+                got = back;
+            }
+            got
+        };
+        let ((res, _), got) = both(from.write_all(whole.clone()), into).await;
+        res.unwrap();
+        assert!(got == whole, "received into a buffer");
+    }
     // A file: whole, a range across record boundaries, and past its end.
     let file_data: Vec<u8> = (0..1_000_003u32).map(|j| (j % 253) as u8).collect();
     let file = TempFile::new(&file_data);
@@ -480,6 +496,57 @@ fn every_cipher_suite_goes_through_the_kernel_in_both_roles() {
                 .count() as u64;
             assert!(ktls_stats().offloaded >= before.offloaded + offloaded);
         }
+    }
+}
+
+/// A large buffer keeps its last `RECV_INTO_SPARE` bytes free also when the
+/// data comes from the kernel, or was decrypted before and waits: giong-http
+/// asks for the rest of a body and that much more, and what comes after the
+/// body is another request.
+#[test]
+fn receiving_into_a_large_buffer_leaves_the_spare_bytes_free() {
+    const WANT: usize = 64 * 1024;
+    let mut modes = vec![Ktls::Off];
+    if kernel_tls() {
+        modes.push(Ktls::Required);
+    }
+    let pki = pki();
+    // TLS 1.2 needs no key updates of the kernel.
+    let suite = Some(suites::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256);
+    for mode in modes {
+        let acceptor = pki.acceptor(suite, mode);
+        let connector = pki.connector(suite, mode);
+        let runtime = giong::Builder::new().recv_buffers(16, 256 * 1024);
+        let receiving = async move {
+            let (server, client) = tls_pair(acceptor, connector).await;
+            let sent: Vec<u8> = (0..8_000_000u32).map(|i| (i % 251) as u8).collect();
+            let receive = async {
+                let (mut got, mut largest) = (Vec::new(), 0);
+                while got.len() < sent.len() {
+                    // The client gets ahead; then a small buffer, so that
+                    // most of what is decrypted here waits for the large one.
+                    giong::yield_now().await;
+                    for room in [1000, WANT + TlsStream::RECV_INTO_SPARE] {
+                        if got.len() == sent.len() {
+                            break;
+                        }
+                        let (n, piece) = server.recv_into(Vec::with_capacity(room)).await;
+                        let n = n.unwrap();
+                        assert!(n > 0 && n <= WANT, "{n} bytes, {mode:?}");
+                        assert_eq!(n, piece.len());
+                        largest = largest.max(n);
+                        got.extend_from_slice(&piece);
+                    }
+                }
+                (got, largest)
+            };
+            let ((res, sent), (got, largest)) = both(client.write_all(sent.clone()), receive).await;
+            res.unwrap();
+            assert!(got == sent, "what was sent, {mode:?}");
+            largest
+        };
+        let largest = runtime.block_on(receiving).unwrap();
+        println!("{mode:?}: {largest} bytes at most");
     }
 }
 

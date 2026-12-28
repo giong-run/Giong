@@ -53,6 +53,8 @@ use crate::buf::{BufPool, RecvBuf};
 use crate::error::Code;
 use crate::sys::{MsgHdr, PathChar, RawFile, RawSock, SockAddr, SockLen};
 
+#[cfg(target_os = "linux")]
+pub(crate) use budget::give_back_budget;
 #[cfg(feature = "unstable-record")]
 pub(crate) use budget::{budget_left, set_budget_left};
 pub(crate) use budget::{refill_budget, spend_budget, spend_or_yield, yield_to_others};
@@ -866,8 +868,9 @@ fn fd_num<T: Copy>(fd: T) -> i64 {
 
 /// Runs a non-blocking send for [`Driver::try_send_to`]: its result, or
 /// `None` when the socket is full or the task's budget is spent.
-// Inlined into the send as without recording, which calls it once more.
-#[cfg_attr(feature = "unstable-record", inline(always))]
+// Always inlined: left to itself the compiler makes it a call or not by what
+// else a program holds, and the call costs each small send 24 instructions.
+#[inline(always)]
 fn send_now(mut send: impl FnMut() -> isize) -> Option<i32> {
     if !budget::spend_budget() {
         return None;

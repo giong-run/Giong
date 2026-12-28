@@ -467,3 +467,82 @@ fn machine_only_skips_the_project() {
         .report("doctor");
     assert!(!codes(&v).contains(&"GIONG-E5004".to_string()), "{v:#}");
 }
+
+/// Where every build would fail over the build sandbox, doctor is where one
+/// learns it before the first.
+#[test]
+fn a_build_sandbox_that_cannot_be_had_is_an_error() {
+    if !crate::harness::toolchain("a_build_sandbox_that_cannot_be_had_is_an_error") {
+        return;
+    }
+    let dir = TempDir::new("doctor-sandbox");
+    let line = |v: &str| {
+        let line = format!("\n[package.metadata.giong]\nbuild-sandbox = {v}\n");
+        new_package(&dir, "s", &line);
+    };
+    // HOME: without it nobody knows what the sandbox is to hide.
+    let doctor = |args: &[&str], variable: Option<&str>, home: bool| {
+        let run = giong([&["doctor", "--offline", "--json"], args].concat())
+            .dir(dir.path())
+            .env_remove("GIONG_BUILD_SANDBOX");
+        let run = match variable {
+            Some(v) => run.env("GIONG_BUILD_SANDBOX", v),
+            None => run,
+        };
+        let v = if home { run } else { run.env_remove("HOME") }
+            .run()
+            .report("doctor");
+        let about = |f: &&Value| {
+            f.to_string().contains("build sandbox (") || f.to_string().contains("neither")
+        };
+        let found: Vec<Value> = v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(about)
+            .cloned()
+            .collect();
+        assert!(found.len() < 2, "{v:#}");
+        (found.first().cloned().unwrap_or(Value::Null), v)
+    };
+    line("7");
+    let (f, _) = doctor(&[], None, true);
+    assert_eq!(f["code"], "GIONG-E5052", "{f:#}");
+    assert!(f["title"]
+        .as_str()
+        .unwrap()
+        .contains(": build-sandbox is neither"));
+    // Somebody else decides, or the project is not looked at.
+    assert_eq!(doctor(&[], Some("0"), true).0, Value::Null);
+    assert_eq!(doctor(&["--machine"], None, true).0, Value::Null);
+    let (f, _) = doctor(&["--machine"], Some("ja"), true);
+    assert_eq!(f["code"], "GIONG-E5000", "{f:#}");
+
+    line("true");
+    let (f, v) = doctor(&[], None, false);
+    if !cfg!(target_os = "linux") {
+        // The build goes on without it.
+        assert_eq!(f, Value::Null, "{v:#}");
+        return;
+    }
+    assert_eq!(f["severity"], "error", "{v:#}");
+    let title = f["title"].as_str().unwrap();
+    assert!(
+        title.starts_with("the build sandbox (build-sandbox in ") && title.contains("HOME"),
+        "{title}"
+    );
+    assert!(f["fix"]
+        .as_str()
+        .unwrap()
+        .contains("--no-sandbox for this build"));
+    let (f, _) = doctor(&["--machine"], Some("1"), false);
+    let title = f["title"].as_str().unwrap();
+    assert!(
+        title.starts_with("the build sandbox (GIONG_BUILD_SANDBOX)"),
+        "{title}"
+    );
+    let (f, v) = doctor(&[], None, true);
+    if v["data"]["build_sandbox"]["works"] == true {
+        assert_eq!(f, Value::Null, "{v:#}");
+    }
+}

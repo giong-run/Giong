@@ -414,12 +414,14 @@ fn a_shutdown_waits_for_a_record_and_no_longer() {
         let (no_lease, no_disk) = (Switch::default(), Switch::default());
         let renew = no_lease.fails("renew");
         let append = no_disk.next("append", Fate::Fails);
+        let gone = no_disk.clone();
         let d = quick(faulty(&memory, move |call| match append(call) {
             Fate::Works => renew(call),
             fails => fails,
         }))
-        .workflow("w", async |run: &mut FaultyRun, _: ()| {
+        .workflow("w", async move |run: &mut FaultyRun, _: ()| {
             let step = run.step("long", async |_| {
+                until("the disk is gone", async || gone.is_on()).await;
                 giong::time::sleep(200 * MS).await;
                 Ok(())
             });

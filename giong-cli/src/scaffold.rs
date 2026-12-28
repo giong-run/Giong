@@ -111,6 +111,10 @@ pub struct Options {
     /// Depend on the crates of a giong checkout by path instead of crates.io:
     /// for giong's own CI and for people working on giong.
     pub giong_path: Option<String>,
+    /// Whether the project's builds are in the build sandbox
+    /// ([`crate::buildbox`]): its line in `Cargo.toml` is on, or a comment
+    /// where the sandbox does not work.
+    pub build_sandbox: bool,
 }
 
 impl Options {
@@ -121,6 +125,7 @@ impl Options {
             dbs: Vec::new(),
             tls: false,
             giong_path: None,
+            build_sandbox: true,
         }
     }
 
@@ -400,6 +405,11 @@ debug = false
 lto = "thin"
 strip = true"#;
 
+/// The build sandbox's line, which `{line}` stands for.
+const BUILD_SANDBOX: &str = "[package.metadata.giong]
+# On Linux, giong's builds (not cargo's own) keep the network and secrets from build scripts and macros; false turns that off.
+{line}";
+
 /// The version of the giong crates the project depends on.
 pub const GIONG_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -411,7 +421,18 @@ pub fn context(o: &Options) -> Context {
         .var("crate", crate_name)
         .var("giong_version", GIONG_VERSION)
         .var("default_port", o.template.default_port(o.tls).to_string())
-        .var("profiles", PROFILES);
+        .var("profiles", PROFILES)
+        .var(
+            "build_sandbox",
+            BUILD_SANDBOX.replace(
+                "{line}",
+                if o.build_sandbox {
+                    "build-sandbox = true"
+                } else {
+                    "# build-sandbox = true"
+                },
+            ),
+        );
     for krate in GIONG_CRATES {
         let source = match &o.giong_path {
             Some(checkout) => path_source(checkout, krate),
@@ -971,6 +992,32 @@ mod tests {
             path_source(r"C:\g\", "giong-web"),
             r"path = 'C:\g/giong-web'"
         );
+    }
+
+    #[test]
+    fn every_project_has_the_line_of_the_build_sandbox() {
+        for template in Template::ALL {
+            let mut o = Options::new("x", template);
+            for (works, line) in [
+                (true, "\nbuild-sandbox = true\n"),
+                (false, "\n# build-sandbox = true\n"),
+            ] {
+                o.build_sandbox = works;
+                let files = render(&o).unwrap();
+                let text = &files.iter().find(|f| f.path == "Cargo.toml").unwrap().text;
+                let (_, after) = text
+                    .split_once("\n[package.metadata.giong]\n# ")
+                    .expect("the table and its comment");
+                let (comment, after) = after.split_once('\n').unwrap();
+                assert!(comment.contains("false turns that off"), "{comment}");
+                assert!(
+                    comment.contains("giong's builds (not cargo's own)"),
+                    "{comment}"
+                );
+                assert!(format!("\n{after}").starts_with(line), "{after}");
+                assert_eq!(text.matches("build-sandbox").count(), 1, "{text}");
+            }
+        }
     }
 
     /// examples/rest-api is what `giong new rest-api --db postgres,redis --tls`

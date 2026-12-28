@@ -6,6 +6,7 @@
 
 mod args;
 mod build;
+mod buildbox;
 mod cmd;
 mod code;
 mod dashboard;
@@ -44,6 +45,7 @@ mod state;
 mod store;
 mod template;
 mod tmp;
+mod toml;
 #[cfg(unix)]
 mod unixproc;
 mod versions;
@@ -60,6 +62,11 @@ fn main() -> ExitCode {
     // Nothing giong starts may hold the caller's pipe open (#378, #382).
     #[cfg(windows)]
     noinherit::keep_std_handles();
+    // Started by a cargo that giong sandboxes, not by a person.
+    #[cfg(target_os = "linux")]
+    if let Some(code) = buildbox::role() {
+        return code;
+    }
     let mut argv = Vec::new();
     for (i, a) in std::env::args_os().skip(1).enumerate() {
         match a.into_string() {

@@ -1,0 +1,6 @@
+{"kind": "off", "cpu": 59.29, "wall": 30.24, "load": 2.6, "round": 0}
+{"kind": "off-again", "cpu": 64.84, "wall": 32.88, "load": 2.5, "round": 0}
+{"kind": "on", "cpu": 61.23, "wall": 31.12, "load": 2.3, "round": 0}
+{"kind": "off-again", "cpu": 60.1, "wall": 30.3, "load": 2.2, "round": 1}
+{"kind": "on", "cpu": 62.69, "wall": 32.14, "load": 2.1, "round": 1}
+{"kind": "off", "cpu": 59.66, "wall": 30.23, "load": 2.1, "round": 1}
