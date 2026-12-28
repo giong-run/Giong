@@ -974,6 +974,52 @@ measured. In the raw QUIC row quinn's test server runs on Tokio's current-thread
 number of workers, so that row is quinn on one thread (94% of a core) against giong on four workers
 (113% of a core).
 
+### The native engine
+
+giong-quic's own engine (feature `unstable-native-quic`, `GIONG_QUIC_ENGINE=native`) against
+quinn-proto, its default one, and quinn, on 2026-12-25 in a 4 vCPU VM: one server core, medians of
+6 rounds with the order rotated
+([results](../bench/results/quic/native-engine-2026-12/README.md), `bench/quic.sh` and
+`bench/quic-path.sh`):
+
+| | quinn on Tokio | giong-quic (quinn-proto) | giong-quic, native engine |
+|---|---:|---:|---:|
+| `rr`: requests/s | 183.1k | 194.8k | 207.9k |
+| `rr`: CPU per request | 5.30 µs | 4.98 µs | 4.27 µs |
+| `bulk`: Gb/s | 6.41 | 7.15 | 8.04 |
+| `bulk`: CPU per KiB | 1,268 ns | 1,136 ns | 1,014 ns |
+| `bulk`, the answer written from a slice: Gb/s | 4.88 | 5.03 | 6.03 |
+
+- **Bulk transfers 10 to 17% faster than on quinn-proto.** Small requests 3 to 6%, less than the
+  rounds differ.
+- **Hand large answers over as `Bytes`** (`write_chunk`). `write_all` from a slice copies them,
+  which cost a quarter to a third of the throughput on this host, on quinn as well.
+- **On long paths the sender's engine takes less CPU too**: 1,558 ns a KiB against quinn-proto's
+  1,720 at 1 Gbit/s and 100 ms of round trip, where it took 10,408 before December 2026, a pass over
+  everything in flight for each ACK.
+- **Under random loss** (100 Mbit/s, 50 ms) a transfer takes 13% less time than on quinn-proto at
+  0.1% and 7% less at 1%; **1% more at 3% and 5.5% more at 5%** to a quinn-proto receiver, where it
+  counts CUBIC's Reno-friendly window as RFC 9438 does and quinn-proto as RFC 8312 did; 3% less and
+  1% less with the native engine on both sides, which holds ACKs back for less long after a loss.
+- **With more loss quinn-proto is clearly faster with long transfers**: 1 MiB takes the native
+  engine 12% longer at 5% loss and 2 ms of round trip and 6% at 10 ms, and from 10% loss on it is
+  slower everywhere: 1.15 to 1.69 times as long at 10%, 1.39 to 2.97 times at 20% and 1.59 to 3.23
+  times at 30%, the most at 2 ms. On a kept connection answers of 1 kB are level, those of 10 kB
+  take 8 to 24% longer at 5 to 20% loss and those of 100 kB 15 to 49% longer from 5% on. At 30% loss
+  13 of 600 such connections that carry 100 kB answers were lost, 8 on quinn-proto.
+- **On a path that reorders packets** (1% of them overtaken by 1 to 20 later ones, 100 Mbit/s, 50
+  ms) it gets 81.0 Mbit/s where quinn-proto gets 3.3; of a link the two share, more than half (75%
+  at 20 Mbit/s and 50 ms with 0.1% reordered). Reordering by more than 192 packets or half a round
+  trip still costs it most of the rate.
+- After 1 MB each way a quiet connection holds 16 KB (client) and 11 KB (server), 35 and 34 on
+  quinn-proto. With exact timers it sends about a third more datagrams for that megabyte, 3% more with
+  timers of 1 ms, as giong's are.
+- An idle HTTP/3 connection takes 16.1 KB on it, 33.2 on quinn-proto
+  ([`bench/results/h3-idle/`](../bench/results/h3-idle/README.md)).
+- Two hours of HTTP/3 connections that come and go, on io_uring and again on epoll (8.7 million
+  requests, none failed), are its longest soak so far, and it has not run on bare metal yet. What it
+  does under loss, reordering and after a transfer is from simulated paths.
+
 ## Benchmark lab
 
 [`bench/lab`](../bench/lab/README.md) drives giong, Tokio, Monoio and Glommio with the same

@@ -82,6 +82,17 @@ async fn step(sock: &UdpSocket, c: &mut Connection) {
     }
 }
 
+/// Whether the system's network carries ECN marks from one of these sockets
+/// to the other: Linux does, gVisor drops the ones asked for in a send.
+async fn carries_marks(from: &UdpSocket, to: &UdpSocket) -> bool {
+    let options = SendOptions::new().ecn(EcnCodepoint::Ect0.bits());
+    let addr = to.local_addr().unwrap();
+    let (sent, _) = from.send_to_with(vec![0], addr, &options).await;
+    sent.unwrap();
+    let (got, _) = to.recv_from().await.unwrap();
+    got.ecn() == EcnCodepoint::Ect0.bits()
+}
+
 #[test]
 fn our_client_and_server_echo_over_udp() {
     giong::Builder::new()
@@ -92,8 +103,9 @@ fn our_client_and_server_echo_over_udp() {
             let server_addr = server_sock.local_addr().unwrap();
             let client_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
             // The kernel says which ECN bits each datagram came with.
-            let ecn =
-                server_sock.set_recv_ecn(true).is_ok() && client_sock.set_recv_ecn(true).is_ok();
+            let ecn = server_sock.set_recv_ecn(true).is_ok()
+                && client_sock.set_recv_ecn(true).is_ok()
+                && carries_marks(&client_sock, &server_sock).await;
 
             let server = giong::spawn(async move {
                 let (first, peer) = server_sock.recv_from().await.unwrap();
@@ -169,9 +181,10 @@ fn our_client_and_server_echo_over_udp() {
                 );
             }
             assert!(back == msg);
-            // Loopback passes ECN marks on: validated.
-            if ecn && cfg!(target_os = "linux") {
-                assert!(c.ecn_capable(), "ECN validated over loopback");
+            // Validated where the marks arrive, and given up where they do
+            // not, without a loss to the transfer.
+            if cfg!(target_os = "linux") {
+                assert_eq!(c.ecn_capable(), ecn, "ECN validated over loopback");
             }
             c.close(Instant::now(), 0, "done");
             // Closing, then draining: a CONNECTION_CLOSE the path lost goes

@@ -1801,7 +1801,7 @@ Raised by giong-http's server, to a handler reading a request body as a stream. 
 
 ## What happened
 
-The body ended before its end. Either the client closed the connection, cancelled the request (an HTTP/2 client resets its stream with `RST_STREAM`) or sent nothing for the server's `request_timeout` (each piece of a streamed body gets that long, counted from the one before; the whole body has no deadline), or sent it slower on average than `Server::min_body_rate` asks once its grace period was over (the message then names `min_body_rate`), or the handler had already returned its response, so the connection stopped reading the body. The second happens to a `BodyStream` kept past the response, in a task of its own for example.
+The body ended before its end. Either the client closed the connection, cancelled the request (an HTTP/2 or HTTP/3 client resets its stream) or sent nothing for the server's `request_timeout` (each piece of a streamed body gets that long, counted from the one before; the whole body has no deadline), or sent it slower on average than `Server::min_body_rate` asks once its grace period was over (the message then names `min_body_rate`), or the handler had already returned its response, so the connection stopped reading the body. The second happens to a `BodyStream` kept past the response, in a task of its own for example.
 
 ## How to fix it
 
@@ -1818,7 +1818,7 @@ Raised by giong-http's server, to a handler reading a request body as a stream. 
 
 The request body uses `Transfer-Encoding: chunked`, and its framing is broken: a chunk size that is not hexadecimal, a chunk not followed by CRLF, a line longer than 4 KiB, or more than 16 KiB of chunk extensions in all. The pieces before the broken framing were delivered. The connection closes after the response.
 
-Over HTTP/2 the client broke a rule of the request's stream instead: a body longer or shorter than its `content-length`, or more data than the flow-control window allowed. The server resets the stream (`RST_STREAM`); the connection goes on.
+Over HTTP/2 and HTTP/3 the client broke a rule of the request's stream instead: a body longer or shorter than its `content-length`, a frame that does not belong there, or, over HTTP/2, more data than the flow-control window allowed. The server resets the stream; the connection goes on, unless the fault was one of the whole connection.
 
 ## How to fix it
 
@@ -1920,7 +1920,7 @@ A header block within that size whose fields decode to more than `max_head_size`
 "#),
     (1119, r#"# GIONG-E1119: invalid HTTP response
 
-Raised by giong-http's `Response::try_header` and `Response::try_new`, for a response a handler builds that cannot be sent as written. In code: `giong::error::Code::HttpInvalidResponse`.
+Raised by giong-http's `Response::try_header`, `Response::try_new` and `SetCookie::try_new`, for a response a handler builds that cannot be sent as written. In code: `giong::error::Code::HttpInvalidResponse`.
 
 ## What happened
 
@@ -1928,6 +1928,7 @@ One of these:
 
 - A header name is not a token: it is empty, or has a space, a colon or another character a header name cannot have.
 - A header value has a line break or another control character (a tab is allowed). A line break in a value would end the header and start another one of the client's choosing, which is how response splitting works.
+- A cookie's name is not a token, or its value has a space, a `"`, `,`, `;` or `\`, a control character or one that is not ASCII: a `;` would start an attribute of the client's choosing. Or the two are longer than 4,096 bytes, and browsers would drop the cookie without a word.
 - A status is outside `200..=599`. Interim responses (1xx) are sent by the server itself.
 
 The message names the header and where the bad byte is, without repeating the value.
@@ -1935,8 +1936,9 @@ The message names the header and where the bad byte is, without repeating the va
 ## How to fix it
 
 - Check values that come from the request or from outside the program (a redirect target from a query parameter, a file name for `Content-Disposition`, a status from a backend) before putting them in a response, and answer `400 Bad Request` when they are not valid. `try_header` and `try_new` do the check: answer with your own error when they fail.
+- For a cookie, encode the value (base64url, hexadecimal), or better keep the data on the server and send a random id.
 - For a status passed on from another service, map what is outside `200..=599` to `502 Bad Gateway`.
-- `Response::header` and `Response::new` panic on the same input: keep them for names, values and statuses written in the code.
+- `Response::header`, `Response::new` and `SetCookie::new` panic on the same input: keep them for names, values and statuses written in the code.
 
 [All error codes](README.md)
 "#),
@@ -2344,30 +2346,33 @@ The handler asked for a path parameter that the route which matched does not hav
 "#),
     (1207, r#"# GIONG-E1207: unreadable request body
 
-Raised by giong-web's `Req::json` (feature `serde`): answered with `400 Bad Request` for a body that is not valid JSON, and `422 Unprocessable Content` for valid JSON of the wrong shape. In code: `giong::error::Code::WebBadBody`.
+Raised by giong-web's `Req::json` and `Req::form` (feature `serde`): answered with `400 Bad Request` for a body that is not valid JSON, or a form that is not valid percent-encoding, and `422 Unprocessable Content` for one of the wrong shape. In code: `giong::error::Code::WebBadBody`.
 
 ## What happened
 
-The body could not be turned into the type the handler expects. The detail quotes serde_json with the line and column: a syntax error or a body cut short (`400`), or a missing field, an unknown variant, a string where a number belongs (`422`).
+The body could not be turned into the type the handler expects. The detail quotes serde_json with the line and column: a syntax error or a body cut short (`400`), or a missing field, an unknown variant, a string where a number belongs (`422`). For a form it names the field.
 
 ## How to fix it
 
-- For the client: send JSON that matches the API's schema: every required field, each with its type. An empty body is not valid JSON; send `{}` for an object with only optional fields.
-- For the service: make fields that may be absent `Option`, or give them `#[serde(default)]`. Bodies larger than the server's `max_body_size` (1 MiB by default) are refused with `413` before the handler runs.
+- For the client: send JSON that matches the API's schema: every required field, each with its type. An empty body is not valid JSON; send `{}` for an object with only optional fields. In a form, write a `%` as `%25`, a `&` as `%26` and a `+` as `%2B`; each field appears once.
+- For the service: make fields that may be absent `Option`, or give them `#[serde(default)]` (a checkbox that is not checked is not sent at all). A form whose fields may repeat is read as `Vec<(String, String)>`. Bodies larger than the server's `max_body_size` (1 MiB by default) are refused with `413` before the handler runs.
 
 [All error codes](README.md)
 "#),
     (1208, r#"# GIONG-E1208: unsupported Content-Type
 
-Raised by giong-web's `Req::json` (feature `serde`): answered with `415 Unsupported Media Type`. In code: `giong::error::Code::WebUnsupportedMediaType`.
+Raised by giong-web's `Req::json`, `Req::form` (feature `serde`) and `Req::multipart`: answered with `415 Unsupported Media Type`. In code: `giong::error::Code::WebUnsupportedMediaType`.
 
 ## What happened
 
 The handler reads the body as JSON, but the request's `Content-Type` is not a JSON type, or it has none. `application/json`, with or without parameters such as `charset=utf-8`, and `application/*+json` types (such as `application/merge-patch+json`) are accepted.
 
+Likewise `Req::form` takes only `application/x-www-form-urlencoded`, what an HTML form sends, and `Req::multipart` only `multipart/form-data`, what a form with files sends. The detail says which one was expected.
+
 ## How to fix it
 
 - For the client: send `Content-Type: application/json` with a JSON body. Some tools default to `application/x-www-form-urlencoded` (`curl -d`): add `-H 'Content-Type: application/json'`, or use `curl --json`.
+- For an HTML form with a file input: write `<form method="post" enctype="multipart/form-data">` and read it with `Req::multipart`; without the `enctype` the browser sends only the file's name, for `Req::form`.
 
 [All error codes](README.md)
 "#),
@@ -3353,10 +3358,13 @@ Raised by giong-postgres, `Pool::get` and the pool's statement methods (`Pool::q
 
 No pooled connection became free within the pool's wait timeout (5 seconds by default). Every connection was busy the whole time: taken with `Pool::get`, or, for `get`, running shared statements that did not finish in time. The message says which.
 
+Or the pool could not open one. The message then says that none is open, or that all that are open are taken, how many are being opened, and with what error the last attempt to open one failed (`GIONG-E3002` or another). After a failure the pool makes one attempt at a time, and the other tasks wait for it. A server that takes connections and does not answer shows here rather than as `GIONG-E3002` when the wait timeout is shorter than the connect timeout (10 seconds by default).
+
 Tasks waiting in `get` are served in the order they asked, and shared statements stop using a connection while a `get` waits for it, so a `get` waits for the `get`s before it and for the statements already running, not for new ones. The statement methods wait only when every connection is taken with `get` or already carries 1024 statements.
 
 ## How to fix it
 
+- If the message says that none is open, or that the last attempt to open one failed, look at the server and at that error first (see [GIONG-E3002](E3002.md)): a larger pool does not help.
 - Look for statements that hold connections for long: slow queries, transactions left open while doing other work, a `PooledClient` kept after its work is done.
 - Size the pool to the database's cores, not to the number of tasks; more connections than cores make every statement slower.
 - Raise the wait timeout only if requests can afford to wait longer.
@@ -3583,14 +3591,17 @@ The pool also closes a connection given back from `Pool::get` whose session it c
 "#),
     (3109, r#"# GIONG-E3109: MySQL pool wait timed out
 
-Raised by giong-mysql, `Pool::get`. In code: `giong::error::Code::MysqlPoolTimeout`.
+Raised by giong-mysql, `Pool::get` and the pool's statement methods (`Pool::query` and the others). In code: `giong::error::Code::MysqlPoolTimeout`.
 
 ## What happened
 
-No pooled connection became free within the pool's wait timeout (5 seconds by default). Every connection was busy the whole time.
+No pooled connection became free within the pool's wait timeout (5 seconds by default). Every connection was busy the whole time: taken with `Pool::get`, or, for `get`, running shared statements that did not finish in time.
+
+Or the pool could not open one. The message then says that none is open, or that all that are open are taken, how many are being opened, and with what error the last attempt to open one failed (`GIONG-E3102` or another). After a failure the pool makes one attempt at a time, and the other tasks wait for it. A server that takes connections and does not answer shows here rather than as `GIONG-E3102` when the wait timeout is shorter than the connect timeout (10 seconds by default).
 
 ## How to fix it
 
+- If the message says that none is open, or that the last attempt to open one failed, look at the server and at that error first (see [GIONG-E3102](E3102.md)): a larger pool does not help.
 - Look for statements that hold connections for long: slow queries, transactions left open while doing other work.
 - Size the pool to the database's cores, not to the number of tasks; more connections than cores make every statement slower.
 - Raise the wait timeout only if requests can afford to wait longer.
@@ -3781,10 +3792,13 @@ Raised by giong-redis, `Pool::take` and the pool's command methods. In code: `gi
 
 ## What happened
 
-No pooled connection became available within the pool's wait timeout (5 seconds by default): every connection was taken with `Pool::take`, or being opened, the whole time.
+No pooled connection became available within the pool's wait timeout (5 seconds by default): every connection was taken with `Pool::take` the whole time, or, for `take`, carrying shared commands that were not answered in time.
+
+Or the pool could not open one. The message then says that none is open, or that all that are open are taken, how many are being opened, and with what error the last attempt to open one failed (`GIONG-E3202` or another). After a failure the pool makes one attempt at a time, and the other tasks wait for it. A server that takes connections and does not answer shows here rather than as `GIONG-E3202` when the wait timeout is shorter than the connect timeout (10 seconds by default).
 
 ## How to fix it
 
+- If the message says that none is open, or that the last attempt to open one failed, look at the server and at that error first (see [GIONG-E3202](E3202.md)): a larger pool does not help.
 - Look for tasks that hold a `PooledClient` for long, such as one waiting in a blocking command.
 - Commands sent with the pool's methods share connections and seldom wait; take a connection only for `WATCH` and blocking commands.
 - Raise the pool's size or its wait timeout if the load really needs it.
@@ -3868,11 +3882,14 @@ Raised by giong-quic, building a `ServerConfig`, `ClientConfig` or `TransportCon
 
 The configuration cannot work for QUIC. QUIC carries TLS 1.3 only (RFC 9001), so a rustls configuration that allows no TLS 1.3 is refused; QUIC also requires an ALPN protocol to be agreed, so a configuration with no `alpn_protocols` is refused. A transport setting out of range (for example a window larger than 2^62 bytes) is refused too.
 
+Binding an endpoint raises it as well when `GIONG_QUIC_ENGINE` in the environment names an engine this build does not have: `native` without giong-quic's `unstable-native-quic` feature, or any value other than `native` and `quinn`.
+
 ## How to fix it
 
 - Build the rustls configuration with TLS 1.3 enabled (rustls' defaults include it).
 - Set `alpn_protocols`, for example `vec![b"h3".to_vec()]` for HTTP/3.
 - Keep transport settings within the ranges given in their documentation.
+- Unset `GIONG_QUIC_ENGINE`, or build with the feature it needs.
 
 [All error codes](README.md)
 "#),

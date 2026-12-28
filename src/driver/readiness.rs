@@ -1050,6 +1050,11 @@ impl<P: Poller> Readiness<P> {
 
     fn set_slot(&mut self, i: usize, slot: Slot) {
         if self.fds.len() <= i {
+            // To a power of two. Left to double from the first length, the
+            // table for the same sockets was up to twice as large or not by
+            // which of the first two was registered first.
+            let room = (i + 1).next_power_of_two();
+            self.fds.reserve_exact(room - self.fds.len());
             self.fds.resize_with(i + 1, || None);
         }
         self.pollable += usize::from(matches!(slot, Slot::Pollable(_)));
@@ -2847,6 +2852,27 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
+    }
+
+    /// How much memory the table of descriptors takes depends on how many
+    /// there are, and not on which was the first to be registered: of a
+    /// listener and a client's socket it is now one and now the other.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot call epoll_wait or kevent")]
+    fn the_table_of_descriptors_is_as_large_whichever_came_first() {
+        let room = |first: &[usize]| {
+            let mut driver = Readiness::<Platform>::new(BufPool::new(2, 64).unwrap()).unwrap();
+            for &i in first {
+                driver.set_slot(i, Slot::NonBlocking);
+            }
+            for i in 16..2_000 {
+                driver.set_slot(i, Slot::NonBlocking);
+            }
+            driver.fds.capacity()
+        };
+        assert_eq!(room(&[14, 15]), 2_048);
+        assert_eq!(room(&[15, 14]), 2_048);
+        assert_eq!(room(&[]), 2_048);
     }
 
     /// The wait at the end of a runtime ends with a result, and not with a

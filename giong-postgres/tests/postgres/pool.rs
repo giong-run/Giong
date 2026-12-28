@@ -4,7 +4,8 @@ use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
 use std::pin::{pin, Pin};
 use std::rc::Rc;
-use std::task::Poll;
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake};
 use std::time::Duration;
 
 use giong::budget::{Budget, Limits};
@@ -12,6 +13,7 @@ use giong::net::UnixStream;
 use giong::time::{sleep, timeout, Instant};
 use giong_postgres::{Client, ErrorKind, Pool, PooledClient};
 
+use crate::server::SCRAM_USER;
 use crate::transaction::proxy;
 use crate::{run, start};
 
@@ -1154,47 +1156,63 @@ fn a_connection_carries_at_most_1024_statements_at_a_time() {
 #[test]
 fn tasks_waiting_for_room_keep_their_place_when_another_gives_up() {
     run(|s| async move {
-        let pool = Pool::new(s.local(), 1).wait_timeout(Duration::from_secs(20));
-        // Prepared before, so that they are sent in the order they come.
-        let sleep_for = "SELECT pg_sleep($1)";
-        pool.query_one(sleep_for, &[&0.0]).await.unwrap();
-        pool.query_one("SELECT 1", &[]).await.unwrap();
-        // The connection is full until the first of these is done.
-        let mut full = Vec::new();
-        for i in 0..1024 {
+        // The lock that the statement on the full connection waits for.
+        let other = Client::connect(&s.local()).await.unwrap();
+        let lock = "SELECT pg_advisory_lock(1201)";
+        other.query_one(lock, &[]).await.unwrap();
+        // Room for one, so that no two are sent at the same moment.
+        let pool = Pool::new(s.local(), 1)
+            .max_pipeline(1)
+            .wait_timeout(Duration::from_secs(20));
+        let full = giong::spawn({
             let pool = pool.clone();
-            full.push(giong::spawn(async move {
-                if i == 0 {
-                    pool.query_one(sleep_for, &[&1.0]).await.map(drop)
-                } else {
-                    pool.query_one("SELECT 1", &[]).await.map(drop)
-                }
-            }));
-        }
-        while pool.stats().in_flight < 1024 {
+            async move {
+                let sql = "SELECT pg_advisory_xact_lock(1201)";
+                pool.query_one(sql, &[]).await.map(drop)
+            }
+        });
+        while pool.stats().in_flight < 1 {
             sleep(Duration::from_millis(1)).await;
         }
         let served = Rc::new(RefCell::new(Vec::new()));
-        let wait = |n: u32, limit: u64| {
-            let (pool, served) = (pool.clone(), served.clone());
-            giong::spawn(async move {
-                let query = pool.query_one("SELECT 1", &[]);
-                if timeout(Duration::from_millis(limit), query).await.is_ok() {
-                    served.borrow_mut().push(n);
-                }
-            })
-        };
+        let (give_up, _) = giong::sync::broadcast::channel::<()>(1);
         let waiting: Vec<_> = (0..12)
-            .map(|n| wait(n, if n % 2 == 1 { 50 } else { 20_000 }))
+            .map(|n| {
+                let (pool, served) = (pool.clone(), served.clone());
+                let mut gives_up = give_up.subscribe();
+                giong::spawn(async move {
+                    let query = pool.query_one("SELECT 1", &[]);
+                    if n % 3 != 1 {
+                        query.await.unwrap();
+                        served.borrow_mut().push(n);
+                        return;
+                    }
+                    // Dropped while it waits.
+                    let mut query = pin!(query);
+                    let mut told = pin!(gives_up.recv());
+                    poll_fn(|cx| {
+                        assert!(query.as_mut().poll(cx).is_pending(), "{n} was served");
+                        told.as_mut().poll(cx).map(drop)
+                    })
+                    .await;
+                })
+            })
             .collect();
+        while pool.stats().waiting < 12 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        give_up.send(()).unwrap();
+        while pool.stats().waiting > 8 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        let unlock = "SELECT pg_advisory_unlock(1201)";
+        other.query_one(unlock, &[]).await.unwrap();
         for t in waiting {
             t.await.unwrap();
         }
-        assert_eq!(*served.borrow(), [0, 2, 4, 6, 8, 10]);
+        assert_eq!(*served.borrow(), [0, 2, 3, 5, 6, 8, 9, 11]);
         assert_eq!(pool.stats().waiting, 0);
-        for t in full {
-            t.await.unwrap().unwrap();
-        }
+        full.await.unwrap().unwrap();
     });
 }
 
@@ -2248,6 +2266,21 @@ fn closed_port() -> (Option<socket2::Socket>, u16) {
     ((!cfg!(target_os = "macos")).then_some(sock), port)
 }
 
+/// From here on the port of [`closed_port`] takes connections, as many as
+/// `backlog` before the first is accepted.
+fn open_port(closed: Option<socket2::Socket>, port: u16, backlog: i32) -> socket2::Socket {
+    use socket2::{Domain, Socket, Type};
+    let sock = closed.unwrap_or_else(|| {
+        let sock = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        sock.set_reuse_address(true).unwrap();
+        sock.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], port)).into())
+            .unwrap();
+        sock
+    });
+    sock.listen(backlog).unwrap();
+    sock
+}
+
 #[test]
 fn tasks_waiting_while_the_server_is_down_share_one_connect_attempt() {
     run(|s| async move {
@@ -2316,6 +2349,457 @@ fn a_pool_whose_server_stays_down_spaces_its_connect_attempts() {
         pool.query("SELECT 1", &[]).await.unwrap_err();
         pool.query("SELECT 1", &[]).await.unwrap_err();
         assert_eq!(pool.stats().connect_errors, attempts + 1);
+    });
+}
+
+/// A port on which nobody answers yet, and what puts the server on it, for the
+/// first so many connections. It takes others too, and is silent.
+fn down(server: u16) -> (u16, impl FnOnce(usize)) {
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    let (socket, port) = closed_port();
+    let come_up = move |serves: usize| {
+        let listener = TcpListener::from(open_port(socket, port, 128));
+        std::thread::spawn(move || {
+            let mut silent = Vec::new();
+            for (n, client) in listener.incoming().enumerate() {
+                let client = client.unwrap();
+                if n >= serves {
+                    silent.push(client);
+                    continue;
+                }
+                let server = TcpStream::connect(("127.0.0.1", server)).unwrap();
+                for (from, to) in [(&client, &server), (&server, &client)] {
+                    let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut to);
+                        let _ = to.shutdown(Shutdown::Write);
+                    });
+                }
+            }
+        });
+    };
+    (port, come_up)
+}
+
+type Call<'a> = Pin<Box<dyn Future<Output = Result<(), giong_postgres::Error>> + 'a>>;
+
+/// A statement, or a connection taken and given back.
+fn call(pool: &Pool, get: bool) -> Call<'_> {
+    Box::pin(async move {
+        if get {
+            pool.get().await.map(drop)
+        } else {
+            pool.query("SELECT 1", &[]).await.map(drop)
+        }
+    })
+}
+
+/// How `call` ends, soon as nothing holds it up.
+async fn soon(call: Call<'_>) -> Result<(), giong_postgres::Error> {
+    let limit = Duration::from_secs(20);
+    let began = Instant::now();
+    let done = timeout(limit, call).await;
+    // At the end of the time it is polled once more, though nobody woke it.
+    assert!(began.elapsed() < limit, "held up");
+    done.unwrap()
+}
+
+/// A pool whose calls would wait for longer than [`soon`].
+fn patient(config: giong_postgres::Config, max: usize) -> Pool {
+    Pool::new(config, max).wait_timeout(Duration::from_secs(600))
+}
+
+/// The waker of a task that is not polled when woken. (`Waker::noop` needs a
+/// newer Rust than this crate.)
+struct Nobody;
+
+impl Wake for Nobody {
+    fn wake(self: Arc<Self>) {}
+}
+
+/// Polls `call` once for [`Nobody`]. Returns whether it waits.
+fn waits(call: &mut Call<'_>) -> bool {
+    let nobody = Arc::new(Nobody).into();
+    let mut cx = Context::from_waker(&nobody);
+    call.as_mut().poll(&mut cx).is_pending()
+}
+
+/// A call that opens a connection in a pool that failed to, polled once: no
+/// longer the pause between two attempts.
+async fn attempt(pool: &Pool, get: bool) -> Call<'_> {
+    loop {
+        let mut opens = call(pool, get);
+        if waits(&mut opens) && pool.stats().connecting == 1 {
+            return opens;
+        }
+        sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// While a pool cannot connect it makes one attempt at a time, for all. That
+/// was run by the future of the task that asked first: kept without being
+/// polled again, it held up the pool for good, with the server back.
+#[test]
+fn an_attempt_whose_task_is_no_longer_polled_holds_up_nobody() {
+    run(|server| async move {
+        for (max, get) in [(1, false), (1, true), (4, false), (4, true)] {
+            let (port, come_up) = down(server.port);
+            let pool = patient(server.tcp(SCRAM_USER).port(port), max);
+            pool.query("SELECT 1", &[]).await.unwrap_err();
+            come_up(usize::MAX);
+            let kept = attempt(&pool, get).await;
+            for get in [true, false, true] {
+                let other = soon(call(&pool, get)).await;
+                other.unwrap_or_else(|e| panic!("{max}, {get}: {e}"));
+            }
+            // Polled again, it goes on.
+            kept.await.unwrap();
+            let stats = pool.stats();
+            let left = (stats.taken, stats.connecting, stats.waiting);
+            assert_eq!(left, (0, 0, 0), "{stats:?}");
+        }
+    });
+}
+
+/// Nor does one that waited for such an attempt, and was not polled again when
+/// that failed.
+#[test]
+fn a_wait_for_an_attempt_that_is_no_longer_polled_holds_up_nobody() {
+    run(|server| async move {
+        for (max, get) in [(1, false), (1, true), (4, false), (4, true)] {
+            let (port, come_up) = down(server.port);
+            let pool = patient(server.tcp(SCRAM_USER).port(port), max);
+            pool.query("SELECT 1", &[]).await.unwrap_err();
+            let fails = attempt(&pool, get).await;
+            let mut kept = call(&pool, get);
+            assert!(waits(&mut kept));
+            fails.await.unwrap_err();
+            come_up(usize::MAX);
+            let other = loop {
+                match soon(call(&pool, get)).await {
+                    // The pause before the next attempt.
+                    Err(e) if e.kind() == ErrorKind::Connect => {
+                        sleep(Duration::from_millis(1)).await
+                    }
+                    other => break other,
+                }
+            };
+            other.unwrap_or_else(|e| panic!("{max}, {get}: {e}"));
+            // It gets a connection, or the error of the attempt it waited for.
+            if let Err(e) = kept.await {
+                assert_eq!(e.kind(), ErrorKind::Connect, "{e}");
+            }
+        }
+    });
+}
+
+/// A task that gives up while its connection is being opened ends that. When
+/// it is there already, the next one has it.
+#[test]
+fn a_task_that_gives_up_leaves_no_attempt_behind() {
+    run(|server| async move {
+        for get in [false, true] {
+            // Takes connections, and answers none.
+            let (socket, port) = closed_port();
+            let _socket = open_port(socket, port, 8);
+            let pool = patient(server.tcp(SCRAM_USER).port(port), 1);
+            drop(attempt(&pool, get).await);
+            let stats = pool.stats();
+            assert_eq!((stats.connecting, stats.waiting), (0, 0), "{stats:?}");
+            // One that waits for it makes an attempt of its own.
+            let gives_up = attempt(&pool, get).await;
+            let waits = giong::spawn({
+                let pool = pool.clone();
+                async move { call(&pool, true).await }
+            });
+            while pool.stats().waiting == 0 {
+                giong::yield_now().await;
+            }
+            drop(gives_up);
+            assert_eq!(pool.stats().connecting, 0);
+            let own = async {
+                while pool.stats().connecting == 0 {
+                    giong::yield_now().await;
+                }
+            };
+            timeout(Duration::from_secs(20), own)
+                .await
+                .expect("held up");
+            waits.abort();
+
+            let pool = Pool::new(server.tcp(SCRAM_USER), 1);
+            let gives_up = attempt(&pool, get).await;
+            let opened = async {
+                while pool.stats().opened == 0 {
+                    giong::yield_now().await;
+                }
+            };
+            let opened = timeout(Duration::from_secs(20), opened).await;
+            opened.expect("only the task that asked for it opens it");
+            drop(gives_up);
+            let stats = pool.stats();
+            assert_eq!((stats.connecting, stats.connections), (0, 1), "{stats:?}");
+            call(&pool, get).await.unwrap();
+            assert_eq!(pool.stats().opened, 1);
+        }
+    });
+}
+
+/// Who had a connection opened is the first to have it, also when others wait.
+#[test]
+fn a_connection_is_first_for_the_task_it_was_opened_for() {
+    run(|server| async move {
+        let pool = Pool::new(server.tcp(SCRAM_USER), 1);
+        let order = Rc::new(RefCell::new(Vec::new()));
+        // Both look before the connection is there.
+        let takes = giong::spawn({
+            let (pool, order) = (pool.clone(), order.clone());
+            async move {
+                let _taken = pool.get().await.unwrap();
+                order.borrow_mut().push("taken");
+            }
+        });
+        let statement = giong::spawn({
+            let (pool, order) = (pool.clone(), order.clone());
+            async move {
+                pool.query("SELECT 1", &[]).await.unwrap();
+                order.borrow_mut().push("statement");
+            }
+        });
+        takes.await.unwrap();
+        statement.await.unwrap();
+        assert_eq!(*order.borrow(), ["taken", "statement"]);
+    });
+}
+
+/// With no connection open, the server is what a task waits for in vain. The
+/// error said that all were taken, and to raise the maximum.
+#[test]
+fn a_wait_for_a_server_that_does_not_answer_says_so() {
+    run(|server| async move {
+        let (socket, port) = closed_port();
+        let config = server.tcp(SCRAM_USER).port(port);
+        let config = config.connect_timeout(Duration::from_secs(60));
+        let pool = |max| Pool::new(config.clone(), max).wait_timeout(Duration::from_millis(50));
+        let refused = pool(2);
+        refused.query("SELECT 1", &[]).await.unwrap_err();
+        // From here on it takes connections, and answers none.
+        let _socket = open_port(socket, port, 8);
+        let _opens = attempt(&refused, false).await;
+        for get in [false, true] {
+            let e = call(&refused, get).await.unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::PoolTimeout);
+            let e = e.to_string();
+            let why = "none is open, one is being opened, and the last attempt to open one \
+                       failed (GIONG-E3002: cannot connect to 127.0.0.1:";
+            assert!(e.contains(why) && !e.contains("taken"), "{e}");
+        }
+
+        let silent = pool(2);
+        let mut opens = [call(&silent, false), call(&silent, true)];
+        for call in &mut opens {
+            assert!(waits(call));
+        }
+        let e = silent.query("SELECT 1", &[]).await.unwrap_err().to_string();
+        let why = "none is open, 2 are being opened. Check that the server is up";
+        assert!(e.contains(why) && !e.contains("taken"), "{e}");
+
+        // Those that are open are taken, where there are any.
+        let pool = Pool::new(server.tcp(SCRAM_USER), 1).wait_timeout(Duration::from_millis(50));
+        let _taken = pool.get().await.unwrap();
+        let e = pool.query("SELECT 1", &[]).await.unwrap_err().to_string();
+        assert!(
+            e.contains("all 1 are taken with Pool::get. Raise the pool's max_size"),
+            "{e}"
+        );
+        // With one that is being opened, the pool has as many as it may.
+        let (port, come_up) = down(server.port);
+        come_up(1);
+        let pool = Pool::new(config.port(port), 2).wait_timeout(Duration::from_millis(50));
+        let _taken = pool.get().await.unwrap();
+        let mut opens = call(&pool, false);
+        assert!(waits(&mut opens));
+        let e = pool.query("SELECT 1", &[]).await.unwrap_err().to_string();
+        let why = "all that are open (1 of 2) are taken with Pool::get, one is being opened. Raise";
+        assert!(e.contains(why), "{e}");
+    });
+}
+
+/// Who waits for a connection has a place in line, and one is set aside for
+/// it. Kept without being polled again it held up whoever came later, with
+/// every connection free.
+#[test]
+fn a_place_in_line_that_is_no_longer_polled_holds_up_nobody() {
+    run(|server| async move {
+        for max in [1, 2] {
+            let pool = patient(server.tcp(SCRAM_USER), max);
+            let mut taken = Vec::new();
+            for _ in 0..max {
+                taken.push(pool.get().await.unwrap());
+            }
+            let mut kept = [call(&pool, true), call(&pool, true), call(&pool, false)];
+            for call in &mut kept {
+                assert!(waits(call));
+            }
+            // One that is polled is behind them.
+            let last = giong::spawn({
+                let pool = pool.clone();
+                async move { soon(call(&pool, true)).await }
+            });
+            while pool.stats().waiting < 4 {
+                giong::yield_now().await;
+            }
+            drop(taken);
+            let last = last.await.unwrap();
+            last.unwrap_or_else(|e| panic!("{max}: {e}"));
+            for get in [false, true, false, true] {
+                let other = soon(call(&pool, get)).await;
+                other.unwrap_or_else(|e| panic!("{max}, {get}: {e}"));
+            }
+            for call in kept {
+                call.await.unwrap();
+            }
+            let stats = pool.stats();
+            let left = (stats.taken, stats.connecting, stats.waiting);
+            assert_eq!(left, (0, 0, 0), "{stats:?}");
+        }
+
+        // Nor does it hold up one whose time is up when the connection comes back.
+        let pool = Pool::new(server.tcp(SCRAM_USER), 1).wait_timeout(Duration::from_millis(20));
+        let taken = pool.get().await.unwrap();
+        let [mut kept, mut late] = [call(&pool, true), call(&pool, true)];
+        assert!(waits(&mut kept) && waits(&mut late));
+        sleep(Duration::from_millis(30)).await;
+        drop(taken);
+        late.await.unwrap();
+        kept.await.unwrap();
+    });
+}
+
+/// A connection of the test's own with the advisory lock `key`: a statement of
+/// [`locked`] ends when that closes.
+async fn lock(server: &crate::server::Server, key: i64) -> Client {
+    let holder = Client::connect(&server.local()).await.unwrap();
+    let sql = "SELECT pg_advisory_lock($1)";
+    holder.query(sql, &[&key]).await.unwrap();
+    holder
+}
+
+/// Starts a statement that waits for the lock `key`, and waits until it is sent.
+async fn locked(pool: &Pool, key: i64) -> giong::JoinHandle<()> {
+    let sent = pool.stats().in_flight + 1;
+    let statement = giong::spawn({
+        let pool = pool.clone();
+        async move {
+            let sql = "SELECT pg_advisory_xact_lock_shared($1)";
+            pool.query(sql, &[&key]).await.unwrap();
+        }
+    });
+    until(|| pool.stats().in_flight == sent).await;
+    statement
+}
+
+/// Room for one more statement is the room of the task that waited longest,
+/// which alone is woken. Kept without being polled again it held up those behind
+/// it, and that came later. So did a task of `get` for which the connection was
+/// set aside, and one that waited for the end of a statement given up.
+#[test]
+fn a_statement_that_is_no_longer_polled_holds_up_nobody() {
+    run(|server| async move {
+        let cases = [
+            (8101, false, false),
+            (8102, true, false),
+            (8103, false, true),
+        ];
+        for (key, get, given_up) in cases {
+            for later in [false, true] {
+                let pool = Pool::new(server.local(), 1).max_pipeline(1);
+                let pool = pool.wait_timeout(Duration::from_secs(600));
+                let holder = lock(server, key).await;
+                let busy = locked(&pool, key).await;
+                if given_up {
+                    busy.abort();
+                }
+                let mut kept = [call(&pool, get), call(&pool, false)];
+                for call in &mut kept {
+                    assert!(waits(call));
+                }
+                let other = || {
+                    let pool = pool.clone();
+                    giong::spawn(async move { call(&pool, false).await })
+                };
+                let mut others = Vec::new();
+                if !later {
+                    others.push(other());
+                    until(|| pool.stats().waiting == 3).await;
+                }
+                drop(holder);
+                until(|| pool.stats().in_flight == 0).await;
+                if later {
+                    others.push(other());
+                }
+                for other in others {
+                    let other = timeout(Duration::from_secs(20), other).await;
+                    let other = other.unwrap_or_else(|_| panic!("held up: {key}, {later}"));
+                    other.unwrap().unwrap();
+                }
+                for call in kept {
+                    call.await.unwrap();
+                }
+                assert_eq!(pool.stats().waiting, 0);
+            }
+        }
+    });
+}
+
+/// Who comes behind such a statement looks a few times and then goes on without
+/// it. With a task waiting in `get` too it looked until its time was up, and
+/// kept the worker busy.
+#[test]
+fn a_task_behind_one_that_is_no_longer_polled_looks_a_few_times_only() {
+    run(|server| async move {
+        let pool = Pool::new(server.local(), 2).max_pipeline(2);
+        let pool = pool.wait_timeout(Duration::from_secs(600));
+        let (long, short) = (lock(server, 8111).await, lock(server, 8112).await);
+        // Two on each connection, of which one ends first.
+        let mut sent = Vec::new();
+        for key in [8111, 8112, 8111, 8111] {
+            sent.push(locked(&pool, key).await);
+        }
+        let get = giong::spawn({
+            let pool = pool.clone();
+            async move { call(&pool, true).await }
+        });
+        until(|| pool.stats().waiting == 1).await;
+        let mut kept = call(&pool, false);
+        assert!(waits(&mut kept));
+        drop(short);
+        sent.remove(1).await.unwrap();
+
+        let looks = Rc::new(Cell::new(0));
+        let other = giong::spawn({
+            let (pool, looks) = (pool.clone(), looks.clone());
+            async move {
+                let mut call = call(&pool, false);
+                poll_fn(|cx| {
+                    looks.set(looks.get() + 1);
+                    call.as_mut().poll(cx)
+                })
+                .await
+            }
+        });
+        // It has the room, beside the two that wait.
+        while looks.get() == 0 || pool.stats().waiting > 2 {
+            assert!(looks.get() < 100, "{:?}", pool.stats());
+            giong::yield_now().await;
+        }
+        drop(long);
+        for statement in sent {
+            statement.await.unwrap();
+        }
+        other.await.unwrap().unwrap();
+        get.await.unwrap().unwrap();
+        kept.await.unwrap();
     });
 }
 

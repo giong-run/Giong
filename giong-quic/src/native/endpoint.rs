@@ -6,17 +6,22 @@
 //! endpoint per worker, its connection IDs naming the worker (`super::cid`)
 //! so that another worker can pass on a packet that is not its own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::hash::BuildHasherDefault;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::cid::{self, ConnectionId};
-use super::conn::{Config, Connection, Event, TransportError, MIN_INITIAL};
+use super::cid::{self, ConnectionId, Entropy};
+use super::conn::{self, Config, Connection, Event, TransportError, MIN_INITIAL};
+use super::frame::code;
 use super::packet::{self, Kind};
+use super::random;
 use super::recovery::EcnCodepoint;
+use super::stream::IdHasher;
 use super::token::{self, ResetKey, TokenKey, TokenLog};
+use super::waiting::{Stage, Waiting};
 
 /// What an endpoint is configured with.
 #[derive(Clone, Debug)]
@@ -39,7 +44,8 @@ pub struct EndpointConfig {
     /// the Retry, then holds at most this many.
     pub retry_above: usize,
     /// Connections not yet taken past which new ones are refused
-    /// (CONNECTION_REFUSED).
+    /// (CONNECTION_REFUSED), unless one of them has to make room
+    /// (`Waiting::gives_way`).
     pub max_unaccepted: usize,
     /// How long a Retry token stays good.
     pub retry_lifetime: Duration,
@@ -96,14 +102,21 @@ struct Slot {
     /// Server: not yet taken by the application ([`Endpoint::accepted`]).
     unaccepted: bool,
     /// The client's first Destination Connection ID (server), routed here
-    /// until the client uses ours.
+    /// until [`LATE_INITIALS`] after the handshake.
     initial: Option<ConnectionId>,
+    /// `initial` is in [`Endpoint::late_initials`].
+    late: bool,
     /// The peer's stateless reset token, as in [`Endpoint::tokens`].
     token: Option<[u8; 16]>,
     /// Server: the IP address the client was given its NEW_TOKEN tokens
     /// for.
     tokens_for: Option<std::net::IpAddr>,
+    /// Something happened to it since [`Endpoint::after`] last looked.
+    touched: bool,
 }
+
+/// Slots by connection IDs of our own.
+type OwnCids = HashMap<ConnectionId, usize, BuildHasherDefault<IdHasher>>;
 
 pub struct Endpoint {
     config: EndpointConfig,
@@ -111,25 +124,41 @@ pub struct Endpoint {
     conn_config: Rc<Config>,
     slots: Vec<Option<Box<Slot>>>,
     free: Vec<usize>,
-    /// Every connection ID of ours a peer may address, to its slot.
-    cids: HashMap<ConnectionId, usize>,
+    /// Every connection ID of ours a peer may address, to its slot. Only
+    /// IDs drawn here are put in, so nobody picks them to collide, and
+    /// every datagram looks one up: a hasher without a key will do.
+    cids: OwnCids,
     /// Server: clients' first Destination Connection IDs, to their slots.
     initials: HashMap<ConnectionId, usize>,
+    /// Those of established connections, in the order they go, with when.
+    late_initials: VecDeque<(Instant, ConnectionId, usize)>,
     /// The stateless reset token of the ID each connection sends to, to
     /// its slot: a short packet for no connection here that ends in one
     /// goes to that connection (RFC 9000, 10.3.1).
     tokens: HashMap<[u8; 16], usize>,
-    unaccepted: usize,
+    /// Server connections not yet taken by the application.
+    unaccepted: Waiting,
+    /// One that lost its place to the last new one.
+    evicted: Option<usize>,
     /// No new connections (the application closed the endpoint).
     closed: bool,
     /// The last stateless reset sent: at most one per
     /// [`RESET_INTERVAL`], so that resets cannot be made to flood.
     last_reset: Option<Instant>,
-    /// Random bytes for the nonces of NEW_TOKEN tokens, drawn from the
-    /// system a kilobyte at a time: one system call for some forty
-    /// connections.
-    entropy: Vec<u8>,
+    /// For connection IDs and the nonces of NEW_TOKEN tokens: one system
+    /// call for some sixteen connections.
+    entropy: Entropy,
 }
+
+/// How long after a client's handshake its first Initial, or early data,
+/// may still come, held back or copied by the network: until then its first
+/// Destination Connection ID is routed to the connection it made, and makes
+/// no second one.
+const LATE_INITIALS: Duration = Duration::from_secs(10);
+
+/// NEW_TOKEN tokens a client may leave unacknowledged and still get more
+/// when its address changes.
+const TOKENS_OUTSTANDING: usize = 8;
 
 /// Stateless resets are sent at most this often.
 const RESET_INTERVAL: Duration = Duration::from_millis(20);
@@ -142,42 +171,37 @@ fn token_clock(now: Instant) -> u64 {
     now.saturating_duration_since(epoch).as_secs()
 }
 
-/// An IP address as the bytes a NEW_TOKEN token is bound to.
-fn ip_bytes(a: &SocketAddr) -> Vec<u8> {
-    match a.ip() {
-        std::net::IpAddr::V4(ip) => ip.octets().to_vec(),
-        std::net::IpAddr::V6(ip) => ip.octets().to_vec(),
+/// An address as the bytes a token is bound to: a NEW_TOKEN one to the IP
+/// address, a Retry's to the port too.
+struct Bound {
+    bytes: [u8; 18],
+    ip: usize,
+}
+
+impl Bound {
+    fn to(a: &SocketAddr) -> Bound {
+        let mut bytes = [0; 18];
+        let ip = match a.ip() {
+            std::net::IpAddr::V4(ip) => {
+                bytes[..4].copy_from_slice(&ip.octets());
+                4
+            }
+            std::net::IpAddr::V6(ip) => {
+                bytes[..16].copy_from_slice(&ip.octets());
+                16
+            }
+        };
+        bytes[ip..ip + 2].copy_from_slice(&a.port().to_be_bytes());
+        Bound { bytes, ip }
     }
-}
 
-/// An address as the bytes a Retry token is bound to.
-fn addr_bytes(a: &SocketAddr) -> Vec<u8> {
-    let mut v = match a.ip() {
-        std::net::IpAddr::V4(ip) => ip.octets().to_vec(),
-        std::net::IpAddr::V6(ip) => ip.octets().to_vec(),
-    };
-    v.extend_from_slice(&a.port().to_be_bytes());
-    v
-}
-
-fn random<const N: usize>() -> [u8; N] {
-    use ring::rand::SecureRandom;
-    let mut b = [0; N];
-    ring::rand::SystemRandom::new()
-        .fill(&mut b)
-        .expect("the system's random source");
-    b
-}
-
-/// Twelve bytes off the end of `entropy`, refilled when it runs out.
-fn nonce(entropy: &mut Vec<u8>) -> [u8; 12] {
-    if entropy.len() < 12 {
-        *entropy = random::<1020>().to_vec();
+    fn ip(&self) -> &[u8] {
+        &self.bytes[..self.ip]
     }
-    let at = entropy.len() - 12;
-    let nonce = entropy[at..].try_into().expect("twelve bytes");
-    entropy.truncate(at);
-    nonce
+
+    fn ip_and_port(&self) -> &[u8] {
+        &self.bytes[..self.ip + 2]
+    }
 }
 
 impl Endpoint {
@@ -188,21 +212,23 @@ impl Endpoint {
             config,
             slots: Vec::new(),
             free: Vec::new(),
-            cids: HashMap::new(),
+            cids: OwnCids::default(),
             initials: HashMap::new(),
+            late_initials: VecDeque::new(),
             tokens: HashMap::new(),
-            unaccepted: 0,
+            unaccepted: Waiting::default(),
+            evicted: None,
             closed: false,
             last_reset: None,
-            entropy: Vec::new(),
+            entropy: Entropy::default(),
         }
     }
 
     /// A connection ID of this endpoint's not in use.
-    fn new_cid(&self) -> ConnectionId {
+    fn new_cid(&mut self) -> ConnectionId {
         loop {
-            let id =
-                ConnectionId::new(&cid::issue(self.config.home, random())).expect("eight bytes");
+            let id = cid::issue(self.config.home, self.entropy.draw());
+            let id = ConnectionId::new(&id).expect("eight bytes");
             if !self.cids.contains_key(&id) {
                 return id;
             }
@@ -212,16 +238,18 @@ impl Endpoint {
     fn insert(
         &mut self,
         conn: Connection,
-        unaccepted: bool,
+        unaccepted: Option<Instant>,
         initial: Option<ConnectionId>,
     ) -> usize {
         let local = *conn.local_cid();
         let slot = Box::new(Slot {
             conn,
-            unaccepted,
+            unaccepted: unaccepted.is_some(),
             initial,
+            late: false,
             token: None,
             tokens_for: None,
+            touched: true,
         });
         let h = match self.free.pop() {
             Some(h) => {
@@ -237,7 +265,9 @@ impl Endpoint {
         if let Some(i) = initial {
             self.initials.insert(i, h);
         }
-        self.unaccepted += usize::from(unaccepted);
+        if let Some(now) = unaccepted {
+            self.unaccepted.push(h, now);
+        }
         h
     }
 
@@ -278,10 +308,10 @@ impl Endpoint {
         let local = self.new_cid();
         // The server's Initial keys come from this one; at least 8 bytes
         // of it are random (RFC 9000, 7.2).
-        let dcid = ConnectionId::new(&random::<8>()).expect("eight bytes");
+        let dcid = ConnectionId::new(&self.entropy.draw::<8>()).expect("eight bytes");
         let mut conn = Connection::connect(tls, config, server_name, local, dcid, now)?;
         conn.set_remote_addr(to);
-        Ok(self.insert(conn, false, None))
+        Ok(self.insert(conn, None, None))
     }
 
     /// Takes a datagram from `from`; `out` (1,200 bytes or more) may get an
@@ -295,14 +325,31 @@ impl Endpoint {
         out: &mut [u8],
     ) -> Received {
         let Ok(h) = packet::parse(datagram, cid::LEN) else {
-            return Received::Dropped;
+            return match self.reset_for(from, datagram) {
+                Some(slot) => self.on_reset(slot, now, from, datagram),
+                None => Received::Dropped,
+            };
         };
         let to = ConnectionId::new(h.dcid);
         if let Some(&slot) = to.as_ref().and_then(|d| self.cids.get(d)) {
             return self.deliver(slot, now, from, datagram, ecn);
         }
-        match h.kind {
-            Kind::Short => self.unknown_short(now, from, datagram, out),
+        // `packet` reads version 2, but no connection here speaks it.
+        let kind = if h.version == packet::V2 {
+            Kind::UnknownVersion
+        } else {
+            h.kind
+        };
+        if matches!(kind, Kind::Initial | Kind::ZeroRtt) {
+            if let Some(&slot) = to.as_ref().and_then(|d| self.initials.get(d)) {
+                return self.deliver(slot, now, from, datagram, ecn);
+            }
+        }
+        if let Some(slot) = self.reset_for(from, datagram) {
+            return self.on_reset(slot, now, from, datagram);
+        }
+        match kind {
+            Kind::Short => self.unknown_short(now, datagram, out),
             Kind::UnknownVersion => {
                 // Answered only where a client's Initial would be big
                 // enough to (RFC 9000, 6.1), so never to a short spoof.
@@ -320,18 +367,9 @@ impl Endpoint {
                     None => Received::Dropped,
                 }
             }
-            Kind::Initial | Kind::ZeroRtt => {
-                if let Some(&slot) = to.as_ref().and_then(|d| self.initials.get(d)) {
-                    return self.deliver(slot, now, from, datagram, ecn);
-                }
-                if h.kind == Kind::Initial {
-                    self.first_initial(now, from, datagram, ecn, out)
-                } else {
-                    // 0-RTT before its Initial: dropped, the client sends
-                    // it again.
-                    Received::Dropped
-                }
-            }
+            Kind::Initial => self.first_initial(now, from, datagram, ecn, out),
+            // 0-RTT before its Initial is dropped too: the client sends it
+            // again.
             _ => Received::Dropped,
         }
     }
@@ -348,7 +386,11 @@ impl Endpoint {
             return Received::Dropped;
         };
         s.conn.handle_from(now, from, datagram, ecn);
-        self.after(slot, now);
+        s.touched = true;
+        if s.unaccepted && s.conn.has_ended() {
+            // The next datagram may be of a client that needs its place.
+            self.unaccepted.over(slot);
+        }
         Received::Conn(slot)
     }
 
@@ -380,20 +422,16 @@ impl Endpoint {
             return Received::Dropped;
         }
         let local = self.new_cid();
-        if self.closed || self.unaccepted >= self.config.max_unaccepted {
-            // Refused at once rather than left to its timeout.
-            let Ok(mut c) =
-                Connection::accept(tls, self.conn_config.clone(), local, dcid, scid, now)
-            else {
-                return Received::Dropped;
-            };
-            c.refuse(now);
-            return match c.poll_transmit(now, out) {
+        // Told at once rather than left to its timeout.
+        let refuse =
+            |out: &mut [u8], error| match conn::write_refusal(out, &dcid, &scid, &local, error) {
                 Some(n) => Received::Answer(n),
                 None => Received::Dropped,
             };
+        if self.closed {
+            return refuse(out, code::CONNECTION_REFUSED);
         }
-        let peer = addr_bytes(&from);
+        let peer = Bound::to(&from);
         let clock = token_clock(now);
         let lifetime = self.config.new_token_lifetime.as_secs();
         // A token that opens as ours for a later connection is one; it is
@@ -404,38 +442,64 @@ impl Endpoint {
             .then(|| {
                 self.config
                     .token_key
-                    .open_address(h.token, &ip_bytes(&from), clock, lifetime)
+                    .open_address(h.token, peer.ip(), clock, lifetime)
             })
             .flatten();
         let retried = (!h.token.is_empty() && address.is_none())
             .then(|| {
-                self.config.token_key.validate_retry(
+                self.config.token_key.open_retry(
                     h.token,
-                    &peer,
+                    peer.ip_and_port(),
                     clock,
                     self.config.retry_lifetime.as_secs(),
                 )
             })
             .flatten();
+        if retried.is_some_and(|t| !t.good) {
+            // The token of a Retry, from another address or too late: the
+            // client takes no second Retry, so it hears now that it has to
+            // start over (RFC 9000, 8.1.2).
+            return refuse(out, code::INVALID_TOKEN);
+        }
         let retry = |out: &mut [u8], local: &ConnectionId| {
-            let token = self.config.token_key.retry_token(&peer, &dcid, clock);
+            let key = &self.config.token_key;
+            let token = key.retry_token(peer.ip_and_port(), &dcid, clock);
             match packet::write_retry(out, &scid, local, &dcid, &token) {
                 Some(n) => Received::Answer(n),
                 None => Received::Dropped,
             }
         };
-        let busy = self.unaccepted >= self.config.retry_above;
+        let busy = self.unaccepted.len() >= self.config.retry_above;
         if retried.is_none() && address.is_none() && busy {
             return retry(out, &local);
         }
+        let full = self.unaccepted.len() >= self.config.max_unaccepted;
+        let gives_way = full
+            .then(|| {
+                self.unaccepted.gives_way(now, from.ip(), |i| {
+                    let conn = &self.slots[i].as_ref()?.conn;
+                    let stage = if conn.has_ended() {
+                        Stage::Over
+                    } else if conn.is_established() {
+                        Stage::Done
+                    } else {
+                        Stage::Handshake
+                    };
+                    Some((stage, conn.validated_addr()?.ip()))
+                })
+            })
+            .flatten();
+        if full && gives_way.is_none() {
+            return refuse(out, code::CONNECTION_REFUSED);
+        }
         let conn = match retried {
-            Some(original) => Connection::accept_retried(
+            Some(token) => Connection::accept_retried(
                 tls,
                 self.conn_config.clone(),
                 local,
                 dcid,
                 scid,
-                original,
+                token.original,
                 now,
             ),
             None => Connection::accept(tls, self.conn_config.clone(), local, dcid, scid, now),
@@ -451,41 +515,75 @@ impl Endpoint {
                 return retry(out, &local);
             }
         }
-        let slot = self.insert(conn, true, Some(dcid));
-        let s = self.slots[slot].as_mut().expect("just inserted");
-        s.conn.handle_from(now, from, datagram, ecn);
+        // It takes a place, and another one's, only once it is known to be a
+        // client's and to go on.
+        conn.handle_from(now, from, datagram, ecn);
+        if conn.opened() == 0 {
+            // It only looked like an Initial.
+            return Received::Dropped;
+        }
+        if conn.has_ended() {
+            // Told why, and forgotten.
+            return match conn.poll_transmit_to(now, out) {
+                Some(t) => Received::Answer(t.len),
+                None => Received::Dropped,
+            };
+        }
+        let slot = self.insert(conn, Some(now), Some(dcid));
         self.after(slot, now);
+        if let Some(old) = gives_way {
+            let old_conn = &mut self.slots[old].as_mut().expect("waiting").conn;
+            old_conn.give_up(now);
+            self.accepted(old);
+            self.evicted = Some(old);
+        }
         Received::New(slot)
     }
 
-    /// A short packet for no connection here: perhaps the stateless reset
-    /// of one of ours (the connections at that address look), else, if
-    /// the ID is laid out as ours are, a stateless reset for it, which
-    /// tells a peer whose connection this endpoint lost (a restart) that
-    /// it is gone (RFC 9000, 10.3).
-    fn unknown_short(
+    /// The connection that lost its place to the one [`Received::New`] just
+    /// told of, if one did: it has something to say, and an end.
+    pub fn evicted(&mut self) -> Option<usize> {
+        self.evicted.take()
+    }
+
+    /// The connection that `datagram`, which no connection is known for by
+    /// its header, resets: the one whose peer's token it ends in (RFC 9000,
+    /// 10.3.1), whatever its header looks like (10.3).
+    ///
+    /// Only what comes from where the connection's peer is known to be
+    /// counts (RFC 9000, 10.3.1): the peer chose the token, and one that
+    /// others' datagrams end in, such as the zeros behind a padded Initial,
+    /// would keep them from being heard.
+    fn reset_for(&self, from: SocketAddr, datagram: &[u8]) -> Option<usize> {
+        if datagram.len() < packet::MIN_STATELESS_RESET {
+            return None;
+        }
+        let &slot = self.tokens.get(datagram.last_chunk::<16>()?)?;
+        let conn = &self.slots[slot].as_ref()?.conn;
+        (conn.reset_addr() == Some(from)).then_some(slot)
+    }
+
+    /// Gives a stateless reset to its connection, which compares the token
+    /// itself. It is never answered (RFC 9000, 10.3.3).
+    fn on_reset(
         &mut self,
+        slot: usize,
         now: Instant,
         from: SocketAddr,
         datagram: &mut [u8],
-        out: &mut [u8],
     ) -> Received {
-        if datagram.len() >= packet::MIN_STATELESS_RESET {
-            let tail: [u8; 16] = datagram[datagram.len() - 16..]
-                .try_into()
-                .expect("sixteen bytes");
-            if let Some(&i) = self.tokens.get(&tail) {
-                if let Some(s) = self.slots[i].as_mut() {
-                    if !s.conn.has_ended() {
-                        // The connection compares the token itself.
-                        s.conn.handle_from(now, from, datagram, None);
-                        if s.conn.has_ended() {
-                            return Received::Conn(i);
-                        }
-                    }
-                }
-            }
+        match self.slots[slot].as_ref() {
+            // Even if the token is one the connection used until just now:
+            // what came for it counts (RFC 9000, 8.1).
+            Some(s) if !s.conn.has_ended() => self.deliver(slot, now, from, datagram, None),
+            _ => Received::Dropped,
         }
+    }
+
+    /// A short packet for no connection here: if the ID is laid out as ours
+    /// are, a stateless reset for it, which tells a peer whose connection
+    /// this endpoint lost (a restart) that it is gone (RFC 9000, 10.3).
+    fn unknown_short(&mut self, now: Instant, datagram: &[u8], out: &mut [u8]) -> Received {
         let dcid = &datagram[1..1 + cid::LEN.min(datagram.len() - 1)];
         // One byte less than what came, so that two endpoints that both
         // lost the connection cannot keep resetting each other; and no
@@ -506,11 +604,29 @@ impl Endpoint {
         }
     }
 
-    /// After a connection was handled or driven: spare connection IDs
+    /// After a connection was handled or driven, before it sends: spare
+    /// connection IDs
     /// issued (and routed here) as it may take them, and a client whose
     /// handshake is done given its tokens for later connections.
     fn after(&mut self, slot: usize, now: Instant) {
+        while self.late_initials.front().is_some_and(|l| l.0 <= now) {
+            if let Some((_, id, slot)) = self.late_initials.pop_front() {
+                if self.initials.get(&id) == Some(&slot) {
+                    self.initials.remove(&id);
+                }
+                if let Some(s) = self.slots[slot].as_mut() {
+                    s.initial = s.initial.filter(|i| *i != id);
+                }
+            }
+        }
         if let Some(s) = self.slots[slot].as_mut() {
+            if s.unaccepted && s.conn.has_ended() {
+                self.unaccepted.over(slot);
+            }
+            if let Some(i) = s.initial.filter(|_| !s.late && s.conn.is_established()) {
+                s.late = true;
+                self.late_initials.push_back((now + LATE_INITIALS, i, slot));
+            }
             let to = s.conn.remote_addr();
             // Tokens are good from one IP address: a client that moved to
             // another (and proved it there) gets new ones for it (RFC
@@ -521,12 +637,13 @@ impl Endpoint {
                     && s.conn.is_established()
                     && s.conn.path_validated()
                     && s.tokens_for != Some(to.ip())
+                    && s.conn.tokens_outstanding() < TOKENS_OUTSTANDING
             }) {
                 s.tokens_for = Some(to.ip());
-                let (ip, clock) = (ip_bytes(&to), token_clock(now));
+                let (at, clock) = (Bound::to(&to), token_clock(now));
                 for _ in 0..self.config.new_tokens {
-                    let nonce = nonce(&mut self.entropy);
-                    let token = self.config.token_key.address_token(nonce, &ip, clock);
+                    let nonce = self.entropy.draw();
+                    let token = self.config.token_key.address_token(nonce, at.ip(), clock);
                     s.conn.send_new_token(token);
                 }
             }
@@ -557,7 +674,9 @@ impl Endpoint {
 
     /// The connection in `slot`.
     pub fn conn(&mut self, slot: usize) -> &mut Connection {
-        &mut self.slots[slot].as_mut().expect("a live slot").conn
+        let s = self.slots[slot].as_mut().expect("a live slot");
+        s.touched = true;
+        &mut s.conn
     }
 
     /// The connection's next event; the endpoint stops routing the IDs
@@ -567,11 +686,6 @@ impl Endpoint {
         let e = s.conn.poll_event()?;
         if let Event::CidRetired(id) = &e {
             self.cids.remove(id);
-        }
-        if matches!(e, Event::Connected) {
-            if let Some(i) = s.initial.take() {
-                self.initials.remove(&i);
-            }
         }
         Some(e)
     }
@@ -584,7 +698,10 @@ impl Endpoint {
         now: Instant,
         out: &mut [u8],
     ) -> Option<super::conn::Transmit> {
-        self.after(slot, now);
+        // Once for the datagrams that came and the ones that go together.
+        if std::mem::take(&mut self.slots[slot].as_mut()?.touched) {
+            self.after(slot, now);
+        }
         self.slots[slot].as_mut()?.conn.poll_transmit_to(now, out)
     }
 
@@ -592,14 +709,14 @@ impl Endpoint {
     pub fn accepted(&mut self, slot: usize) {
         if let Some(s) = self.slots[slot].as_mut() {
             if std::mem::take(&mut s.unaccepted) {
-                self.unaccepted -= 1;
+                self.unaccepted.remove(slot);
             }
         }
     }
 
     /// Server connections not yet taken.
     pub fn unaccepted(&self) -> usize {
-        self.unaccepted
+        self.unaccepted.len()
     }
 
     /// Forgets the connection in `slot` (once it is closed and the
@@ -609,7 +726,7 @@ impl Endpoint {
         let Some(mut s) = self.slots[slot].take() else {
             return;
         };
-        let forget = |cids: &mut HashMap<ConnectionId, usize>, id: &ConnectionId| {
+        let forget = |cids: &mut OwnCids, id: &ConnectionId| {
             if cids.get(id) == Some(&slot) {
                 cids.remove(id);
             }
@@ -624,7 +741,9 @@ impl Endpoint {
             }
         }
         if let Some(i) = s.initial {
-            self.initials.remove(&i);
+            if self.initials.get(&i) == Some(&slot) {
+                self.initials.remove(&i);
+            }
         }
         if let Some(t) = s.token {
             if self.tokens.get(&t) == Some(&slot) {
@@ -632,7 +751,7 @@ impl Endpoint {
             }
         }
         if s.unaccepted {
-            self.unaccepted -= 1;
+            self.unaccepted.remove(slot);
         }
         self.free.push(slot);
     }
@@ -640,6 +759,11 @@ impl Endpoint {
     /// No new connections: clients that try are refused.
     pub fn close(&mut self) {
         self.closed = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bound(&mut self, max_unaccepted: usize) {
+        self.config.max_unaccepted = max_unaccepted;
     }
 
     /// Whether a datagram is from a client that this endpoint has no
@@ -689,6 +813,63 @@ mod tests {
         flights: usize,
     }
 
+    impl Endpoint {
+        /// Checks what is routed against the connections there are.
+        pub(crate) fn audit(&self) -> Result<(), String> {
+            let slot = |i: usize| self.slots.get(i).and_then(|s| s.as_ref());
+            for (id, &i) in &self.cids {
+                if !slot(i).is_some_and(|s| s.conn.local_cids().any(|c| c == id)) {
+                    return Err(format!("{id:?} is routed to {i}, which does not have it"));
+                }
+            }
+            for i in self.slots() {
+                let s = slot(i).expect("a slot in use");
+                for id in s.conn.local_cids() {
+                    if self.cids.get(id) != Some(&i) {
+                        return Err(format!("{id:?} of {i} is not routed to it"));
+                    }
+                }
+            }
+            for i in self.initials.values().chain(self.tokens.values()) {
+                if slot(*i).is_none() {
+                    return Err(format!("something is routed to {i}, which is gone"));
+                }
+            }
+            let waiting = self
+                .slots()
+                .filter(|&i| slot(i).is_some_and(|s| s.unaccepted));
+            let waiting = waiting.count();
+            if waiting != self.unaccepted.len() {
+                return Err(format!("{} wait, counted {waiting}", self.unaccepted.len()));
+            }
+            Ok(())
+        }
+
+        /// Checks that nothing is left once the connections are gone.
+        pub(crate) fn audit_empty(&self) -> Result<(), String> {
+            let left = [
+                self.slots().count(),
+                self.cids.len(),
+                self.initials.len(),
+                self.tokens.len(),
+                self.unaccepted.len(),
+            ];
+            if left != [0; 5] {
+                return Err(format!(
+                    "connections, IDs, first IDs, tokens, waiting: {left:?}"
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    fn early_configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+        let (mut sc, mut cc) = configs();
+        Arc::make_mut(&mut sc).max_early_data_size = u32::MAX;
+        Arc::make_mut(&mut cc).enable_early_data = true;
+        (sc, cc)
+    }
+
     fn net(tweak: impl FnOnce(&mut EndpointConfig)) -> (Net, Arc<rustls::ClientConfig>) {
         net_with(configs(), tweak)
     }
@@ -715,6 +896,28 @@ mod tests {
             self.client
                 .connect(self.now, cc, "localhost".try_into().unwrap(), at(SERVER_AT))
                 .unwrap()
+        }
+
+        /// The client of the server's connection `s` has an ID in use whose
+        /// token is 16 zeros, and the ones before it retired.
+        fn picks_a_token_of_zeros(&mut self, s: usize) {
+            let mut frame = vec![0x18, 9, 9, 8];
+            frame.extend([0x77; 8]);
+            frame.extend([0; 16]);
+            self.server.conn(s).takes_frames(self.now, &frame);
+            let mut out = vec![0; 1500];
+            while self.server.poll_transmit(s, self.now, &mut out).is_some() {}
+            assert_eq!(self.server.conn(s).peer_reset_token(), Some([0; 16]));
+        }
+
+        /// The server gets the first datagram of another client, with zeros
+        /// behind the Initial, from `from`.
+        fn first_of(&mut self, cc: &Arc<rustls::ClientConfig>, from: SocketAddr) -> Received {
+            let other = self.connect(cc.clone());
+            let (mut d, mut out) = (vec![0; 1400], vec![0; 1500]);
+            let t = self.client.poll_transmit(other, self.now, &mut d).unwrap();
+            assert!(t.len < 1384);
+            self.server.handle(self.now, from, &mut d, None, &mut out)
         }
 
         /// Moves datagrams both ways until `done`, timers on virtual time.
@@ -1004,15 +1207,15 @@ mod tests {
         assert_eq!(n.server.unaccepted(), 0);
         // Each side's spare IDs reached the other and are routed.
         n.run(|n| n.client.conn(c).cids_wanted() == 0 && n.server.conn(s).cids_wanted() == 0);
-        assert_eq!(n.server.conn(s).local_cids().count(), 4);
+        assert_eq!(n.server.conn(s).local_cids().count(), 5);
         for id in n.server.conn(s).local_cids().copied().collect::<Vec<_>>() {
             assert_eq!(n.server.cids.get(&id), Some(&s));
             assert_eq!(cid::home_of(&id), Some(n.server.config.home));
         }
-        // The client's first Destination Connection ID is no longer
-        // routed once the handshake is over.
+        // The client's first Destination Connection ID is routed for some
+        // seconds more: 0-RTT packets still on their way carry it.
         assert!(events(&mut n.server, s).contains(&Event::Connected));
-        assert!(n.server.initials.is_empty());
+        assert_eq!(n.server.initials.len(), 1);
         // A stream.
         let id = n.client.conn(c).open(Dir::Uni).unwrap();
         n.client
@@ -1027,6 +1230,10 @@ mod tests {
         });
         assert_eq!(got, b"over the endpoint");
         assert_eq!(n.answers, 0);
+        n.now += LATE_INITIALS;
+        let id = n.client.conn(c).open(Dir::Uni).unwrap();
+        n.client.conn(c).finish(id);
+        n.run(|n| n.server.initials.is_empty());
     }
 
     #[test]
@@ -1039,11 +1246,15 @@ mod tests {
         // A token from another address is no good.
         let key = &n.server.config.token_key;
         let odcid = ConnectionId::new(&[3; 8]).unwrap();
-        let token = key.retry_token(&addr_bytes(&n.client_at), &odcid, token_clock(n.now));
+        let token = key.retry_token(
+            Bound::to(&n.client_at).ip_and_port(),
+            &odcid,
+            token_clock(n.now),
+        );
         assert!(key
             .validate_retry(
                 &token,
-                &addr_bytes(&at("203.0.113.1:1")),
+                Bound::to(&at("203.0.113.1:1")).ip_and_port(),
                 token_clock(n.now),
                 15
             )
@@ -1109,6 +1320,200 @@ mod tests {
         }
     }
 
+    /// One client opens connection after connection and finishes none, past
+    /// the number of places. Another client still gets one, and keeps it
+    /// until its handshake is done. The first gets one, too, once those it
+    /// has had their time.
+    #[test]
+    fn who_opens_many_connections_keeps_out_only_itself() {
+        let (mut n, cc) = net(|c| {
+            c.max_unaccepted = 8;
+            c.retry_above = usize::MAX;
+        });
+        let mut flood = Endpoint::new(EndpointConfig::new(Config::default(), None, 3));
+        let (mut buf, mut out) = (vec![0; 65536], vec![0; 1500]);
+        let config = cc.clone();
+        let mut port = 1024;
+        // How many of 20 more got a place.
+        let mut open = |n: &mut Net| {
+            let mut new = 0;
+            for _ in 0..20 {
+                port += 1;
+                // The same network, whatever the address in it.
+                let from = format!("[2001:db8::{port:x}]:{port}").parse().unwrap();
+                let name = "localhost".try_into().unwrap();
+                let c = flood.connect(n.now, config.clone(), name, at(SERVER_AT));
+                let t = flood.poll_transmit(c.unwrap(), n.now, &mut buf).unwrap();
+                let d = &mut buf[..t.len];
+                let r = n.server.handle(n.now, from, d, None, &mut out);
+                new += usize::from(matches!(r, Received::New(_)));
+            }
+            new
+        };
+        assert_eq!(open(&mut n), 8);
+        let c = n.connect(cc);
+        let mut server = None;
+        n.run(|n| {
+            assert_eq!(open(n), 0);
+            let slots = n.server.slots().collect::<Vec<_>>();
+            let mut slots = slots.into_iter();
+            server = slots.find(|&s| n.server.conn(s).is_established());
+            n.client.conn(c).has_ended() || server.is_some()
+        });
+        assert!(n.client.conn(c).is_established());
+        let theirs = n.server.conn(server.unwrap()).remote_addr();
+        assert_eq!(theirs, Some(n.client_at));
+        n.now += crate::native::waiting::PATIENCE;
+        assert_eq!(open(&mut n), 7);
+        assert_eq!(n.server.unaccepted(), 8);
+        // Those that lost their place are over as soon as they said so.
+        n.now += Duration::from_millis(1);
+        let mut left = 0;
+        for s in n.server.slots().collect::<Vec<_>>() {
+            let conn = n.server.conn(s);
+            if conn.next_timeout().is_some_and(|t| t <= n.now) {
+                conn.on_timeout(n.now);
+            }
+            left += usize::from(!conn.has_ended());
+        }
+        assert_eq!(left, 8);
+    }
+
+    /// Connections that finished their handshake and are not taken make room
+    /// too, and those that are over before all others.
+    #[test]
+    fn connections_no_one_takes_give_way() {
+        let (mut n, cc) = net(|c| {
+            c.max_unaccepted = 2;
+            c.retry_above = usize::MAX;
+        });
+        let mut slots = Vec::new();
+        for _ in 0..2 {
+            let c = n.connect(cc.clone());
+            n.run(|n| {
+                let new = n.server.slots().find(|s| !slots.contains(s));
+                let new = new.filter(|&s| n.server.conn(s).is_established());
+                slots.extend(new);
+                new.is_some() && n.client.conn(c).is_established()
+            });
+        }
+        let mut other = Endpoint::new(EndpointConfig::new(Config::default(), None, 3));
+        let (mut buf, mut out) = (vec![0; 65536], vec![0; 1500]);
+        let mut gets_a_place = |n: &mut Net, from: &str| {
+            let name = "localhost".try_into().unwrap();
+            let c = other.connect(n.now, cc.clone(), name, at(SERVER_AT));
+            let t = other.poll_transmit(c.unwrap(), n.now, &mut buf).unwrap();
+            let d = &mut buf[..t.len];
+            let r = n.server.handle(n.now, at(from), d, None, &mut out);
+            matches!(r, Received::New(_))
+        };
+        assert!(gets_a_place(&mut n, "203.0.113.1:1"));
+        // The one that would have been taken last.
+        assert!(n.server.conn(slots[0]).is_established());
+        assert!(n.server.conn(slots[1]).has_ended());
+        assert_eq!(n.server.evicted(), Some(slots[1]));
+        assert_eq!(n.server.unaccepted(), 2);
+        // One each now.
+        assert!(!gets_a_place(&mut n, "198.51.100.1:1"));
+        n.server.conn(slots[0]).close(n.now, 0, "");
+        n.now += Duration::from_millis(10);
+        assert!(gets_a_place(&mut n, "198.51.100.1:1"));
+        assert_eq!(n.server.unaccepted(), 2);
+    }
+
+    /// Whoever loses its place is told, by a server that serves timers before
+    /// it sends too, and is forgotten once it was.
+    #[test]
+    fn a_client_that_gives_way_hears_so() {
+        let (mut n, cc) = net(|c| {
+            c.max_unaccepted = 1;
+            c.retry_above = usize::MAX;
+        });
+        let (mut buf, mut out) = (vec![0; 65536], vec![0; 1500]);
+        let mut other = Endpoint::new(EndpointConfig::new(Config::default(), None, 3));
+        let c = n.connect(cc.clone());
+        n.run(|n| n.client.conn(c).is_established());
+        n.now += crate::native::waiting::PATIENCE;
+        let c2 = other.connect(n.now, cc, "localhost".try_into().unwrap(), at(SERVER_AT));
+        let t = other.poll_transmit(c2.unwrap(), n.now, &mut buf).unwrap();
+        let from = at("203.0.113.1:1");
+        let r = n
+            .server
+            .handle(n.now, from, &mut buf[..t.len], None, &mut out);
+        assert!(matches!(r, Received::New(_)), "{r:?}");
+        let old = n.server.evicted().unwrap();
+        n.server.conn(old).on_timeout(n.now);
+        while let Some(t) = n.server.poll_transmit(old, n.now, &mut buf) {
+            let d = &mut buf[..t.len];
+            n.client.handle(n.now, at(SERVER_AT), d, t.ecn, &mut out);
+        }
+        assert!(events(&mut n.client, c).into_iter().any(|e| matches!(
+            e,
+            Event::Closed(Closed::Peer { code, .. }) if code == code::CONNECTION_REFUSED
+        )));
+        n.server.conn(old).on_timeout(n.now);
+        assert!(n.server.conn(old).is_closed());
+    }
+
+    /// Clients that close in their first packet hold no place at all.
+    #[test]
+    fn connections_that_failed_at_once_take_no_place() {
+        let (mut n, cc) = net(|c| {
+            c.max_unaccepted = 4;
+            c.retry_above = usize::MAX;
+        });
+        let mut other = Endpoint::new(EndpointConfig::new(Config::default(), None, 3));
+        let (mut buf, mut out) = (vec![0; 65536], vec![0; 1500]);
+        for port in 1..=4 {
+            let name = "localhost".try_into().unwrap();
+            let c = other.connect(n.now, cc.clone(), name, at(SERVER_AT));
+            let c = c.unwrap();
+            other.conn(c).close(n.now, 0, "");
+            let t = other.poll_transmit(c, n.now, &mut buf).unwrap();
+            let from = at(&format!("203.0.113.66:{port}"));
+            let d = &mut buf[..t.len];
+            let r = n.server.handle(n.now, from, d, None, &mut out);
+            assert!(!matches!(r, Received::New(_)), "{r:?}");
+            assert_eq!(n.server.unaccepted(), 0);
+        }
+    }
+
+    /// A client whose address is not known to be its own costs no one their
+    /// place, even one from elsewhere: it gets a Retry.
+    #[test]
+    fn a_forged_address_takes_no_place() {
+        let (mut n, cc) = net(|c| {
+            c.max_unaccepted = 4;
+            c.retry_above = 4;
+        });
+        let mut other = Endpoint::new(EndpointConfig::new(Config::default(), None, 3));
+        let (mut buf, mut out) = (vec![0; 65536], vec![0; 1500]);
+        let mut first_packet = |n: &mut Net, from: &str| {
+            let name = "localhost".try_into().unwrap();
+            let c = other.connect(n.now, cc.clone(), name, at(SERVER_AT));
+            let t = other.poll_transmit(c.unwrap(), n.now, &mut buf).unwrap();
+            let r = n
+                .server
+                .handle(n.now, at(from), &mut buf[..t.len], None, &mut out);
+            (r, out[0])
+        };
+        for port in 1..=4 {
+            let (r, _) = first_packet(&mut n, &format!("203.0.113.66:{port}"));
+            assert!(matches!(r, Received::New(_)), "{r:?}");
+        }
+        let (r, first) = first_packet(&mut n, "198.51.100.1:1");
+        assert!(matches!(r, Received::Answer(_)), "{r:?}");
+        assert_eq!(first & 0xf0, 0xf0, "not a Retry");
+        let slots = n.server.slots().collect::<Vec<_>>();
+        assert_eq!(slots.len(), 4);
+        assert!(slots.iter().all(|&s| !n.server.conn(s).has_ended()));
+        // One that answers it gets a place.
+        let c = n.connect(cc.clone());
+        n.run(|n| n.client.conn(c).is_established() || n.client.conn(c).has_ended());
+        assert!(n.client.conn(c).is_established());
+        assert_eq!(n.answers, 1);
+    }
+
     #[test]
     fn an_unknown_version_is_answered_with_the_one_spoken() {
         let (mut n, _) = net(|_| {});
@@ -1137,6 +1542,178 @@ mod tests {
                 .handle(n.now, n.client_at, &mut d[..1100], None, &mut out),
             Received::Dropped
         );
+        // Nor from an endpoint that takes no connections.
+        assert_eq!(
+            n.client
+                .handle(n.now, at(SERVER_AT), &mut d, None, &mut out),
+            Received::Dropped
+        );
+    }
+
+    /// What a server drops without a word though it is long enough: RFC
+    /// 9000, 5.2.2 (packets of no connection), 6.1 (an answer to version
+    /// negotiation) and 7.2 (a first connection ID below 8 bytes).
+    #[test]
+    fn a_server_answers_nothing_that_starts_no_connection() {
+        let (mut n, cc) = net(|_| {});
+        let mut out = vec![0; 1500];
+        for (what, start) in [
+            ("version negotiation", [0xc0, 0, 0, 0, 0]),
+            ("0-RTT", [0xd0, 0, 0, 0, 1]),
+            ("Handshake", [0xe0, 0, 0, 0, 1]),
+            ("Retry", [0xf0, 0, 0, 0, 1]),
+        ] {
+            let mut d = vec![0x5a; 1200];
+            d[..5].copy_from_slice(&start);
+            d[5] = 8;
+            d[14] = 8;
+            // The length of the rest, for the packets that have one.
+            d[23..25].copy_from_slice(&(0x4000_u16 | 1175).to_be_bytes());
+            assert!(packet::parse(&d, cid::LEN).is_ok(), "{what}");
+            let r = n.server.handle(n.now, n.client_at, &mut d, None, &mut out);
+            assert_eq!(r, Received::Dropped, "{what}");
+        }
+        // A client's Initial like any other but for the length of its ID, or
+        // of its datagram (RFC 9000, 14.1): also where it would only get a
+        // Retry or a refusal, for its address may be somebody else's.
+        for (retry_above, close) in [(64, false), (0, false), (0, true)] {
+            let (mut n, _) = net(|c| c.retry_above = retry_above);
+            if close {
+                n.server.close();
+            }
+            for (len, size, taken) in [(7, 1200, false), (8, 1199, false), (8, 1200, true)] {
+                let mut client = Connection::connect(
+                    cc.clone(),
+                    Config::default(),
+                    "localhost".try_into().unwrap(),
+                    ConnectionId::new(&[1; 8]).unwrap(),
+                    ConnectionId::new(&vec![7; len]).unwrap(),
+                    n.now,
+                )
+                .unwrap();
+                let mut d = vec![0; size];
+                assert_eq!(client.poll_transmit(n.now, &mut d), Some(size));
+                let r = n.server.handle(n.now, n.client_at, &mut d, None, &mut out);
+                assert_eq!(r != Received::Dropped, taken, "{len}, {size}: {r:?}");
+                let answered = matches!(r, Received::Answer(_));
+                assert_eq!(answered, taken && retry_above == 0, "{r:?}");
+            }
+        }
+    }
+
+    /// RFC 8999, 5.1 and 6, and RFC 9000, 17.2: other versions may have
+    /// connection IDs of up to 255 bytes, and version negotiation gives
+    /// them back.
+    #[test]
+    fn version_negotiation_gives_long_ids_back() {
+        let (mut n, _) = net(|_| {});
+        let mut d = vec![0x5a; 1200];
+        d[..6].copy_from_slice(&[0xc0, 0x1a, 0x2a, 0x3a, 0x4a, 255]);
+        d[6..261].fill(3);
+        d[261] = 30;
+        d[262..292].fill(4);
+        let mut out = vec![0; 1500];
+        let r = n.server.handle(n.now, n.client_at, &mut d, None, &mut out);
+        let Received::Answer(len) = r else {
+            panic!("{r:?}");
+        };
+        let h = packet::parse(&out[..len], cid::LEN).unwrap();
+        assert_eq!(h.kind, Kind::VersionNegotiation);
+        assert_eq!((h.dcid, h.scid), (&[4; 30][..], &[3; 255][..]));
+    }
+
+    /// RFC 9000, 10.3: a stateless reset may have a long header, of any
+    /// version, and comes with an ID this endpoint need not know.
+    #[test]
+    fn a_reset_with_a_long_header_finds_its_connection() {
+        for first in [
+            [0xc0, 0, 0, 0, 1, 8],
+            [0xe0, 0, 0, 0, 1, 8],
+            [0x9a, 1, 2, 3, 4, 8],
+            // Not a packet at all: an ID of 255 bytes.
+            [0xe0, 0, 0, 0, 1, 255],
+        ] {
+            let (mut n, cc) = net(|_| {});
+            let c = n.connect(cc);
+            n.established(c);
+            n.run(|n| n.client.conn(c).peer_reset_token().is_some());
+            events(&mut n.client, c);
+            let mut d = [0x5a; 60];
+            d[..6].copy_from_slice(&first);
+            let mut out = vec![0; 1500];
+            let r = n
+                .client
+                .handle(n.now, at(SERVER_AT), &mut d.clone(), None, &mut out);
+            assert_eq!(r, Received::Dropped);
+            d[44..].copy_from_slice(&n.client.conn(c).peer_reset_token().unwrap());
+            let r = n
+                .client
+                .handle(n.now, at(SERVER_AT), &mut d.clone(), None, &mut out);
+            assert_eq!(r, Received::Conn(c), "{first:x?}");
+            assert_eq!(events(&mut n.client, c), [Event::Closed(Closed::Reset)]);
+            // Again, for a connection that is over: not answered.
+            let r = n
+                .client
+                .handle(n.now, at(SERVER_AT), &mut d, None, &mut out);
+            assert_eq!(r, Received::Dropped);
+        }
+    }
+
+    /// RFC 9000, 10.3.1: a datagram is held against the tokens of the
+    /// address it came from. A client picks the tokens of its own IDs: with
+    /// one of zeros it took the first Initial of every client that fills up
+    /// its datagram with them behind the packet, and went on doing so for as
+    /// long as its connection, over by then, was held.
+    #[test]
+    fn a_reset_token_catches_nothing_from_another_address() {
+        let (mut n, cc) = net(|_| {});
+        let c = n.connect(cc.clone());
+        let s = n.established(c);
+        n.picks_a_token_of_zeros(s);
+        let other = at("203.0.113.20:443");
+        assert!(matches!(n.first_of(&cc, other), Received::New(_)));
+        assert!(!n.server.conn(s).has_ended());
+        // The same for a connection that is over.
+        let now = n.now;
+        n.server.conn(s).close(now, 0, b"");
+        assert!(matches!(n.first_of(&cc, other), Received::New(_)));
+    }
+
+    /// Nor from an address that the connection's peer only claimed: a
+    /// client that forges the source of a packet, of its first one with
+    /// early data behind it or of a later one, has the path lead there.
+    #[test]
+    fn a_reset_token_catches_nothing_from_a_claimed_address() {
+        let victim = at("203.0.113.20:443");
+        for moved in [false, true] {
+            let (mut n, cc) = net(|_| {});
+            let s = if moved {
+                let c = n.connect(cc.clone());
+                let s = n.established(c);
+                n.run(|n| n.client.conn(c).cids_wanted() == 0);
+                n.picks_a_token_of_zeros(s);
+                let id = n.client.conn(c).open(Dir::Uni).unwrap();
+                let (mut d, mut out) = (vec![0; 1500], vec![0; 1500]);
+                for _ in 0..4 {
+                    assert!(n.client.conn(c).write(id, Bytes::from_static(b"x")));
+                    while let Some(t) = n.client.poll_transmit(c, n.now, &mut d) {
+                        let d = &mut d[..t.len];
+                        n.server.handle(n.now, victim, d, None, &mut out);
+                    }
+                }
+                s
+            } else {
+                let Received::New(s) = n.first_of(&cc, victim) else {
+                    panic!("a first Initial");
+                };
+                n.picks_a_token_of_zeros(s);
+                s
+            };
+            assert_eq!(n.server.conn(s).remote_addr(), Some(victim));
+            let r = n.first_of(&cc, victim);
+            assert!(matches!(r, Received::New(_)), "moved: {moved}, {r:?}");
+            assert!(!n.server.conn(s).has_ended());
+        }
     }
 
     #[test]
@@ -1159,18 +1736,30 @@ mod tests {
         // Not for an ID that is not laid out as ours, and not twice
         // within the interval.
         let mut out = vec![0; 1500];
-        let mut d = vec![0x40; 60];
+        n.now += Duration::from_secs(1);
+        let mut d = vec![0x40; 1200];
+        d[1..9].copy_from_slice(&cid::issue(n.server.config.home, [7; 8]));
+        let mut other = d.clone();
+        other[1] ^= 0xc0;
+        assert_eq!(cid::home_of(&other[1..9]), None);
         assert_eq!(
-            n.server.handle(n.now, n.client_at, &mut d, None, &mut out),
+            n.server
+                .handle(n.now, n.client_at, &mut other, None, &mut out),
             Received::Dropped
         );
-        let mut d = vec![0x40; 60];
-        d[1..9].copy_from_slice(&cid::issue(n.server.config.home, [7; 8]));
-        n.now += Duration::from_secs(1);
-        assert!(matches!(
-            n.server.handle(n.now, n.client_at, &mut d.clone(), None, &mut out),
-            Received::Answer(n) if n < 60
-        ));
+        // Like a small packet, and smaller than what drew it: one too short
+        // for that draws none, and does not use up the interval.
+        let shortest = packet::MIN_STATELESS_RESET;
+        for (size, most) in [(1200, 64), (60, 59), (shortest + 1, shortest)] {
+            n.now += Duration::from_secs(1);
+            let mut ask = |size: usize| {
+                n.server
+                    .handle(n.now, n.client_at, &mut d.clone()[..size], None, &mut out)
+            };
+            assert_eq!(ask(shortest), Received::Dropped);
+            let r = ask(size);
+            assert!(matches!(r, Received::Answer(n) if n <= most), "{r:?}");
+        }
         assert_eq!(
             n.server.handle(n.now, n.client_at, &mut d, None, &mut out),
             Received::Dropped
@@ -1196,10 +1785,329 @@ mod tests {
             got == 100_000 && n.client.conn(c).path_validated() && n.server.conn(s).path_validated()
         });
         assert_eq!(n.server.conn(s).remote_addr(), Some(n.client_at));
-        // The retired ID is no longer routed.
-        let routed = n.server.cids.values().filter(|&&v| v == s).count();
-        while n.server.poll_event(s).is_some() {}
-        assert!(n.server.cids.values().filter(|&&v| v == s).count() <= routed);
         assert_eq!(n.answers, 0);
+        // The retired ID is no longer routed.
+        while n.server.poll_event(s).is_some() {}
+        while n.client.poll_event(c).is_some() {}
+        n.server.audit().unwrap();
+        n.client.audit().unwrap();
+        assert_eq!(n.client.tokens.len(), 1);
+        assert_eq!(n.server.late_initials.len(), 1);
+        // Nothing routes to what is gone.
+        n.forget();
+        n.server.audit_empty().unwrap();
+        n.client.audit_empty().unwrap();
+    }
+
+    /// RFC 9000, 8.1.3 and 8.1.4: tokens for a new address wait until that is
+    /// proven, and there are no more of them than the client takes.
+    #[test]
+    fn tokens_wait_for_the_address_and_for_the_client() {
+        let (mut n, cc) = net(|_| {});
+        let c = n.connect(cc);
+        let s = n.established(c);
+        n.new_tokens(c, 2);
+        n.run(|n| n.server.conn(s).tokens_outstanding() == 0);
+        let (old, new) = (n.client_at, at("203.0.113.9:4433"));
+        let given = |n: &Net| n.server.slots[s].as_ref().unwrap().tokens_for;
+        assert_eq!(given(&n), Some(old.ip()));
+        n.client_at = new;
+        let id = n.client.conn(c).open(Dir::Uni).unwrap();
+        n.client.conn(c).write(id, Bytes::from_static(b"x"));
+        n.run(|n| {
+            let proven = n.server.conn(s).path_validated();
+            let to = n.server.conn(s).remote_addr();
+            assert!(proven || given(n) == Some(old.ip()));
+            proven && to == Some(new)
+        });
+        assert_eq!(n.new_tokens(c, 2).len(), 2);
+        assert_eq!(given(&n), Some(new.ip()));
+        // One that acknowledges none gets no more.
+        for _ in 0..TOKENS_OUTSTANDING {
+            n.server.conn(s).send_new_token(vec![7; 60]);
+        }
+        n.server.slots[s].as_mut().unwrap().tokens_for = None;
+        n.server.after(s, n.now);
+        assert_eq!(given(&n), None);
+    }
+
+    /// QUIC v2 is not spoken: a client that starts with it is told so (RFC
+    /// 9000, 6.1), and no connection is made.
+    #[test]
+    fn a_version_2_initial_is_answered_with_the_version_spoken() {
+        let (mut n, _) = net(|_| {});
+        let mut d = vec![0; 1200];
+        let (dcid, scid) = ([4; 8], [5; 8]);
+        packet::write_long(
+            &mut d,
+            Kind::Initial,
+            packet::V2,
+            &dcid,
+            &scid,
+            b"",
+            0,
+            4,
+            1200 - 46,
+            16,
+        )
+        .unwrap();
+        let mut out = vec![0; 1500];
+        let r = n.server.handle(n.now, n.client_at, &mut d, None, &mut out);
+        let Received::Answer(len) = r else {
+            panic!("{r:?}, {} waiting", n.server.unaccepted());
+        };
+        let h = packet::parse(&out[..len], 8).unwrap();
+        assert_eq!(
+            packet::negotiated_versions(&out[..len], &h),
+            Some(vec![packet::V1])
+        );
+    }
+
+    /// A first Initial that does not decrypt makes no connection (RFC
+    /// 9000, 5.2.2): the client's next copy of it, whole, does.
+    #[test]
+    fn a_damaged_first_initial_does_not_keep_the_client_out() {
+        let (mut n, cc) = net(|_| {});
+        let c = n.connect(cc);
+        let (mut buf, mut out) = (vec![0; 65536], vec![0; 1500]);
+        let now = n.now;
+        let t = n.client.poll_transmit(c, now, &mut buf).unwrap();
+        // A bit of the client's Source Connection ID.
+        buf[15] ^= 1;
+        n.server
+            .handle(now, n.client_at, &mut buf[..t.len], None, &mut out);
+        let end = now + Duration::from_secs(20);
+        n.run(|n| n.client.conn(c).is_established() || n.now > end);
+        let r = (n.server.slots().count(), n.now - now);
+        assert!(n.client.conn(c).is_established(), "{r:?}");
+    }
+
+    /// Datagrams of noise in the form of an Initial do not count as
+    /// clients waiting: the next client is not sent back with a Retry.
+    #[test]
+    fn noise_does_not_fill_the_places_of_clients() {
+        let (mut n, cc) = net(|_| {});
+        let mut out = vec![0; 1500];
+        for i in 0..64u8 {
+            let mut d = vec![0; 1200];
+            let dcid = [i; 8];
+            packet::write_long(
+                &mut d,
+                Kind::Initial,
+                packet::V1,
+                &dcid,
+                &[5; 8],
+                b"",
+                0,
+                4,
+                1200 - 46,
+                16,
+            )
+            .unwrap();
+            n.server.handle(n.now, n.client_at, &mut d, None, &mut out);
+        }
+        assert_eq!(n.server.unaccepted(), 0);
+        let c = n.connect(cc);
+        n.run(|n| n.client.conn(c).is_established());
+        assert_eq!(n.answers, 0, "a Retry");
+    }
+
+    /// The client's first datagram again, after the handshake: no second
+    /// connection.
+    #[test]
+    fn a_late_copy_of_the_first_initial_makes_no_connection() {
+        let (mut n, cc) = net(|_| {});
+        let c = n.connect(cc);
+        let (mut buf, mut out) = (vec![0; 65536], vec![0; 1500]);
+        let t = n.client.poll_transmit(c, n.now, &mut buf).unwrap();
+        let mut copy = buf[..t.len].to_vec();
+        n.server
+            .handle(n.now, n.client_at, &mut buf[..t.len], t.ecn, &mut out);
+        let s = n.established(c);
+        assert!(events(&mut n.server, s).contains(&Event::Connected));
+        n.now += Duration::from_millis(1);
+        let r = n
+            .server
+            .handle(n.now, n.client_at, &mut copy, None, &mut out);
+        assert_eq!(n.server.slots().count(), 1, "{r:?}");
+    }
+
+    /// A 0-RTT packet that arrives just behind the client's Finished
+    /// belongs to its connection still (RFC 9001, 4.9.3).
+    #[test]
+    fn early_data_behind_the_finished_still_reaches_its_connection() {
+        let (sc, cc) = early_configs();
+        let (mut n, cc) = net_with((sc.clone(), cc), |_| {});
+        let c = n.connect(cc.clone());
+        n.established(c);
+        n.server = Endpoint::new(EndpointConfig::new(Config::default(), Some(sc), 1));
+
+        let c = n.connect(cc);
+        let id = n.client.conn(c).open(Dir::Uni).unwrap();
+        n.client.conn(c).write(id, Bytes::from(vec![1; 1500]));
+        n.client.conn(c).finish(id);
+        let (mut buf, mut out) = (vec![0; 65536], vec![0; 1500]);
+        // The Initial with some 0-RTT behind it, then 0-RTT alone.
+        let k = n.client.poll_transmit(c, n.now, &mut buf).unwrap().len;
+        let k2 = n.client.poll_transmit(c, n.now, &mut out).unwrap().len;
+        let mut late = out[..k2].to_vec();
+        assert_eq!(packet::parse(&late, 8).unwrap().kind, Kind::ZeroRtt);
+        // A closed endpoint would pass both on, until one is its own.
+        assert!(n.server.is_new_client(&buf[..k]) && n.server.is_new_client(&late));
+        n.server
+            .handle(n.now, n.client_at, &mut buf[..k], None, &mut out);
+        assert!(!n.server.is_new_client(&late));
+        let s = n.established(c);
+        while n.server.poll_event(s).is_some() {}
+        let r = n
+            .server
+            .handle(n.now, n.client_at, &mut late, None, &mut out);
+        assert_eq!(r, Received::Conn(s));
+        let mut got = 0;
+        n.server.conn(s).read(id, |b| got += b.len());
+        assert_eq!(got, 1500);
+    }
+
+    /// A Retry token from another port than the one it was given to: the
+    /// client takes no second Retry, so it hears INVALID_TOKEN at once
+    /// (RFC 9000, 8.1.2), whether the server is still busy or not.
+    #[test]
+    fn a_moved_retry_token_is_refused_with_invalid_token() {
+        for busy in [true, false] {
+            let (mut n, cc) = net(|c| c.retry_above = 0);
+            let c = n.connect(cc);
+            let (mut buf, mut out) = (vec![0; 65536], vec![0; 1500]);
+            let k = n.client.poll_transmit(c, n.now, &mut buf).unwrap().len;
+            let r = n
+                .server
+                .handle(n.now, n.client_at, &mut buf[..k], None, &mut out);
+            let Received::Answer(k) = r else {
+                panic!("no Retry: {r:?}");
+            };
+            n.client
+                .handle(n.now, at(SERVER_AT), &mut out[..k], None, &mut buf);
+            // The Initial with the token, from another port.
+            n.client_at = at("198.51.100.7:50001");
+            if !busy {
+                n.server.config.retry_above = 64;
+            }
+            n.run(|n| n.client.conn(c).has_ended());
+            let ended = events(&mut n.client, c);
+            assert!(
+                matches!(ended[..], [Event::Closed(Closed::Peer { code: 0x0b, .. })]),
+                "busy {busy}: {ended:?}"
+            );
+        }
+    }
+
+    /// A server whose `places` are all held by handshakes of `client_at`:
+    /// the connections, at the client and at the server.
+    fn full(places: usize) -> (Net, Arc<rustls::ClientConfig>, Vec<usize>, Vec<usize>) {
+        let (mut n, cc) = net(|c| {
+            c.max_unaccepted = places;
+            c.retry_above = usize::MAX;
+        });
+        let (mut buf, mut out) = (vec![0; 65536], vec![0; 1500]);
+        let (mut theirs, mut ours) = (Vec::new(), Vec::new());
+        for _ in 0..places {
+            let c = n.connect(cc.clone());
+            let t = n.client.poll_transmit(c, n.now, &mut buf).unwrap();
+            let d = &mut buf[..t.len];
+            let r = n.server.handle(n.now, n.client_at, d, None, &mut out);
+            let Received::New(s) = r else {
+                panic!("{r:?}");
+            };
+            theirs.push(c);
+            ours.push(s);
+        }
+        (n, cc, theirs, ours)
+    }
+
+    /// The first packet of another client, at `from`, reaches the server.
+    fn asks(n: &mut Net, cc: &Arc<rustls::ClientConfig>, from: &str) -> Received {
+        let mut other = Endpoint::new(EndpointConfig::new(Config::default(), None, 3));
+        let (mut buf, mut out) = (vec![0; 65536], vec![0; 1500]);
+        let name = "localhost".try_into().unwrap();
+        let c = other.connect(n.now, cc.clone(), name, at(SERVER_AT));
+        let t = other.poll_transmit(c.unwrap(), n.now, &mut buf).unwrap();
+        let d = &mut buf[..t.len];
+        n.server.handle(n.now, at(from), d, None, &mut out)
+    }
+
+    /// Noise in the form of an Initial takes no place, so that who gives way
+    /// at a full server is not worked out for each such packet.
+    #[test]
+    fn noise_at_a_full_server_has_the_places_counted_once() {
+        use crate::native::waiting::tests::COUNTS;
+        let (mut n, ..) = full(4);
+        let mut out = vec![0; 1500];
+        let before = COUNTS.get();
+        for i in 0..100u8 {
+            let mut d = vec![i; 1200];
+            let room = 1200 - 46;
+            let ids = (&[i; 8], &[5; 8]);
+            let v = packet::V1;
+            packet::write_long(&mut d, Kind::Initial, v, ids.0, ids.1, b"", 0, 4, room, 16)
+                .unwrap();
+            let from = at("203.0.113.1:1");
+            let r = n.server.handle(n.now, from, &mut d, None, &mut out);
+            assert_eq!(r, Received::Dropped);
+        }
+        assert_eq!(COUNTS.get() - before, 1);
+    }
+
+    /// A client whose first packet already fails the handshake has nothing
+    /// to hold a place for: no one loses theirs to it.
+    #[test]
+    fn a_client_that_fails_at_once_takes_no_ones_place() {
+        let (mut n, cc, _, ours) = full(2);
+        let mut wrong = cc.clone();
+        Arc::make_mut(&mut wrong).alpn_protocols = vec![b"other".to_vec()];
+        let r = asks(&mut n, &wrong, "203.0.113.1:1");
+        for s in ours {
+            assert!(!n.server.conn(s).has_ended(), "{r:?}");
+        }
+        // It is told why.
+        assert!(matches!(r, Received::Answer(_)), "{r:?}");
+    }
+
+    /// Who holds how many places goes by the addresses the clients proved,
+    /// not by those they put on their last packets.
+    #[test]
+    fn a_forged_address_does_not_hide_who_holds_the_places() {
+        let (mut n, cc, theirs, ours) = full(2);
+        n.run(|n| {
+            theirs.iter().all(|&c| n.client.conn(c).is_established())
+                && ours.iter().all(|&s| n.server.conn(s).is_established())
+        });
+        let (mut buf, mut out) = (vec![0; 65536], vec![0; 1500]);
+        for (c, from) in theirs.into_iter().zip(["20.0.0.1:1", "21.0.0.1:1"]) {
+            let conn = n.client.conn(c);
+            let id = conn.open(Dir::Uni).unwrap();
+            assert!(conn.write(id, Bytes::from_static(b"x")));
+            let t = n.client.poll_transmit(c, n.now, &mut buf).unwrap();
+            let d = &mut buf[..t.len];
+            n.server.handle(n.now, at(from), d, None, &mut out);
+        }
+        let r = asks(&mut n, &cc, "203.0.113.1:1");
+        assert!(matches!(r, Received::New(_)), "{r:?}");
+    }
+
+    /// A connection that is over goes before a handshake that is not, also
+    /// when the places were counted a moment before it ended.
+    #[test]
+    fn one_that_just_ended_goes_before_a_handshake() {
+        let (mut n, cc, theirs, ours) = full(2);
+        let r = asks(&mut n, &cc, "198.51.100.7:9");
+        assert!(matches!(r, Received::Answer(_)), "{r:?}");
+        let (mut buf, mut out) = (vec![0; 65536], vec![0; 1500]);
+        n.client.conn(theirs[1]).close(n.now, 0, "");
+        let t = n.client.poll_transmit(theirs[1], n.now, &mut buf).unwrap();
+        let d = &mut buf[..t.len];
+        n.server.handle(n.now, n.client_at, d, None, &mut out);
+        assert!(n.server.conn(ours[1]).has_ended());
+        let r = asks(&mut n, &cc, "203.0.113.1:1");
+        assert!(matches!(r, Received::New(_)), "{r:?}");
+        assert!(!n.server.conn(ours[0]).has_ended());
     }
 }

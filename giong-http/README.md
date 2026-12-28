@@ -54,6 +54,7 @@ fn main() -> std::io::Result<()> {
 - Graceful shutdown: a request in progress is answered with `Connection: close`, an idle connection is closed at once.
 - HTTPS through the `tls` feature (see below).
 - Serving over a Unix socket with `Server::serve_unix`, the usual setup behind a reverse proxy on the same machine.
+- Redirects and cookies: `Response::redirect(303, "/orders/7")` percent-encodes what no URL can hold; `Response::cookie(SetCookie::new(name, value))` sets a cookie that is `HttpOnly`, `Secure` and `SameSite=Lax` unless told otherwise, and `Request::cookie(name)` reads one.
 - `Date` and `Content-Length` are added for you. A header value with control characters is refused (against response splitting): `Response::header` panics, and `Response::try_header` (with `Response::try_new` for the status) returns an error instead, for values that come from the request.
 
 ## Streaming
@@ -383,8 +384,8 @@ async fn serve() -> std::io::Result<()> {
   `giong_quic::ClientConfig::with_roots(giong_tls::system_roots()?)?.alpn(&[b"h3"])` to trust
   the machine's certificate authorities. With early data on in `quic`, only GET, HEAD and
   OPTIONS requests without a body go in 0-RTT. Not through a proxy.
-- **Checked** with `h3spec` in CI: all 86 cases pass (with 0-RTT on, `GIONG_EARLY_DATA=1`,
-  which one of them needs). `cargo run --release -p giong-http --features
+- **Checked** with `h3spec` in CI: all 86 cases pass on both QUIC engines (with 0-RTT on,
+  `GIONG_EARLY_DATA=1`, which one of them needs). `cargo run --release -p giong-http --features
   http3 --example h3` serves it locally (`curl -k --http3-only https://localhost:8443/`).
 - **Measured** on bare metal (giong 1.5, 2026-11-27) on 27-byte answers: 396k requests/s against
   308k for h3 on quinn with one worker, and 1.37M against 816k with four, where giong has an

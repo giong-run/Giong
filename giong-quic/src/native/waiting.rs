@@ -153,6 +153,8 @@ impl Count {
         places: &[(usize, Instant)],
         look: impl Fn(usize) -> Option<(Stage, IpAddr)>,
     ) -> Count {
+        #[cfg(test)]
+        tests::COUNTS.with(|n| n.set(n.get() + 1));
         let mut count = Count {
             taken: now,
             over: None,
@@ -213,8 +215,13 @@ impl Count {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// How many times the servers of this thread counted their places.
+        pub(crate) static COUNTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
 
     /// Who gives way to a client at `from` when clients at these addresses
     /// hold the places, `age` after they came.

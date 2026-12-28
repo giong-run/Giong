@@ -12,6 +12,20 @@
 
 use std::ops::Range;
 
+/// Gives back the room of a burst that is over, of queues, lists and maps:
+/// or a quiet connection would stay as large as its busiest moment. Not
+/// while an eighth is in use, or where there is little to gain, so that
+/// growing again costs less than what filled it did.
+macro_rules! shed {
+    ($($q:expr),+ $(,)?) => {$(
+        let (len, room) = ($q.len(), $q.capacity());
+        if room > 16 && len < room / 8 {
+            $q.shrink_to(2 * len);
+        }
+    )+};
+}
+pub(crate) use shed;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RangeSet {
     /// Sorted, disjoint, not adjacent (touching ranges are merged).
@@ -42,8 +56,13 @@ impl RangeSet {
     }
 
     pub fn contains(&self, v: u64) -> bool {
+        self.range_of(v).is_some()
+    }
+
+    /// The range that holds `v`.
+    pub fn range_of(&self, v: u64) -> Option<Range<u64>> {
         let i = self.ranges.partition_point(|r| r.end <= v);
-        self.ranges.get(i).is_some_and(|r| r.start <= v)
+        self.ranges.get(i).filter(|r| r.start <= v).cloned()
     }
 
     /// Adds `r`; returns how many of its values were not in the set.
@@ -95,6 +114,7 @@ impl RangeSet {
         if let Some(first) = self.ranges.first_mut() {
             first.start = first.start.max(v);
         }
+        shed!(self.ranges);
     }
 
     /// Forgets the lowest ranges until at most `max` remain.
@@ -119,6 +139,12 @@ impl RangeSet {
     /// The ranges, lowest first.
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = Range<u64>> + '_ {
         self.ranges.iter().cloned()
+    }
+
+    /// The ranges that end after `v`, lowest first.
+    pub fn iter_from(&self, v: u64) -> impl Iterator<Item = Range<u64>> + '_ {
+        let i = self.ranges.partition_point(|r| r.end <= v);
+        self.ranges[i..].iter().cloned()
     }
 
     /// The ranges as an ACK frame lists them: largest first, inclusive.

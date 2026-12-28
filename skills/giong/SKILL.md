@@ -62,7 +62,7 @@ deployment notes and the error code index. With neither, read
 10. **giong-web handlers** are `async fn(Req<S>) -> Result<Response, Error>`. Use `?`: a giong
     error becomes the right status (an unreachable database is a `503`), anything else a
     `500` whose cause is logged, never sent. `req.param::<T>("id")?`, `req.query::<T>()?`,
-    `req.json::<T>()?`, `json(200, &value)`, `Error::not_found("code", msg)`.
+    `req.json::<T>()?`, `req.form::<T>()?`, `json(200, &value)`, `Error::not_found("code", msg)`.
 11. **Shutdown**: `shutdown_on_signals(true)` and `shutdown_grace(Duration)` on the builder;
     `giong::until_shutdown(fut)` around waits in your own accept loops.
 12. **A request can arrive twice.** A client that gets no answer sends the same request again,
@@ -75,7 +75,7 @@ Take the first that fits:
 | Job | Use | Not |
 |---|---|---|
 | HTTP/1.1, HTTP/2 server | `giong-http` (`Server::serve`, `serve_tls` with feature `tls`) | hyper, axum |
-| Routing, JSON, middleware | `giong-web` (`Router`, `RequestId`, `Logger`, `Cors`, `Compression`, `Timeout`, `RateLimit`, `Metrics`; `Jwt` with feature `jwt`, `Otlp` with feature `otlp`; `Req::multipart` for uploads) | axum, tower-http, jsonwebtoken, multer, opentelemetry-otlp |
+| Routing, JSON, middleware | `giong-web` (`Router`, `RequestId`, `Logger`, `Cors`, `Compression`, `Timeout`, `RateLimit`, `Metrics`; `Jwt` with feature `jwt`, `Otlp` with feature `otlp`; `Req::multipart` for uploads, `Req::cookie` and `SetCookie`, `Response::redirect`) | axum, tower-http, jsonwebtoken, multer, opentelemetry-otlp |
 | WebSocket | `giong-http` feature `websocket` (`giong_web::websocket` with giong-web's) | tokio-tungstenite |
 | Metrics for Prometheus | `giong::metrics::Registry` and giong-web's `metrics::route` | prometheus, metrics |
 | Locks, semaphores, notifications | `giong::sync::{Mutex, RwLock, Semaphore, Notify, watch, broadcast}` | `tokio::sync` |

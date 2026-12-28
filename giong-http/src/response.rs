@@ -2,7 +2,7 @@
 
 use std::any::Any;
 use std::borrow::Cow;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::io;
 use std::mem;
 use std::rc::Rc;
@@ -356,6 +356,53 @@ impl Response {
         resp.body(body)
     }
 
+    /// Sends the client to `location`: a path (`/orders/7`) or a URL.
+    ///
+    /// | `status` | |
+    /// |---|---|
+    /// | `303` | "see there", with a `GET`: the answer to a form, so that reloading the page does not send it again |
+    /// | `302`, `307` | for now; the client keeps using this URL. `307` repeats the method and the body, `302` in practice turns `POST` into `GET` |
+    /// | `301`, `308` | for good: browsers remember it, and stop asking this URL. `308` repeats the method and the body |
+    ///
+    /// ```
+    /// use giong_http::Response;
+    ///
+    /// let response = Response::redirect(303, "/orders/7");
+    /// assert_eq!(response.get_header("location"), Some("/orders/7"));
+    /// ```
+    ///
+    /// What cannot stand in a URL (a space, a control character, a `\`, a
+    /// letter that is not ASCII) is percent-encoded, so no `location` can
+    /// panic or start a header of its own. **Where** it leads is not
+    /// checked: a `location` from the request, such as `?next=/orders`, can
+    /// name another site. Take it only when it starts with one `/`:
+    ///
+    /// ```
+    /// # use giong_http::Response;
+    /// fn go_on(next: &str) -> Response {
+    ///     let here = next.starts_with('/') && !next.starts_with("//");
+    ///     Response::redirect(303, if here { next } else { "/" })
+    /// }
+    /// assert_eq!(go_on("/orders").get_header("location"), Some("/orders"));
+    /// assert_eq!(go_on("//evil.example").get_header("location"), Some("/"));
+    /// // Browsers read a `\` as a `/`; encoded, it is part of a name.
+    /// assert_eq!(go_on("/\\evil.example").get_header("location"), Some("/%5Cevil.example"));
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if `status` is not one of the five above.
+    #[track_caller]
+    pub fn redirect(status: u16, location: impl AsRef<str>) -> Self {
+        assert!(
+            matches!(status, 301 | 302 | 303 | 307 | 308),
+            "giong-http: {status} does not redirect; use 303, 302, 307, 301 or 308"
+        );
+        let mut resp = Self::with_status(status);
+        resp.push_header("Location", &in_a_url(location.as_ref()));
+        resp
+    }
+
     /// Adds a header field.
     ///
     /// `Content-Length`, `Transfer-Encoding`, `Connection` and `Date` are
@@ -663,6 +710,30 @@ impl Response {
     }
 }
 
+/// `url` with the bytes that no URL has percent-encoded. A `%` stays: it
+/// may start an escape already.
+fn in_a_url(url: &str) -> Cow<'_, str> {
+    let fits = |b: u8| {
+        b.is_ascii_graphic()
+            && !matches!(
+                b,
+                b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}'
+            )
+    };
+    if url.bytes().all(fits) {
+        return Cow::Borrowed(url);
+    }
+    let mut out = String::with_capacity(url.len() + 16);
+    for b in url.bytes() {
+        if fits(b) {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    Cow::Owned(out)
+}
+
 pub(crate) fn push_number(out: &mut Vec<u8>, mut n: usize) {
     let mut digits = [0u8; 20];
     let mut at = digits.len();
@@ -948,6 +1019,40 @@ mod tests {
             .try_header("X-Text", "café")
             .unwrap();
         assert_eq!(resp.get_header("x-text"), Some("café"));
+    }
+
+    #[test]
+    fn a_redirect_goes_where_it_says_and_nowhere_else() {
+        let to = |location: &str| {
+            let resp = Response::redirect(303, location);
+            assert_eq!(resp.headers().count(), 1, "{location:?}");
+            resp.get_header("location").unwrap().to_string()
+        };
+        for as_it_is in [
+            "/",
+            "/a%20b?q=1&r=%2F#x",
+            "https://example.com/[a]",
+            "../up",
+        ] {
+            assert_eq!(to(as_it_is), as_it_is);
+        }
+        assert_eq!(to("/a b"), "/a%20b");
+        assert_eq!(to("/caf\u{e9}"), "/caf%C3%A9");
+        assert_eq!(to("/\r\nSet-Cookie: a=b"), "/%0D%0ASet-Cookie:%20a=b");
+        // Browsers drop a tab and read a backslash as a slash: both would
+        // make another host of what follows.
+        assert_eq!(to("/\t/evil.example"), "/%09/evil.example");
+        assert_eq!(to("/\\evil.example"), "/%5Cevil.example");
+        assert_eq!(to(" //evil.example"), "%20//evil.example");
+    }
+
+    #[test]
+    fn only_a_redirect_redirects() {
+        for status in 200..600 {
+            let made = std::panic::catch_unwind(|| Response::redirect(status, "/")).is_ok();
+            let redirects = [301, 302, 303, 307, 308].contains(&status);
+            assert_eq!(made, redirects, "{status}");
+        }
     }
 
     #[test]
