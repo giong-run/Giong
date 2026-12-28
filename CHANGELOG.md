@@ -8,6 +8,43 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+This release is about waits that never end. Three things to look at first. A request, a name lookup
+or a database command whose future you keep and no longer poll, for example after a `select!` that
+went on with something else, stopped every other one that waited for the same connection, name or
+pool, until their time was up. A first attempt that failed could decide for the whole life of a
+process: one HTTPS request made while no file descriptor was free, and every later one of that
+client failed too. And a server on HTTP/3 that sends faster than its network interface takes the
+data had later datagrams pass earlier ones and took that for loss: beside 20 downloads a request of
+100 bytes waited up to 1.8 seconds, and now 0.04.
+
+What changes for you: connections, name lookups and reconnects that others wait for run in a task of
+their own, so the first request to such a server needs more than one poll before its first byte goes
+out. `Client::websocket` with a `ws://` URL goes through an HTTP proxy with `CONNECT`, which the
+proxy has to allow. `GIONG_QUIC_ENGINE` with a value this build has no engine for is an error
+(`GIONG-E3601`). A client on HTTP/2 that never finishes its uploads can have a server hold 2.2 MiB
+per connection instead of 1.7, and a worker keeps up to 32 MiB of buffers while large uploads go on.
+
+Uploads are faster. On Linux with io_uring and one server CPU, bodies of 900 KB go from 4,391 to
+13,913 a second over HTTP/1.1, and with 50 ms of round trip an upload of 16 MiB over HTTP/2 takes
+0.9 seconds instead of 3.3. The client gets answers of 900 KB 1.5 times as fast. The rates were
+measured over loopback; there, streamed bodies are still up to 17% slower than with axum, and the
+client's GET of 900 KB 11% slower than with reqwest. An ordinary request costs at most 0.4% more
+instructions than in 1.6.40, and 0.2% to 0.7% fewer over HTTP/2.
+
+`giong-web` reads HTML forms into a struct, reads and sets cookies that are safe unless you say
+otherwise, and redirects.
+
+`giong` can run a build in a sandbox on Linux 5.19 or newer: build scripts and macros of your
+dependencies get no network and see neither your home directory nor your `.env`. It is off for
+projects you have and on in new ones. `giong add postgres`, `mysql` or `redis` puts a store into a
+project that is there already. `giong dev` in a terminal has colours, one row for a request and keys
+to restart, open and stop.
+
+For those who try the native QUIC engine (`unstable-native-quic`): it was held to the RFCs sentence
+by sentence, faults that a client could use against a server are fixed, and it is ahead of the
+default engine in most of what was measured. The default is still faster with long transfers from 3%
+packet loss on. The default engine does not change.
+
 ## [1.6.40] - 2026-12-27
 
 This release is about one task that harms the others, in a program that handles many requests in
