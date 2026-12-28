@@ -30,8 +30,8 @@ const FIRST_PAUSE: Duration = Duration::from_millis(25);
 const MAX_PAUSE: Duration = Duration::from_secs(1);
 
 /// The longest pause between attempts to subscribe to a sentinel's
-/// failovers while none answers, and between questions to the others while
-/// the one that is listened to is behind.
+/// failovers while it does not answer, and between questions to one that is
+/// behind.
 const WATCH_MAX_PAUSE: Duration = Duration::from_secs(5);
 
 /// The sentinels to ask, and the master they watch.
@@ -503,14 +503,18 @@ fn switched(event: &[u8], master: &str) -> Option<(String, u16)> {
 }
 
 /// Watches the sentinels for failovers of the master, subscribed to
-/// `+switch-master` on one of them at a time, and calls `primary_is` with
-/// where the primary is, until `alive` says to stop: on each failover, and
-/// once a subscription stands, with what that sentinel then answers. The
-/// failover may have been before it: after the connection that started the
-/// watch was opened, or while the watch went from one sentinel to the next.
-/// A pool runs it, so that it leaves its connections to the old primary at
-/// once rather than when the sentinels reconfigure it (seconds later, and
-/// only if it is still up).
+/// `+switch-master` on every one of them, and calls `primary_is` with where
+/// the primary is, until `alive` says to stop: on each failover, and once a
+/// subscription stands, with what that sentinel then answers. The failover may
+/// have been before it: after the connection that started the watch was
+/// opened, or while a sentinel could not be reached. A pool runs it, so that
+/// it leaves its connections to the old primary at once rather than when the
+/// sentinels reconfigure it (seconds later, and only if it is still up).
+///
+/// Every one, because one alone can be silent about a failover that the others
+/// announce: cut off from them, frozen, or in Redis' TILT mode, in which a
+/// sentinel does nothing for 30 s after its clock jumped or it was held up,
+/// by a slow disk for one. Its connection stays open meanwhile.
 ///
 /// While no sentinel can be reached a failover is not seen here; the
 /// connections to the old primary are then left when one can again, or when
@@ -518,7 +522,7 @@ fn switched(event: &[u8], master: &str) -> Option<(String, u16)> {
 pub(crate) async fn watch(
     config: Config,
     mut alive: impl FnMut(&Waker) -> bool,
-    mut primary_is: impl FnMut((String, u16)),
+    primary_is: impl FnMut((String, u16)),
 ) {
     let Some(sentinels) = config.sentinel.clone() else {
         return;
@@ -532,113 +536,215 @@ pub(crate) async fn watch(
     if all.is_empty() {
         return;
     }
-    let mut next = sentinels.last.load(Ordering::Relaxed) % all.len();
-    let follows = async {
-        let epoch = Cell::new(0);
+    let first = sentinels.last.load(Ordering::Relaxed) % all.len();
+    let known = Known {
+        epoch: Cell::new(0),
+        primary: RefCell::new(None),
+        told: all.iter().map(|_| Cell::new(None)).collect(),
+        begun: Cell::new(false),
+        changed: Cell::new(false),
+        primary_is: RefCell::new(primary_is),
+        sentinels: &sentinels,
+    };
+    let mut follows: Vec<_> = all
+        .iter()
+        .enumerate()
+        .map(|(i, at)| Box::pin(known.follow_for_good(i, at, i == first)))
+        .collect();
+    let follows = poll_fn(|cx| loop {
+        // What one of them learns may be what another waits for.
+        known.changed.set(false);
+        for f in &mut follows {
+            let _: Poll<()> = f.as_mut().poll(cx);
+        }
+        if !known.changed.get() {
+            return Poll::<()>::Pending;
+        }
+    });
+    until_stopped(&mut alive, follows).await;
+}
+
+/// What the sentinels have told the watch.
+///
+/// A sentinel that has been cut off, or has not heard of a failover yet, goes
+/// on naming the old primary: it must not take the pool back there. So of two
+/// that differ the one with the higher epoch is believed, and `epoch` stays
+/// when the sentinel that told it goes away. But epochs start again from 0 in
+/// sentinels that were set up anew, and a sentinel announces only what is
+/// newer than what it knew: an event is news whatever its epoch, unless a
+/// sentinel that is there knows better.
+struct Known<'a, F> {
+    /// Of the newest configuration that a sentinel told of.
+    epoch: Cell<u64>,
+    /// The primary in that one.
+    primary: RefCell<Option<(String, u16)>>,
+    /// For each sentinel the epoch it told last, `None` while the watch is not
+    /// subscribed to it.
+    told: Vec<Cell<Option<u64>>>,
+    /// Whether the first sentinel has answered, or could not.
+    begun: Cell<bool>,
+    /// Whether any of this changed.
+    changed: Cell<bool>,
+    primary_is: RefCell<F>,
+    sentinels: &'a Sentinels,
+}
+
+impl<F: FnMut((String, u16))> Known<'_, F> {
+    /// Follows what the sentinel number `i` says, whenever it can be reached.
+    /// Unless it is the `first`, it waits for what that one says to begin
+    /// with: that is the sentinel that named the primary to the connection
+    /// which started the watch.
+    async fn follow_for_good(&self, i: usize, at: &Config, first: bool) {
+        if !first {
+            self.once(|| self.begun.get()).await;
+        }
         let mut pause = FIRST_PAUSE;
         loop {
             let since = giong::time::Instant::now();
-            let ended = follow(&all, next, &sentinels, &epoch, &mut primary_is).await;
-            if let Ok(Some(better)) = ended {
-                next = better;
-                continue;
-            }
-            // Why else it ended is no matter: the next sentinel is asked,
-            // after a pause that grows while none stays. One that cannot be
+            // Why it ended is no matter: the sentinel is asked again, after a
+            // pause that grows while it does not stay. One that cannot be
             // reached, or ends each subscription, is not asked in a loop.
+            let _ = self.follow(i, at).await;
+            self.told[i].set(None);
+            self.begun.set(true);
+            self.changed.set(true);
             if since.elapsed() >= WATCH_MAX_PAUSE {
                 pause = FIRST_PAUSE;
             }
             giong::time::sleep(pause).await;
             pause = (pause * 2).min(WATCH_MAX_PAUSE);
-            next = (next + 1) % all.len();
         }
-    };
-    until_stopped(&mut alive, follows).await;
-}
-
-/// Follows what the sentinel `all[next]` says of the master, until its
-/// subscription ends or it does not know the primary, or, with the place of
-/// a better one, until that is found.
-///
-/// `epoch` is that of the last configuration the watch was told of. A
-/// sentinel that has been cut off, or has not heard of a failover yet, goes
-/// on naming the old primary: its answer must not take the pool back there.
-/// Nor does it announce the next failover while it is cut off, so it is
-/// listened to only until one is found that is not behind. What it announces
-/// is news all the same, since a sentinel announces only what is newer than
-/// what it knew. So events are followed whatever the epoch, which starts again
-/// from 0 in sentinels that were set up anew.
-///
-/// Whenever it is believed, new connections ask this sentinel first: another
-/// one may be behind, and would lead them back to the old primary.
-async fn follow(
-    all: &[Config],
-    next: usize,
-    sentinels: &Sentinels,
-    epoch: &Cell<u64>,
-    primary_is: &mut impl FnMut((String, u16)),
-) -> Result<Option<usize>, Error> {
-    let (at, master) = (&all[next], &sentinels.master);
-    let mut primary_is = |primary| {
-        sentinels.last.store(next, Ordering::Relaxed);
-        primary_is(primary);
-    };
-    let mut sub = PubSub::connect(at).await?;
-    sub.subscribe("+switch-master").await?;
-    // Only now, with the subscription confirmed: a failover that this answer
-    // does not tell of is announced.
-    let Some(named) = ask_with_epoch(at, master).await? else {
-        return Ok(None);
-    };
-    let mut better = named
-        .is_behind(epoch.get())
-        .then(|| Box::pin(better_one(all, next, master, epoch)));
-    // Without its epoch an answer counts until there was a failover.
-    let told = named.epoch.unwrap_or(0);
-    if told >= epoch.get() {
-        epoch.set(told);
-        primary_is(named.primary);
     }
-    let mut events = pin!(async {
+
+    /// The same until its subscription ends or it does not know the primary.
+    async fn follow(&self, i: usize, at: &Config) -> Result<(), Error> {
+        let master = &self.sentinels.master;
+        let mut sub = Box::pin(PubSub::connect(at)).await?;
+        sub.subscribe("+switch-master").await?;
+        sub.hears_little();
+        // Only now, with the subscription confirmed: a failover that this
+        // answer does not tell of is announced.
+        let Some(named) = self.ask(at).await? else {
+            return Ok(());
+        };
+        self.answered(i, named);
+        self.begun.set(true);
+        let mut events = pin!(async {
+            loop {
+                let event = sub.next_message().await?;
+                if let Some(primary) = switched(event.payload(), master) {
+                    self.announced(i, at, primary).await;
+                }
+            }
+        });
+        let mut catches_up = pin!(self.catches_up(i, at));
+        poll_fn(|cx| {
+            if let Poll::Ready(never) = catches_up.as_mut().poll(cx) {
+                match never {}
+            }
+            events.as_mut().poll(cx)
+        })
+        .await
+    }
+
+    /// Asks the sentinel, in memory that is there only meanwhile: the watch
+    /// is idle for days.
+    async fn ask(&self, at: &Config) -> Result<Option<Named>, Error> {
+        Box::pin(ask_with_epoch(at, &self.sentinels.master)).await
+    }
+
+    /// What the sentinel answered to a question.
+    fn answered(&self, i: usize, named: Named) {
+        // Without its epoch an answer counts until there was a failover.
+        let told = named.epoch.unwrap_or(0);
+        self.told[i].set(Some(told));
+        self.changed.set(true);
+        let differs = self.primary.borrow().as_ref() != Some(&named.primary);
+        let as_new = told == self.epoch.get() && !(differs && self.is_known_by_another(i));
+        if told > self.epoch.get() || as_new {
+            self.epoch.set(told);
+            self.believe(i, named.primary);
+        }
+    }
+
+    /// A failover to `primary` that the sentinel announced.
+    async fn announced(&self, i: usize, at: &Config, primary: (String, u16)) {
+        // Behind another one, it catches up: as a rule with what that one told
+        // before it. So it is asked first, until it answers: a guess at its
+        // epoch could be too high, and hide the next failover.
+        let mut pause = FIRST_PAUSE;
+        while self.is_behind(i) && self.is_known_by_another(i) {
+            match self.ask(at).await {
+                Ok(Some(named)) if named.epoch.is_some() => return self.answered(i, named),
+                // It does not tell its epoch, to this client.
+                Ok(Some(_)) => break,
+                _ => {}
+            }
+            giong::time::sleep(pause).await;
+            pause = (pause * 2).min(WATCH_MAX_PAUSE);
+        }
+        // At once: the old primary still takes writes, which are lost. The
+        // event does not tell the new epoch, only that it is higher.
+        self.epoch.set(self.epoch.get() + 1);
+        self.told[i].set(Some(self.epoch.get()));
+        self.changed.set(true);
+        self.believe(i, primary);
+        if let Ok(Some(Named { epoch: Some(e), .. })) = self.ask(at).await {
+            self.told[i].set(Some(e));
+            if e > self.epoch.get() || !self.is_known_by_another(i) {
+                self.epoch.set(e);
+            }
+            self.changed.set(true);
+        }
+    }
+
+    /// Asks the sentinel again while it is behind and none that is not can be
+    /// reached. When it has caught up it announces nothing if the primary is
+    /// again the one that it named all along.
+    async fn catches_up(&self, i: usize, at: &Config) -> std::convert::Infallible {
         loop {
-            let event = sub.next_message().await?;
-            if let Some(primary) = switched(event.payload(), master) {
-                primary_is(primary);
-                // The event does not tell the new epoch, only that it is
-                // higher.
-                epoch.set(epoch.get() + 1);
-                if let Ok(Some(Named { epoch: Some(e), .. })) = ask_with_epoch(at, master).await {
-                    epoch.set(e);
+            let left_alone = || self.is_behind(i) && !self.is_known_by_another(i);
+            self.once(left_alone).await;
+            let mut pause = FIRST_PAUSE;
+            while left_alone() {
+                giong::time::sleep(pause).await;
+                pause = (pause * 2).min(WATCH_MAX_PAUSE);
+                if let Ok(Some(named)) = self.ask(at).await {
+                    if !named.is_behind(self.epoch.get()) {
+                        self.answered(i, named);
+                    }
                 }
             }
         }
-    });
-    poll_fn(|cx| {
-        if let Some(Poll::Ready(found)) = better.as_mut().map(|b| b.as_mut().poll(cx)) {
-            return Poll::Ready(Ok(Some(found)));
-        }
-        events.as_mut().poll(cx)
-    })
-    .await
-}
+    }
 
-/// Asks the sentinels in turn, while the watch listens to `all[behind]`, and
-/// ends with the place of the first that is not behind. That may be the same
-/// one: when it has caught up it announces nothing if the primary is again the
-/// one that it named all along. The pauses grow as those of the watch do.
-async fn better_one(all: &[Config], behind: usize, master: &str, epoch: &Cell<u64>) -> usize {
-    let mut next = behind;
-    let mut pause = FIRST_PAUSE;
-    loop {
-        giong::time::sleep(pause).await;
-        pause = (pause * 2).min(WATCH_MAX_PAUSE);
-        next = (next + 1) % all.len();
-        if let Ok(Some(named)) = ask_with_epoch(&all[next], master).await {
-            if !named.is_behind(epoch.get()) {
-                return next;
-            }
-        }
+    fn believe(&self, i: usize, primary: (String, u16)) {
+        // New connections ask this sentinel first: another one may be behind,
+        // and would lead them back to the old primary.
+        self.sentinels.last.store(i, Ordering::Relaxed);
+        self.primary.replace(Some(primary.clone()));
+        (self.primary_is.borrow_mut())(primary);
+    }
+
+    /// Whether the sentinel, which is there, has not heard of the newest
+    /// configuration.
+    fn is_behind(&self, i: usize) -> bool {
+        self.told[i].get().is_some_and(|e| e < self.epoch.get())
+    }
+
+    /// Whether another sentinel that is there has.
+    fn is_known_by_another(&self, i: usize) -> bool {
+        let newest = |t: &Cell<Option<u64>>| t.get().is_some_and(|e| e >= self.epoch.get());
+        (self.told.iter().enumerate()).any(|(j, t)| j != i && newest(t))
+    }
+
+    /// Waits until `holds`, which is looked at whenever something changed.
+    async fn once(&self, holds: impl Fn() -> bool) {
+        poll_fn(|_| match holds() {
+            true => Poll::Ready(()),
+            false => Poll::Pending,
+        })
+        .await;
     }
 }
 
