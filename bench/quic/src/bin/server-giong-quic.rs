@@ -68,13 +68,20 @@ async fn serve(worker: usize, addr: SocketAddr, chunk: bool) {
         giong::spawn(async move {
             while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                 giong::spawn(async move {
-                    let Ok(req) = recv.read_to_end(8).await else {
-                        return;
-                    };
-                    let Ok(req) = <[u8; 8]>::try_from(req.as_slice()) else {
-                        return;
-                    };
-                    let mut left = u64::from_be_bytes(req);
+                    // The size of the answer, and what an upload sends after it.
+                    let (mut left, mut seen) = (0u64, 0);
+                    loop {
+                        match recv.read().await {
+                            Ok(Some(chunk)) => {
+                                for b in chunk.iter().take(8 - 8.min(seen)) {
+                                    left = left << 8 | u64::from(*b);
+                                }
+                                seen += chunk.len();
+                            }
+                            Ok(None) if seen >= 8 => break,
+                            _ => return,
+                        }
+                    }
                     while left > 0 {
                         let n = left.min(ZEROS.len() as u64) as usize;
                         let sent = if chunk {
