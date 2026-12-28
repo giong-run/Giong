@@ -39,23 +39,16 @@ exec "$@"
 /// Ctrl-C in the terminal no longer reaches the command, so it ends when the
 /// runner's end of its standard input closes (the runner exits, or drops the
 /// [`Child`]).
+///
+/// The command may write to the terminal, but a group that is not the
+/// terminal's may not read there: the kernel stops all of it, and it waits for
+/// good ([`stopped_to_ask`]). So this is for what seldom has to ask a person.
 pub(crate) fn leashed(program: &OsStr, priority: Priority) -> Process {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        let name = match priority {
-            Priority::Normal => "normal",
-            Priority::Lowest => "lowest",
-        };
-        let mut cmd = Process::new("sh");
-        cmd.args(["-c", LEASH, name]);
-        let lost = lost_in_a_shell(std::env::vars_os());
-        // `env` would take such a path for one more variable.
-        let is_path = !program.as_encoded_bytes().contains(&b'=');
-        if !lost.is_empty() && is_path {
-            cmd.arg("env").args(lost);
-        }
-        cmd.arg(program).stdin(Stdio::piped()).process_group(0);
+        let mut cmd = on_leash(program, priority);
+        cmd.process_group(0);
         cmd
     }
     #[cfg(not(unix))]
@@ -70,6 +63,58 @@ pub(crate) fn leashed(program: &OsStr, priority: Priority) -> Process {
             cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
         }
         cmd
+    }
+}
+
+/// [`leashed`] for what may have to ask a person for something and must not:
+/// the group has a session of its own, and with it no terminal. git, which
+/// would wait there for a password, says that it cannot ask, and ends.
+///
+/// Only at the normal priority: Linux can share the processor out by session
+/// first (`sched_autogroup_enabled`), and a priority counts only among those of
+/// one session.
+pub(crate) fn leashed_apart(program: &OsStr) -> Process {
+    #[cfg(unix)]
+    {
+        let mut cmd = on_leash(program, Priority::Normal);
+        crate::unixproc::in_own_session(&mut cmd);
+        cmd
+    }
+    #[cfg(not(unix))]
+    leashed(program, Priority::Normal)
+}
+
+/// `program` on a leash ([`LEASH`]), for a group that the caller gives it.
+#[cfg(unix)]
+fn on_leash(program: &OsStr, priority: Priority) -> Process {
+    let name = match priority {
+        Priority::Normal => "normal",
+        Priority::Lowest => "lowest",
+    };
+    let mut cmd = Process::new("sh");
+    cmd.args(["-c", LEASH, name]);
+    let lost = lost_in_a_shell(std::env::vars_os());
+    // `env` would take such a path for one more variable.
+    let is_path = !program.as_encoded_bytes().contains(&b'=');
+    if !lost.is_empty() && is_path {
+        cmd.arg("env").args(lost);
+    }
+    cmd.arg(program).stdin(Stdio::piped());
+    cmd
+}
+
+/// Whether the group that `child` leads ([`leashed`]) was stopped by the kernel
+/// because something in it asks a person at the terminal (or writes there
+/// after `stty tostop`): it goes on only in the terminal's group.
+pub(crate) fn stopped_to_ask(child: &Child) -> bool {
+    #[cfg(unix)]
+    {
+        crate::unixproc::stopped_by_the_terminal(child.id())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child;
+        false
     }
 }
 
@@ -182,6 +227,213 @@ pub(crate) fn kill_tree(child: &mut Child) {
     }
 }
 
+/// [`kill_tree`] for a `child` in the runner's own group, where it can ask for
+/// a password at the terminal: the group may hold more than the runner, such
+/// as another program of the script that started it, so each process under
+/// `child` is ended by itself. Missed are one whose parent had ended before
+/// and, off Linux, one that is started between the look and the signal: a git
+/// among them goes on asking at the terminal. A SIGKILL that ends the runner
+/// just then leaves them stopped, on Linux.
+///
+/// They are asked to end first: who asks for a password has switched off what
+/// shows the letters typed, and switches it on again when asked.
+pub(crate) fn kill_family(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        use std::time::{Duration, Instant};
+        #[cfg(target_os = "linux")]
+        let family = stopped_family(child.id(), true);
+        #[cfg(not(target_os = "linux"))]
+        let family = descendants(child.id());
+        // First the one that starts the others.
+        crate::unixproc::terminate(child.id());
+        for pid in &family {
+            crate::unixproc::terminate(*pid);
+        }
+        #[cfg(target_os = "linux")]
+        for pid in std::iter::once(&child.id()).chain(&family) {
+            crate::unixproc::go_on(*pid);
+        }
+        let until = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < until
+            && (matches!(child.try_wait(), Ok(None)) || family.iter().any(|pid| runs(*pid)))
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Who did not end when asked may have started others meanwhile.
+        #[cfg(target_os = "linux")]
+        let family = {
+            let root = matches!(child.try_wait(), Ok(None)).then_some(child.id());
+            let left = family.into_iter().filter(|pid| runs(*pid));
+            let left: Vec<u32> = root.into_iter().chain(left).collect();
+            let under: Vec<u32> = left
+                .iter()
+                .flat_map(|pid| stopped_family(*pid, false))
+                .collect();
+            [left, under].concat()
+        };
+        let _ = child.kill();
+        for pid in family {
+            crate::unixproc::kill(pid);
+        }
+        let _ = child.wait();
+    }
+    #[cfg(not(unix))]
+    kill_tree(child);
+}
+
+/// Every process under `root`, each stopped, and `root` too, until a signal
+/// ends it: a process that is stopped starts no other, so none is missed. One
+/// that cannot stop now, as it waits for a disk, holds this up for 100 ms.
+///
+/// With `to_ask`, each is where a SIGTERM ends it as soon as it goes on. The C
+/// library holds every signal off while it starts a process, but for the one
+/// that stops: stopped just before that, a process would start one more, which
+/// nobody has seen, and end then. So it goes on until it is past that. One
+/// that always holds SIGTERM off costs the 100 ms, too.
+///
+/// Only on Linux: elsewhere the kernel may end the whole group for having a
+/// stopped member ([`kill_tree`]). Here it does so only as a process ends whose
+/// parent is of another group.
+#[cfg(target_os = "linux")]
+fn stopped_family(root: u32, to_ask: bool) -> Vec<u32> {
+    // Counted, as on a busy machine time passes in which none of them runs.
+    let mut waits = 500;
+    let wait = |waits: &mut u32| {
+        std::thread::sleep(std::time::Duration::from_micros(200));
+        *waits = waits.saturating_sub(1);
+    };
+    let mut family = Vec::new();
+    let mut new = vec![root];
+    while !new.is_empty() {
+        let mut to_stop = new.clone();
+        loop {
+            for pid in &to_stop {
+                crate::unixproc::stop(*pid);
+            }
+            while waits > 0 && to_stop.iter().any(|pid| goes_on(*pid)) {
+                wait(&mut waits);
+            }
+            to_stop.retain(|pid| to_ask && holds_sigterm_off(*pid));
+            if waits == 0 || to_stop.is_empty() {
+                break;
+            }
+            for pid in &to_stop {
+                crate::unixproc::go_on(*pid);
+            }
+            wait(&mut waits);
+        }
+        family.append(&mut new);
+        new = descendants(root);
+        new.retain(|pid| !family.contains(pid));
+    }
+    family.swap_remove(0);
+    family
+}
+
+/// Whether a thread of process `pid` is neither stopped nor at its end.
+#[cfg(target_os = "linux")]
+fn goes_on(pid: u32) -> bool {
+    let Ok(threads) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return false;
+    };
+    threads
+        .flatten()
+        .filter_map(|t| state(&t.path().join("stat")))
+        .any(|state| !matches!(state, 'T' | 't' | 'Z' | 'X'))
+}
+
+/// Whether a thread of process `pid` holds SIGTERM off now.
+#[cfg(target_os = "linux")]
+fn holds_sigterm_off(pid: u32) -> bool {
+    let Ok(threads) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return false;
+    };
+    threads.flatten().any(|t| {
+        let status = std::fs::read_to_string(t.path().join("status")).unwrap_or_default();
+        let held = status.lines().find_map(|l| l.strip_prefix("SigBlk:"));
+        let held = held.and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok());
+        held.is_some_and(|mask| mask >> (libc::SIGTERM - 1) & 1 == 1)
+    })
+}
+
+/// The state of a process or a thread, by its `stat`: after the command name,
+/// which may hold spaces and ')'.
+#[cfg(target_os = "linux")]
+fn state(stat: &std::path::Path) -> Option<char> {
+    let stat = std::fs::read_to_string(stat).ok()?;
+    stat[stat.rfind(')')? + 1..].trim_start().chars().next()
+}
+
+/// Whether process `pid` has not ended yet. Its parent may never ask after one
+/// that has, as process 1 of many a container.
+#[cfg(unix)]
+fn runs(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = format!("/proc/{pid}/stat");
+        state(stat.as_ref()).is_some_and(|state| !matches!(state, 'Z' | 'X'))
+    }
+    #[cfg(not(target_os = "linux"))]
+    crate::unixproc::is_there(pid)
+}
+
+/// Every process under `root`, by parent: from `/proc` on Linux, from
+/// `ps` elsewhere.
+#[cfg(unix)]
+pub(crate) fn descendants(root: u32) -> Vec<u32> {
+    let pairs = parents();
+    let mut out = Vec::new();
+    let mut queue = vec![root];
+    while let Some(p) = queue.pop() {
+        for &(pid, ppid) in &pairs {
+            if ppid == p && pid != root && !out.contains(&pid) {
+                out.push(pid);
+                queue.push(pid);
+            }
+        }
+    }
+    out
+}
+
+/// (pid, parent pid) of every process.
+#[cfg(target_os = "linux")]
+fn parents() -> Vec<(u32, u32)> {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .filter_map(|pid| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            // After the command name, which may hold spaces and ')': the
+            // state, then the parent.
+            let rest = &stat[stat.rfind(')')? + 1..];
+            let ppid = rest.split_whitespace().nth(1)?.parse().ok()?;
+            Some((pid, ppid))
+        })
+        .collect()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn parents() -> Vec<(u32, u32)> {
+    let Ok(out) = Process::new("ps")
+        .args(["-A", "-o", "pid=", "-o", "ppid="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            Some((w.next()?.parse().ok()?, w.next()?.parse().ok()?))
+        })
+        .collect()
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -242,5 +494,34 @@ mod tests {
         let runs = crate::cmd::dev::started(pid).is_some();
         let _ = crate::unixproc::kill_group(group);
         assert!(runs, "it was killed with the command's group");
+    }
+
+    /// A build is asked to end while it starts something, as cargo its git:
+    /// that ends too, though it was not there yet at a first look, nor when it
+    /// was asked and does not end, or holds the signal off. Each `sleep` keeps
+    /// the pipe open.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_family_that_grows_is_ended_whole() {
+        let grows = "while :; do sleep 30 & done";
+        let does_not_end =
+            "(trap '' TERM; while :; do sleep 0.02; sleep 30 & done) & sleep 30; wait";
+        for n in 0..28 {
+            let mut child = Process::new("sh");
+            child
+                .args(["-c", if n < 20 { grows } else { does_not_end }])
+                .stdout(Stdio::piped());
+            if n >= 24 {
+                crate::unixproc::hold_sigterm_off(&mut child);
+            }
+            let mut child = child.spawn().unwrap();
+            let mut pipe = child.stdout.take().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            kill_family(&mut child);
+            let (gone, all_gone) = std::sync::mpsc::channel();
+            std::thread::spawn(move || gone.send(pipe.read_to_end(&mut Vec::new()).is_ok()));
+            let all_gone = all_gone.recv_timeout(std::time::Duration::from_secs(10));
+            assert_eq!(all_gone, Ok(true), "a process it started goes on");
+        }
     }
 }

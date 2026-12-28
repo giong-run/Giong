@@ -3,7 +3,8 @@
 //! list of running `giong dev` processes behind `--all`.
 //!
 //! One project has one runner, in the foreground or in the background, and
-//! these find it through `.giong/dev.json`. A runner is asked to stop with a
+//! these find it through `.giong/dev.json`, or through the list when that was
+//! deleted ([`ask_for_state`]). A runner is asked to stop with a
 //! file, `.giong/stop`, which it looks for on each poll; it then stops its
 //! service gracefully and removes its state. Only a runner that does not
 //! react gets a signal. `stop` then stops what giong started for the project
@@ -24,8 +25,8 @@ use std::time::{Duration, Instant};
 use giong_json::{json, Value};
 
 use super::dev::{
-    anothers_runner, is_process, is_runner, is_service, listen_by_flag, pick_binary, runs_here,
-    unix_ms,
+    anothers_runner, is_process, is_runner, is_service, listen_by_flag, own_start, parent,
+    pick_binary, runs_here, unix_ms,
 };
 use super::echo::Echo;
 use crate::args::Args;
@@ -58,14 +59,25 @@ pub fn registry_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".giong").join("run"))
 }
 
+/// How long a command waits for a runner to write its state again. It looks for
+/// the request many times a second, but not while it copies dependencies from
+/// the build store, for one.
+const STATE_WAIT: Duration = Duration::from_secs(5);
+
 /// Adds this process, serving `root`, to the list.
 pub fn register(root: &Path) {
     let Some(dir) = registry_dir() else { return };
     if fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let doc = json!({"pid": std::process::id(), "root": root.display().to_string(),
-                     "started_at": unix_ms()});
+    // None of these runs any more, or this start would have been refused. Where
+    // nothing tells when a process started (Windows), a giong that gets the pid
+    // of one would count as the runner.
+    for (file, _) in entries_of(root) {
+        let _ = fs::remove_file(file);
+    }
+    let doc = json!({"pid": std::process::id(), "pid_started": own_start(),
+                     "root": root.display().to_string(), "started_at": unix_ms()});
     let _ = fs::write(
         dir.join(format!("{}.json", std::process::id())),
         format!("{doc}\n"),
@@ -79,50 +91,124 @@ pub fn unregister() {
     }
 }
 
-/// The projects a live `giong dev` serves, oldest first; files of processes
-/// that are gone are removed.
-pub fn registered() -> Vec<PathBuf> {
-    let Some(dir) = registry_dir() else {
-        return Vec::new();
+/// The files of the list, each with what is in it.
+fn entries() -> Vec<(PathBuf, Value)> {
+    let files = registry_dir().and_then(|dir| fs::read_dir(dir).ok());
+    let entry = |path: PathBuf| {
+        let doc = giong_json::parse(&fs::read_to_string(&path).ok()?).ok()?;
+        (doc["pid"].is_u64() && doc["root"].is_string()).then_some((path, doc))
     };
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    let mut found: Vec<(u64, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(doc) = fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| giong_json::parse(&t).ok())
-        else {
-            continue;
-        };
-        let (Some(pid), Some(root)) = (doc["pid"].as_u64(), doc["root"].as_str()) else {
-            continue;
-        };
-        let root = PathBuf::from(root);
-        // The pid must still be the runner of that project (pids are reused).
-        let state = read_state(&root).unwrap_or(Value::Null);
-        // A runner asking (to name who holds a port) finds itself, which
-        // `is_runner` never matches (nothing signals itself): its own entry
-        // stays, when that project's dev.json names this very process.
-        let own = u64::from(std::process::id());
-        let me = pid == own
-            && state["pid"].as_u64() == Some(own)
-            && state["pid_started"].as_str().is_some()
-            && state["pid_started"].as_str() == super::dev::started(own).as_deref();
-        if !me
-            && (state["pid"].as_u64() != Some(pid) || !is_runner(Some(pid), &state["pid_started"]))
-        {
+    let files = files.into_iter().flatten().flatten();
+    files.filter_map(|file| entry(file.path())).collect()
+}
+
+/// Whether the process of `entry` is still the runner that added it to the
+/// list (pids are reused).
+fn still_runs(entry: &Value) -> bool {
+    let pid = entry["pid"].as_u64();
+    let mut when = entry["pid_started"].clone();
+    if when.is_null() {
+        // A giong before 1.6.38 says in dev.json alone when it started.
+        let root = Path::new(entry["root"].as_str().unwrap_or(""));
+        let state = written_state(root).unwrap_or(Value::Null);
+        if state["pid"].as_u64() == pid {
+            when = state["pid_started"].clone();
+        }
+    }
+    // A runner asking (to name who holds a port) finds itself, which
+    // `is_runner` never matches: nothing signals itself.
+    if pid == Some(u64::from(std::process::id())) {
+        return when.is_string() && when.as_str() == own_start().as_deref();
+    }
+    is_runner(pid, &when)
+}
+
+/// When each runner of the list that still runs was started, its project and
+/// its pid, oldest first; files of processes that are gone are removed.
+fn running() -> Vec<(u64, PathBuf, u64)> {
+    let mut found = Vec::new();
+    for (path, entry) in entries() {
+        if !still_runs(&entry) {
             let _ = fs::remove_file(&path);
             continue;
         }
-        found.push((doc["started_at"].as_u64().unwrap_or(0), root));
+        found.push((
+            entry["started_at"].as_u64().unwrap_or(0),
+            PathBuf::from(entry["root"].as_str().unwrap_or("")),
+            entry["pid"].as_u64().unwrap_or(0),
+        ));
     }
     crate::order::sort(&mut found);
-    let mut roots: Vec<PathBuf> = found.into_iter().map(|(_, r)| r).collect();
+    found
+}
+
+/// The projects a live `giong dev` serves, oldest first.
+pub fn registered() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = running().into_iter().map(|(_, root, _)| root).collect();
     roots.dedup();
     roots
+}
+
+/// The part of the list for `root`, by whatever name.
+fn entries_of(root: &Path) -> Vec<(PathBuf, Value)> {
+    let Ok(root) = fs::canonicalize(root) else {
+        return Vec::new();
+    };
+    let mut entries = entries();
+    entries.retain(|(_, entry)| {
+        let served = entry["root"].as_str().map(fs::canonicalize);
+        matches!(served, Some(Ok(served)) if served == root)
+    });
+    entries
+}
+
+/// The entry of the runner that serves `root`.
+fn runner_of(root: &Path) -> Option<Value> {
+    let mut entries = entries_of(root).into_iter().map(|(_, entry)| entry);
+    entries.find(still_runs)
+}
+
+/// Has the runner of `root` write its `.giong` again when that was deleted while
+/// it runs, by `git clean -fdx` for one, and says whether one was asked. The
+/// runner does not do it by itself, since it cannot tell that from a slow
+/// deletion of the whole project, which a new `.giong` keeps from finishing.
+/// So only a command about this project asks, once and not in a loop.
+pub fn ask_for_state(root: &Path) -> bool {
+    let dir = state::dir(root);
+    let written = dir.join("dev.json");
+    if state::exists(&written) || runner_of(root).is_none() {
+        return false;
+    }
+    // Not its parents: the project may be gone by now.
+    let _ = fs::create_dir(&dir);
+    if state::create(&dir.join(super::dev::STATE_FILE)).is_ok() {
+        let until = Instant::now() + STATE_WAIT;
+        while !state::exists(&written) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    true
+}
+
+/// The project whose `giong dev` a command said in `start` is about
+/// ([`served_above`]), once a runner without its state was asked for it.
+pub fn runner_above(start: &Path) -> Option<PathBuf> {
+    for dir in crate::service::folders_above(start) {
+        if state::exists(&state::dir(&dir).join("dev.json")) && crate::service::ours(&dir, start) {
+            break;
+        }
+        if ask_for_state(&dir) {
+            return Some(dir);
+        }
+    }
+    served_above(start)
+}
+
+/// [`runner_above`] for a command that then looks for the service of the
+/// project it is said in. Not for the page of the dashboard, which looks every
+/// second.
+pub fn ask_here() {
+    let _ = std::env::current_dir().map(|cwd| runner_above(&cwd));
 }
 
 /// A word `giong dev` does not have: the command that does what the word
@@ -161,7 +247,7 @@ pub fn unknown_word(word: &str) -> Failure {
 /// The project whose running `giong dev` serves `addr` on this machine, and
 /// the binary it runs.
 pub fn served_at(addr: SocketAddr) -> Option<(PathBuf, PathBuf)> {
-    let here = std::env::current_dir().ok().and_then(|d| served_above(&d));
+    let here = std::env::current_dir().ok().and_then(|d| runner_above(&d));
     here.into_iter().chain(registered()).find_map(|root| {
         let state = read_state(&root)?;
         let same = state["addresses"]
@@ -186,7 +272,7 @@ pub fn served_at(addr: SocketAddr) -> Option<(PathBuf, PathBuf)> {
 /// `only_failed`, only one whose service may have missed the database
 /// ([`may_miss_a_database`]).
 pub fn ask_restart(root: &Path, only_failed: bool) -> bool {
-    let Some(root) = served_above(root) else {
+    let Some(root) = runner_above(root) else {
         return false;
     };
     let state = read_state(&root).unwrap_or(Value::Null);
@@ -206,7 +292,7 @@ pub fn ask_restart(root: &Path, only_failed: bool) -> bool {
 /// have the project's SQLite file open, until the answer is dropped. None when
 /// no runner is there that takes the request.
 pub fn ask_let_go(root: &Path) -> Option<LetGo> {
-    let root = served_above(root)?;
+    let root = runner_above(root)?;
     let state = read_state(&root)?;
     // As for [`ask_restart`]: a runner that knows the one request knows both.
     let takes = runs_here(&root, &state) && state.get("restart_taken_at").is_some();
@@ -254,19 +340,32 @@ fn may_miss_a_database(state: &Value) -> bool {
     }
 }
 
-/// `.giong/dev.json` of `root`.
+/// `.giong/dev.json` of `root`. Where its runner has not written it again yet
+/// ([`ask_for_state`]), what the list has of that one: that it runs.
 pub fn read_state(root: &Path) -> Option<Value> {
+    written_state(root).or_else(|| {
+        let runner = runner_of(root)?;
+        let (pid, started) = (&runner["pid"], &runner["pid_started"]);
+        Some(json!({"pid": pid, "pid_started": started, "starting": true,
+                    "synced_at": null, "restart_taken_at": null}))
+    })
+}
+
+fn written_state(root: &Path) -> Option<Value> {
     let text = state::read_to_string(&state::dir(root).join("dev.json")).ok()?;
     giong_json::parse(&text).ok()
 }
 
-/// [`read_state`] for the root that cargo names for the current directory;
-/// `None` when it is not [`crate::service::ours`].
+/// [`read_state`] for the root that cargo names for the current directory, once
+/// a runner without its state was asked for it; `None` when that root is not
+/// [`crate::service::ours`].
 pub(crate) fn state_here(root: &Path) -> Option<Value> {
     let cwd = std::env::current_dir().ok()?;
-    crate::service::ours(root, &cwd)
-        .then(|| read_state(root))
-        .flatten()
+    if !crate::service::ours(root, &cwd) {
+        return None;
+    }
+    ask_for_state(root);
+    read_state(root)
 }
 
 /// The Cargo project around the current directory, for `giong dev` and its
@@ -297,7 +396,7 @@ pub(crate) fn project_here() -> Result<Project, Failure> {
 /// git worktree kept inside the main checkout must not stop the main one's
 /// runner, nor `giong dev wait` answer for it.
 fn root_here() -> Result<PathBuf, Failure> {
-    let served = std::env::current_dir().ok().and_then(|d| served_above(&d));
+    let served = std::env::current_dir().ok().and_then(|d| runner_above(&d));
     match served {
         Some(dir) => Ok(dir),
         None => Ok(project_here()?.root),
@@ -527,6 +626,13 @@ pub fn project_status(root: &Path) -> (Value, Vec<Finding>) {
             json!([])
         },
         "warnings": if running { state["warnings"].clone() } else { Value::Null },
+        // What the project writes itself as it is built or starts: no change
+        // to build again for when it is written then.
+        "own_files": if running && state["own_files"].is_array() {
+            state["own_files"].clone()
+        } else {
+            json!([])
+        },
         // `giong dev --warm`: where the builds of giong check and giong
         // test run ahead are (null without --warm).
         "warm": if running { state["warm"].clone() } else { Value::Null },
@@ -567,11 +673,25 @@ fn container_running(engine: &str, name: &str) -> Option<bool> {
     }
 }
 
+/// Whether docker or podman says that the container it was to stop does not
+/// exist.
+fn is_gone(out: &std::process::Output) -> bool {
+    let said = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+    !out.status.success() && said.contains("no such container")
+}
+
 /// Lines for people about one project's status.
 fn status_lines(p: &Value) -> Vec<String> {
     let root = p["root"].as_str().unwrap_or("");
     let mut out = Vec::new();
-    if p["running"] == true {
+    if p["running"] == true && p["restarts"].is_null() {
+        // Known from the list alone ([`read_state`]).
+        out.push(format!(
+            "giong dev runs in {root} (pid {}), and its .giong was deleted: giong dev status \
+             there has it written again and says what it serves",
+            p["pid"]
+        ));
+    } else if p["running"] == true {
         let urls: Vec<&str> = p["urls"]
             .as_array()
             .into_iter()
@@ -736,7 +856,8 @@ fn runtime_error_line(e: &Value) -> String {
     format!("{what}: {request}{}{at}", message.join(" "))
 }
 
-/// `giong dev status [--all]`.
+/// `giong dev status [--all]`. With `--all` no runner is asked for a state that
+/// was deleted ([`ask_for_state`]): the other projects are not this command's.
 pub fn status(args: &Args) -> Result<Report, Failure> {
     let mut report = Report::new("dev");
     if args.has("all") {
@@ -1237,7 +1358,11 @@ fn log_text(path: &Path, n: usize) -> std::io::Result<String> {
 /// `giong dev stop [--all]`.
 pub fn stop(args: &Args) -> Result<Report, Failure> {
     let roots = if args.has("all") {
-        registered()
+        let roots = registered();
+        for root in &roots {
+            ask_for_state(root);
+        }
+        roots
     } else {
         vec![root_here()?]
     };
@@ -1283,9 +1408,10 @@ fn stop_project(root: &Path, report: &mut Report, stopped: &mut Vec<Value>) {
     let started = &state["pid_started"];
     let runs = |pid: u64| is_runner(Some(pid), started);
     if let Some(pid) = pid.filter(|p| runs(*p)) {
-        let request = state_dir.join("stop");
+        let request = state_dir.join(super::dev::STOP_FILE);
         // One that cannot be asked, for a folder of that name, is not waited
-        // for. One in a build looks for the request only once cargo ends.
+        // for. One of an older giong that builds the dependencies looks for
+        // the request only once cargo ends.
         let asked = state::create(&request);
         let wait = if asked.is_err() {
             Duration::ZERO
@@ -1351,6 +1477,16 @@ fn stop_project(root: &Path, report: &mut Report, stopped: &mut Vec<Value>) {
             .stdin(Stdio::null())
             .output();
         match out {
+            // Removed since: by hand, or by a `giong db down` that the runner
+            // has not seen, whose list came back ([`procs::Kept`]). The next
+            // giong dev makes no new one of it.
+            Ok(o) if is_gone(&o) => {
+                let _ = procs::remove(root, &e.kind, &e.name);
+                report.line(format!(
+                    "The database container {} is no longer there",
+                    e.name
+                ));
+            }
             Ok(o) if o.status.success() || container_running(&e.engine, &e.name) == Some(false) => {
                 // Kept in the list: the next giong dev starts it again.
                 let _ = procs::mark_stopped(root, &e.name, true);
@@ -1496,6 +1632,7 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
     }
     let project = project_here()?;
     let root = project.root.clone();
+    ask_for_state(&root);
     let mut report = Report::new("dev");
     let (now, _) = project_status(&root);
     let log_path = state::dir(&root).join("runner.log");
@@ -1568,6 +1705,7 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
     let mut last_doc = Value::Null;
     let mut warnings = Vec::new();
     let mut dashboard = None;
+    let mut why_stopped = None;
     while outcome.is_none() {
         std::thread::sleep(Duration::from_millis(100));
         let ended = matches!(child.try_wait(), Ok(Some(_)));
@@ -1638,6 +1776,7 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
                     let message = v["message"].as_str().unwrap_or("building");
                     let _ = writeln!(std::io::stderr(), "giong dev: {message}");
                 }
+                Some("stopping") => why_stopped = v["message"].as_str().map(str::to_string),
                 // Another port than the project's files name.
                 Some("note") if v["wanted"].is_string() => {
                     report.line(v["message"].as_str().unwrap_or("").to_string());
@@ -1698,14 +1837,20 @@ pub fn background(args: &Args, argv: &[String]) -> Result<Report, Failure> {
                 }
             }
             if report.ok() {
-                report.push(
-                    Finding::new(
+                report.push(match why_stopped {
+                    Some(why) => Finding::new(
+                        Code::SERVICE_EXITED,
+                        Severity::Error,
+                        format!("giong dev stopped before its service ran: {why}"),
+                    )
+                    .fix("run giong dev --background again"),
+                    None => Finding::new(
                         Code::SERVICE_EXITED,
                         Severity::Error,
                         "giong dev stopped right after it started",
                     )
                     .fix(format!("read {}", log_path.display())),
-                );
+                });
             }
             return Ok(report);
         }
@@ -2064,10 +2209,10 @@ fn command_line(cmdline: &[u8]) -> String {
 
 /// The project whose `giong dev`, or its service, is process `pid`.
 fn project_of(pid: u32) -> Option<PathBuf> {
-    registered().into_iter().find(|root| {
-        let state = read_state(root).unwrap_or(Value::Null);
-        [state["pid"].as_u64(), state["service_pid"].as_u64()].contains(&Some(u64::from(pid)))
-    })
+    let pid = u64::from(pid);
+    let either = [Some(pid), parent(pid)];
+    let mut running = running().into_iter();
+    running.find_map(|(_, root, runner)| either.contains(&Some(runner)).then_some(root))
 }
 
 /// The project whose `giong dev` serves on `port`.

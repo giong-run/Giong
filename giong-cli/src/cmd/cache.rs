@@ -362,7 +362,7 @@ fn skip_fix(skip: &store::Skip, busy: &'static str) -> &'static str {
         }
         store::Skip::Io(_) => {
             "check that the project's build directory and the store can be written (the error \
-             names the file), and that cargo generate-lockfile works in the project"
+             names the file), and that cargo update --workspace works in the project"
         }
     }
 }

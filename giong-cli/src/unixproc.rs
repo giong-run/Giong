@@ -2,8 +2,9 @@
 //! person types at and, on macOS, when a process started, asked of the system
 //! itself (Unix).
 //!
-//! Also passes the signal that ends `giong dev` on to its service, and takes
-//! the lock by which SQLite keeps programs apart ([`lock_sqlite`]).
+//! Also passes the signal that ends `giong dev` on to its service, starts a
+//! program apart from the terminal ([`in_own_session`]), and takes the lock by
+//! which SQLite keeps programs apart ([`lock_sqlite`]).
 //!
 //! The standard library has none of them. A `kill` or a `ps` started for each
 //! question costs some milliseconds, and `giong dev` asks them at every
@@ -34,8 +35,86 @@ pub(crate) fn kill_group(group: u32) -> bool {
     signal(group, true, libc::SIGKILL)
 }
 
+/// Stops process `pid` (`SIGSTOP`) until [`go_on`], or until [`kill`] ends it.
+#[cfg(target_os = "linux")]
+pub(crate) fn stop(pid: u32) -> bool {
+    signal(pid, false, libc::SIGSTOP)
+}
+
+/// Has process `pid` go on after [`stop`].
+#[cfg(target_os = "linux")]
+pub(crate) fn go_on(pid: u32) -> bool {
+    signal(pid, false, libc::SIGCONT)
+}
+
+/// Whether `pid`, a child of this process, is stopped because its group, which
+/// is not the terminal's, has read there or set how it works (`SIGTTIN`,
+/// `SIGTTOU`).
+pub(crate) fn stopped_by_the_terminal(pid: u32) -> bool {
+    // SAFETY: all-zero is a valid `siginfo_t`.
+    let mut told: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // Not asked whether it ended: that is for whoever holds the `Child`.
+    let about = libc::WSTOPPED | libc::WNOHANG | libc::WNOWAIT;
+    // SAFETY: it writes to a `siginfo_t` of this frame. What it writes about a
+    // child has the status, and it leaves the zeros when there is nothing.
+    let signal = unsafe {
+        match libc::waitid(libc::P_PID, pid, &mut told, about) {
+            0 => told.si_status(),
+            _ => 0,
+        }
+    };
+    signal == libc::SIGTTIN || signal == libc::SIGTTOU
+}
+
+/// Whether process `pid` is there, if only as one that ended and that its
+/// parent has not looked at.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn is_there(pid: u32) -> bool {
+    signal(pid, false, 0) || is_anothers(pid)
+}
+
+/// Has the program that `cmd` starts lead a session of its own, and with it a
+/// group of its own. It has no terminal then, nor has what it starts: a
+/// program that would ask a person for something there (git, ssh) finds none,
+/// and says so.
+pub(crate) fn in_own_session(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    use std::os::unix::process::CommandExt;
+    let lead = || {
+        // SAFETY: setsid(2) takes nothing.
+        match unsafe { libc::setsid() } {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    };
+    // SAFETY: between the fork and the exec it makes one system call and reads
+    // `errno`: no lock is taken and nothing allocated.
+    unsafe { cmd.pre_exec(lead) }
+}
+
+/// Has the program that `cmd` starts, and what that starts, hold `SIGTERM`
+/// off for good.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn hold_sigterm_off(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    let hold = || {
+        // SAFETY: the set is one of this frame, and all-zero is a valid one.
+        unsafe {
+            let mut held: libc::sigset_t = std::mem::zeroed();
+            libc::sigaddset(&mut held, libc::SIGTERM);
+            libc::sigprocmask(libc::SIG_BLOCK, &held, std::ptr::null_mut());
+        }
+        Ok(())
+    };
+    // SAFETY: between the fork and the exec it makes one system call: no lock
+    // is taken and nothing allocated.
+    unsafe { cmd.pre_exec(hold) };
+}
+
+/// The slot of a build in [`WITH_US`]. The ones before it are the service's.
+pub(crate) const A_BUILD: usize = 2;
+
 /// The processes that get the `SIGTERM` that ends this one; 0: none.
-static WITH_US: [AtomicI32; 2] = [const { AtomicI32::new(0) }; 2];
+static WITH_US: [AtomicI32; A_BUILD + 1] = [const { AtomicI32::new(0) }; A_BUILD + 1];
 
 /// Passes a `SIGTERM` that ends this process on to `pid`, which takes `slot`
 /// of [`WITH_US`]; `None` when it ended. Only Linux can tell a process that
@@ -66,12 +145,22 @@ pub(crate) fn ends_with_us(slot: usize, pid: Option<u32>) {
     });
 }
 
+/// The process that has `slot` of [`WITH_US`]; 0: none.
+#[cfg(test)]
+pub(crate) fn told_with_us(slot: usize) -> i32 {
+    WITH_US[slot].load(Ordering::SeqCst)
+}
+
 extern "C" fn pass_on(signal: libc::c_int) {
     for slot in &WITH_US {
         let pid = slot.load(Ordering::SeqCst);
         if pid > 1 {
             // SAFETY: kill(2) takes two numbers, and may be called here.
             unsafe { libc::kill(pid, signal) };
+            // One that is stopped, as while its family is looked at, has the
+            // signal only when it goes on.
+            // SAFETY: as above.
+            unsafe { libc::kill(pid, libc::SIGCONT) };
         }
     }
     // SAFETY: raise(3) takes a number, and may be called here.

@@ -9,9 +9,9 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use giong_json::Value;
@@ -37,7 +37,8 @@ pub const NOT_IN_A_SHELL: [&str; 7] = [
     "TSAN_OPTIONS",
 ];
 
-/// Has `cmd` start without them: for a giong that a test starts by itself.
+/// Has `cmd` start without them: for a giong or a cargo that a test starts by
+/// itself.
 pub fn as_from_a_shell(cmd: &mut Command) -> &mut Command {
     for k in NOT_IN_A_SHELL {
         cmd.env_remove(k);
@@ -73,6 +74,13 @@ impl TempDir {
             Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
             _ => path,
         };
+        TempDir { path }
+    }
+
+    /// A directory `rel` in this one, as a project below the files of others.
+    pub fn inside(&self, rel: &str) -> TempDir {
+        let path = self.path.join(rel);
+        std::fs::create_dir_all(&path).expect("create a directory");
         TempDir { path }
     }
 
@@ -317,6 +325,33 @@ impl Out {
     }
 }
 
+/// A program that one test starts gets a copy of the sockets that another one
+/// has open: until its exec, and on macOS, where std cannot make a socket and
+/// mark it close-on-exec in one step, now and then for as long as it runs. The
+/// port of a listener that was closed is not free then. So none is started
+/// while a listener is made ([`listen_at`]), nor while one comes and goes
+/// ([`free_ports`], [`is_free`]).
+static STARTS: RwLock<()> = RwLock::new(());
+
+/// Starts `cmd`, a giong or another program that goes on for a while.
+pub fn start_program(cmd: &mut Command) -> Child {
+    let _others_too = STARTS.read().unwrap_or_else(|e| e.into_inner());
+    cmd.spawn()
+        .unwrap_or_else(|e| panic!("cannot start {cmd:?}: {e}"))
+}
+
+/// A listener at `port` of 127.0.0.1, if nobody else has it.
+pub fn listen_at(port: u16) -> std::io::Result<TcpListener> {
+    let _alone = STARTS.write().unwrap_or_else(|e| e.into_inner());
+    TcpListener::bind(("127.0.0.1", port))
+}
+
+/// Whether nobody has `port` of 127.0.0.1.
+pub fn is_free(port: u16) -> bool {
+    let _alone = STARTS.write().unwrap_or_else(|e| e.into_inner());
+    TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
 fn run_with_timeout(
     mut cmd: Command,
     stdin: Option<Vec<u8>>,
@@ -330,9 +365,7 @@ fn run_with_timeout(
         Stdio::null()
     });
     let start = Instant::now();
-    let mut child = cmd
-        .spawn()
-        .unwrap_or_else(|e| panic!("cannot start {GIONG}: {e}"));
+    let mut child = start_program(&mut cmd);
     if let Some(bytes) = stdin {
         let mut w = child.stdin.take().unwrap();
         std::thread::spawn(move || {
@@ -503,7 +536,8 @@ pub fn free_port() -> u16 {
 /// The first of `count` ports in a row, each as [`free_port`] gives one: for
 /// a test in which a program looks for the next free one by itself.
 pub fn free_ports(count: u16) -> u16 {
-    held_ports(count).1
+    let _alone = STARTS.write().unwrap_or_else(|e| e.into_inner());
+    in_a_row(count).1
 }
 
 /// As [`free_ports`], for a test that takes the first one itself: with the
@@ -512,6 +546,11 @@ pub fn free_ports(count: u16) -> u16 {
 /// listener until its exec, and with it the port (issue #1260; on Linux 35
 /// in 10,000 times beside three threads that start programs).
 pub fn held_ports(count: u16) -> (TcpListener, u16) {
+    let _alone = STARTS.write().unwrap_or_else(|e| e.into_inner());
+    in_a_row(count)
+}
+
+fn in_a_row(count: u16) -> (TcpListener, u16) {
     use std::sync::atomic::AtomicU32;
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let (low, high) = fixed_ports();

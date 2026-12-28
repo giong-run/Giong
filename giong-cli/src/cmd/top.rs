@@ -344,6 +344,7 @@ fn run(args: &Args) -> Result<Report, Failure> {
             ));
         }
     }
+    super::devctl::ask_here();
     let svc = service::locate(args.value("mcp"))?;
     let live = !args.has("once") && !args.json() && std::io::stdout().is_terminal();
     if !live {

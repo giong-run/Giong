@@ -146,6 +146,16 @@ impl Screen {
         self.write(true, line.as_bytes());
     }
 
+    /// Goes to the start of a line, after what asked at the terminal and got no
+    /// answer: in the place of its question, where that line is giong dev's.
+    pub(crate) fn over_a_question(&self) {
+        if self.err && may_draw() {
+            self.write(true, CLEAR_LINE.as_bytes());
+        } else if self.terminal {
+            self.write(true, b"\n");
+        }
+    }
+
     /// Text of the compiler or of cargo, in the colours it has, on standard
     /// error. A person who asked for no colours at a terminal gets none.
     pub(crate) fn text(&self, text: &str) {
@@ -237,7 +247,8 @@ fn may_draw() -> bool {
 
 /// The progress of one cargo run, on a line of its own that is redrawn while
 /// the value lives and gone after it. Nothing is shown of a run that ends
-/// within [`SHOW_AFTER`], nor while git may ask for a password ([`may_ask`]).
+/// within [`SHOW_AFTER`], nor while git may ask for a password ([`may_ask`]),
+/// nor once something else has asked ([`Progress::makes_way`]).
 pub(crate) struct Progress {
     screen: Arc<Screen>,
     /// What cargo said last ([`cargo_says`]).
@@ -248,12 +259,21 @@ pub(crate) struct Progress {
 }
 
 impl Progress {
-    /// None when standard error is not shown to a person.
+    /// None when standard error is not shown to a person. A terminal that shows
+    /// no colours has no such line, only what stands beside it.
     pub(crate) fn start(screen: &Arc<Screen>) -> Option<Progress> {
-        if !screen.err {
+        if !screen.terminal {
             return None;
         }
         let says = Arc::new(Mutex::new(String::from("building")));
+        if !screen.err {
+            return Some(Progress {
+                screen: Arc::clone(screen),
+                says,
+                end: None,
+                draws: None,
+            });
+        }
         let (on, latest) = (Arc::clone(screen), Arc::clone(&says));
         let (end, ended) = std::sync::mpsc::channel();
         let started = Instant::now();
@@ -279,11 +299,41 @@ impl Progress {
         })
     }
 
+    /// Draws nothing any more: what asks at the terminal writes its question on
+    /// the line where the progress would be, and nothing tells when.
+    pub(crate) fn makes_way(&mut self) {
+        self.end = None;
+        if let Some(draws) = self.draws.take() {
+            let _ = draws.join();
+        }
+    }
+
+    /// Whether there is such a line.
+    pub(crate) fn draws(&self) -> bool {
+        self.draws.is_some()
+    }
+
+    /// Whether the last that cargo said is what git or a login may ask at.
+    pub(crate) fn may_ask(&self) -> bool {
+        may_ask(&lock(&self.says))
+    }
+
     /// What to call with each line and each progress bar that cargo prints.
     pub(crate) fn listener(&self) -> crate::build::Said {
         let (screen, says) = (Arc::clone(&self.screen), Arc::clone(&self.says));
+        // What git said of a fetch that failed: why it asks again. Without
+        // another try it comes with the error of cargo, and is shown with that.
+        let mut why: Vec<String> = Vec::new();
         Box::new(move |text| {
-            if let Some(now) = cargo_says(text) {
+            let now = cargo_says(text);
+            // In colour with `CARGO_TERM_COLOR=always`.
+            let plain = strip_ansi(text);
+            if crate::build::is_of_git(&plain) {
+                why.push(text.to_string());
+            } else if now.is_some() || plain.starts_with("warning: spurious") {
+                why.drain(..).for_each(|line| screen.hint(&line));
+            }
+            if let Some(now) = now {
                 let mut says = lock(&says);
                 if may_ask(&now) {
                     screen.draw("");
@@ -297,10 +347,7 @@ impl Progress {
 
 impl Drop for Progress {
     fn drop(&mut self) {
-        self.end = None;
-        if let Some(draws) = self.draws.take() {
-            let _ = draws.join();
-        }
+        self.makes_way();
     }
 }
 
@@ -346,6 +393,12 @@ fn cargo_says(text: &str) -> Option<String> {
     if text.starts_with("Building [") {
         let (_, of) = text.split_once("] ")?;
         return Some(format!("compiling {}", of.trim()));
+    }
+    // What rustup does before it starts the cargo of a toolchain that is not
+    // there yet.
+    if let Some(does) = text.strip_prefix("info: ") {
+        let long = ["syncing ", "downloading ", "installing "];
+        return (long.iter().any(|w| does.starts_with(w))).then(|| does.to_string());
     }
     // What a first build does before it compiles, or waits for.
     let waits = ["Updating ", "Downloading ", "Downloaded ", "Blocking "];
@@ -794,7 +847,18 @@ mod tests {
         // Where git may ask for a password, nothing is drawn.
         let git = cargo_says("    Updating git repository `ssh://git@host/a`").unwrap();
         assert!(may_ask(&git) && !may_ask("updating crates.io index") && !may_ask(&says));
-        for nothing_new in ["   Compiling syn v2.0.1", "warning: Building [x", ""] {
+        // rustup, before the first cargo of a toolchain.
+        assert_eq!(
+            cargo_says("info: downloading component 'rustc'").unwrap(),
+            "downloading component 'rustc'"
+        );
+        let nothing_new = [
+            "   Compiling syn v2.0.1",
+            "warning: Building [x",
+            "info: latest update on 2025-08-07",
+            "",
+        ];
+        for nothing_new in nothing_new {
             assert_eq!(cargo_says(nothing_new), None);
         }
         let took = Duration::from_secs(12);

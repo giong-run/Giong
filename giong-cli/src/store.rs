@@ -1035,9 +1035,8 @@ const MAX_SOURCES: usize = 8;
 
 /// [`fill`] for the dev build of the workspace at `root` (where its
 /// Cargo.lock is or will be; build directory `build_dir`). A workspace
-/// cargo has not resolved yet gets its Cargo.lock first (`cargo
-/// generate-lockfile`, what its first build would do); an existing one is
-/// never touched.
+/// cargo has not resolved yet gets its Cargo.lock first ([`WRITE_LOCK`], what
+/// its first build would do); an existing one is never touched.
 pub fn fill_project(
     store: &Store,
     build_dir: &Path,
@@ -1046,19 +1045,24 @@ pub fn fill_project(
 ) -> Result<Filled, Skip> {
     if !root.join("Cargo.lock").is_file() {
         let mut cmd = crate::project::cargo();
-        cmd.arg("generate-lockfile")
+        cmd.args(WRITE_LOCK)
             .current_dir(root)
             .env("CARGO_TERM_COLOR", "never");
         crate::host::run_once_within(&mut cmd, LOCK_TIMEOUT)
-            .map_err(|_| Skip::Io("cargo generate-lockfile failed".into()))?;
+            .map_err(|_| Skip::Io("cargo update --workspace failed".into()))?;
     }
     let wanted = locked_dependencies(root).unwrap_or_default();
     let compiler = || crate::cmd::clean::current_rustc_hash(root).ok().flatten();
     fill(store, &build_dir.join("debug"), &wanted, compiler, cancel)
 }
 
-/// How long `cargo generate-lockfile` may take (it may fetch the index).
-const LOCK_TIMEOUT: Duration = Duration::from_secs(120);
+/// How cargo is asked to write a `Cargo.lock` that is not there. Where
+/// `resolver.lockfile-path` keeps it elsewhere there may be one, and `cargo
+/// generate-lockfile` would raise every version in it.
+pub const WRITE_LOCK: [&str; 2] = ["update", "--workspace"];
+
+/// How long [`WRITE_LOCK`] may take (it may fetch the index).
+pub const LOCK_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Adds the units of `shared` (another project's profile directory) that
 /// `fill` may take to the build directory `build`.

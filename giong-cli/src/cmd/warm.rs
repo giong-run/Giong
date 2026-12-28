@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use giong_json::{json, Value};
 
-use crate::leash::{kill_tree, leashed, Priority};
+use crate::leash::{kill_tree, leashed, stopped_to_ask, Priority};
 use crate::state;
 
 /// The file in `.giong/` by which `giong check` and `giong test` ask the
@@ -213,8 +213,11 @@ pub(crate) struct Warm {
     settings: Vec<PathBuf>,
     schedule: Schedule,
     child: Option<Child>,
-    /// Whether `giong check` runs clippy here, asked once.
-    clippy: Option<bool>,
+    /// `giong check` runs clippy here. Asked before each cycle until it does: it
+    /// tells how to add clippy.
+    clippy: bool,
+    /// The builds were ended because one asked for something at the terminal.
+    asked: bool,
 }
 
 impl Warm {
@@ -224,8 +227,20 @@ impl Warm {
             settings,
             schedule: Schedule::new(Instant::now()),
             child: None,
-            clippy: None,
+            clippy: false,
+            asked: false,
         }
+    }
+
+    /// The project has another toolchain now, which may have no clippy.
+    pub(crate) fn has_another_toolchain(&mut self) {
+        self.clippy = false;
+    }
+
+    /// Whether the builds were ended because one asked for something at the
+    /// terminal. Told once.
+    pub(crate) fn asked(&mut self) -> bool {
+        std::mem::take(&mut self.asked)
     }
 
     /// See [`Schedule::settled`].
@@ -250,12 +265,24 @@ impl Warm {
 
     /// One turn of the runner's loop: the step that ended is reaped, the
     /// next one started. True when the state changed.
-    pub(crate) fn tick(&mut self, busy: bool) -> bool {
+    ///
+    /// None is started once the project names `another_toolchain` than for its
+    /// last build. rustup would install it then, and the save that ends the step
+    /// would leave a part of it. The next build has it installed, and what
+    /// warms after that build needs it.
+    pub(crate) fn tick(&mut self, busy: bool, another_toolchain: impl Fn() -> bool) -> bool {
         let now = Instant::now();
         let mut start = None;
         let mut changed = false;
         if let Some(child) = self.child.as_mut() {
             match child.try_wait() {
+                // It would wait for good, with cargo's locks, and the next
+                // step would ask the same.
+                Ok(None) if stopped_to_ask(child) => {
+                    self.asked = true;
+                    self.kill();
+                    while self.schedule.ended(now, false).is_some() {}
+                }
                 Ok(None) => return false,
                 Ok(Some(status)) => {
                     self.child = None;
@@ -272,15 +299,14 @@ impl Warm {
             changed = true;
         }
         if let Some(step) = start {
+            if another_toolchain() {
+                self.schedule.building(now);
+                return true;
+            }
             match self.spawn(step) {
                 Ok(child) => self.child = Some(child),
                 // No cargo to start: the cycle ends as failed.
-                Err(_) => {
-                    let mut next = self.schedule.ended(now, false);
-                    while next.is_some() {
-                        next = self.schedule.ended(now, false);
-                    }
-                }
+                Err(_) => while self.schedule.ended(now, false).is_some() {},
             }
         }
         changed
@@ -300,11 +326,8 @@ impl Warm {
         let mut env = Vec::new();
         match step {
             Step::Check => {
-                let root = self.root.clone();
-                let clippy = *self
-                    .clippy
-                    .get_or_insert_with(|| super::check::clippy_installed(&root));
-                words.push(if clippy { "clippy" } else { "check" }.into());
+                self.clippy = self.clippy || super::check::clippy_installed(&self.root);
+                words.push(if self.clippy { "clippy" } else { "check" }.into());
                 words.push(crate::build::MESSAGE_FORMAT.into());
                 words.extend(super::check::cargo_args_with(&[]));
             }
@@ -357,68 +380,28 @@ pub(crate) fn make_way(root: &Path) {
     }
 }
 
-/// Every process under `root`, by parent: from `/proc` on Linux, from
-/// `ps` elsewhere.
-#[cfg(all(test, unix))]
-fn descendants(root: u32) -> Vec<u32> {
-    let pairs = parents();
-    let mut out = Vec::new();
-    let mut queue = vec![root];
-    while let Some(p) = queue.pop() {
-        for &(pid, ppid) in &pairs {
-            if ppid == p && pid != root && !out.contains(&pid) {
-                out.push(pid);
-                queue.push(pid);
-            }
-        }
-    }
-    out
-}
-
-/// (pid, parent pid) of every process.
-#[cfg(all(test, target_os = "linux"))]
-fn parents() -> Vec<(u32, u32)> {
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    dir.flatten()
-        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-        .filter_map(|pid| {
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-            // After the command name, which may hold spaces and ')': the
-            // state, then the parent.
-            let rest = &stat[stat.rfind(')')? + 1..];
-            let ppid = rest.split_whitespace().nth(1)?.parse().ok()?;
-            Some((pid, ppid))
-        })
-        .collect()
-}
-
-#[cfg(all(test, unix, not(target_os = "linux")))]
-fn parents() -> Vec<(u32, u32)> {
-    let Ok(out) = std::process::Command::new("ps")
-        .args(["-A", "-o", "pid=", "-o", "ppid="])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| {
-            let mut w = l.split_whitespace();
-            Some((w.next()?.parse().ok()?, w.next()?.parse().ok()?))
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::leash::descendants;
 
     fn after(start: Instant, ms: u64) -> Instant {
         start + Duration::from_millis(ms)
+    }
+
+    /// rustup would install it for that, and a save end it halfway.
+    #[test]
+    fn nothing_warms_for_a_toolchain_that_no_build_had_yet() {
+        let mut w = Warm::new(Path::new("nowhere"), Vec::new());
+        w.schedule.settled(Instant::now() - IDLE);
+        assert!(w.tick(false, || true), "the state is another one");
+        assert!(w.child.is_none());
+        assert_eq!(w.schedule.state(), State::Cancelled);
+        w.schedule.quiet_since = Instant::now() - IDLE;
+        assert!(!w.tick(false, || false), "before the next build");
+        w.schedule.settled(Instant::now() - IDLE);
+        assert_eq!(w.schedule.next(Instant::now(), false), Some(Step::Check));
     }
 
     #[test]

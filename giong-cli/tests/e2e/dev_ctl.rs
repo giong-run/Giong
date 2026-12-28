@@ -12,6 +12,8 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::Child;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -36,7 +38,10 @@ fn main() {
 "#;
 
 fn project(tag: &str) -> TempDir {
-    let dir = TempDir::new(tag);
+    project_at(TempDir::new(tag))
+}
+
+fn project_at(dir: TempDir) -> TempDir {
     new_package(&dir, "devctl", "");
     dir.write("src/main.rs", SERVICE);
     std::fs::create_dir_all(dir.join("home")).unwrap();
@@ -81,7 +86,7 @@ fn answers(port: u16) -> bool {
     out.contains("dev-ctl-ok")
 }
 
-fn wait_for(what: &str, timeout: Duration, mut ok: impl FnMut() -> bool) {
+pub fn wait_for(what: &str, timeout: Duration, mut ok: impl FnMut() -> bool) {
     let start = Instant::now();
     while !ok() {
         assert!(start.elapsed() < timeout, "timed out waiting for {what}");
@@ -107,7 +112,7 @@ impl Drop for StopOnDrop<'_> {
 /// not reap, a detached runner that exited stays one. X is one being reaped.
 /// `kill -0` takes one for alive, so macOS asks `ps`.
 #[cfg(unix)]
-fn alive(pid: u32) -> bool {
+pub fn alive(pid: u32) -> bool {
     if cfg!(target_os = "macos") {
         let out = Command::new("ps")
             .args(["-o", "stat=", "-p", &pid.to_string()])
@@ -469,6 +474,31 @@ fn once_prints_the_compilers_text_once() {
     assert!(out.stdout.contains("GIONG-E5002"), "{}", out.dump());
 }
 
+/// A program that writes a lot and ends: giong dev ended with it, and with
+/// what its output threads had not read yet.
+#[test]
+fn once_shows_the_last_line_of_a_program_that_ends() {
+    if !has_command("dev") || !toolchain("once_shows_the_last_line_of_a_program_that_ends") {
+        return;
+    }
+    let dir = project("devctl-once-last");
+    dir.write(
+        "src/main.rs",
+        "fn main() {\n    let lines = (1..=9_000).map(|n| format!(\"{n}\\n\")).collect::<String>();\n    \
+         print!(\"{lines}the last line\\n\");\n}\n",
+    );
+    let out = giong(["dev", "--once"])
+        .dir(dir.path())
+        .env("GIONG_HOME", dir.join("home"))
+        .env_remove("LISTEN")
+        .env_remove("CARGO_TARGET_DIR")
+        .timeout(Duration::from_secs(300))
+        .run();
+    out.expect_code(0);
+    let both = format!("{}{}", out.stderr, out.stdout);
+    assert!(both.contains("the last line"), "{} bytes", both.len());
+}
+
 /// `giong dev status --json` of the project: its data and findings.
 fn status(dir: &TempDir, port: u16) -> giong_json::Value {
     dev(dir, &["status"], port).run().report("dev")
@@ -688,7 +718,7 @@ fn a_change_that_fails_stops_the_old_build_and_says_why() {
     // Its port is taken: the finding names who holds it.
     // The build pauses before it binds: giong dev must not take the holder
     // answering on the port for the new build having started.
-    let holder = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let holder = listen_at(port).unwrap();
     dir.write(
         "src/main.rs",
         &SERVICE.replace(
@@ -916,9 +946,9 @@ fn the_watching_event_says_how_a_save_is_seen() {
     }
 }
 
-/// A container runtime that runs nothing: `docker` for `giong db up` and
-/// `giong dev`, keeping the one container's state in `FAKE_DOCKER_DIR` and
-/// every call in its `calls` file.
+/// A container runtime that runs nothing: `docker` for `giong db` and
+/// `giong dev`, keeping the one container's state, its name and its volume in
+/// `FAKE_DOCKER_DIR` and every call in its `calls` file.
 #[cfg(unix)]
 const FAKE_DOCKER: &str = r#"echo "$*" >> "$FAKE_DOCKER_DIR/calls"
 st="$FAKE_DOCKER_DIR/state"
@@ -930,13 +960,37 @@ case "$1" in
       *State.Running*) if [ "$(cat "$st")" = running ]; then echo true; else echo false; fi ;;
       *) cat "$st" ;;
     esac ;;
-  run) echo running > "$st"; echo 0123456789ab ;;
+  run) echo "$4" > "$FAKE_DOCKER_DIR/name"; echo running > "$st"; echo 0123456789ab ;;
   start) echo running > "$st"; echo "$2" ;;
-  stop) echo exited > "$st"; echo "$2" ;;
+  stop)
+    [ -f "$st" ] || { echo "Error response from daemon: No such container: $2" >&2; exit 1; }
+    echo exited > "$st"; echo "$2" ;;
+  ps) if [ -f "$st" ]; then cat "$FAKE_DOCKER_DIR/name"; fi ;;
+  rm) rm -f "$st" ;;
   exec) cat > /dev/null; echo PONG ;;
-  volume) if [ "$2" = inspect ]; then exit 1; fi ;;
+  volume)
+    case "$2" in
+      create) : > "$FAKE_DOCKER_DIR/volume" ;;
+      inspect) [ -f "$FAKE_DOCKER_DIR/volume" ] || exit 1 ;;
+    esac ;;
 esac
 exit 0"#;
+
+/// A port for the Redis of `giong db up`, which has to be free until that has
+/// written `db_json`, and the thread that then listens there.
+#[cfg(unix)]
+fn redis_once_recorded(db_json: PathBuf) -> (u16, std::thread::JoinHandle<TcpListener>) {
+    let port = free_port();
+    let listener = std::thread::spawn(move || {
+        let start = Instant::now();
+        while !db_json.exists() {
+            assert!(start.elapsed() < Duration::from_secs(60), "no db.json");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        listen_at(port).unwrap()
+    });
+    (port, listener)
+}
 
 /// `giong dev stop` stops the database container `giong db up` started
 /// (its data kept): the next `giong dev` starts it again, rather than
@@ -968,17 +1022,7 @@ fn the_next_start_starts_the_database_that_stop_stopped() {
     };
     let calls = || std::fs::read_to_string(fake.join("calls")).unwrap_or_default();
     let port = free_port();
-    let redis = free_port();
-    // The database answers on its port once giong db up has recorded it.
-    let db_json = dir.join(".giong/db.json");
-    let listener = std::thread::spawn(move || {
-        let start = Instant::now();
-        while !db_json.exists() {
-            assert!(start.elapsed() < Duration::from_secs(60), "no db.json");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        TcpListener::bind(("127.0.0.1", redis)).unwrap()
-    });
+    let (redis, listener) = redis_once_recorded(dir.join(".giong/db.json"));
     let out = with_docker(
         giong(["db", "up", "--json", "--port", &redis.to_string()])
             .dir(dir.path())
@@ -1085,16 +1129,7 @@ fn members_database(dir: &TempDir, api: &str, workspace: &str) {
             .env("FAKE_DOCKER_DIR", &fake)
     };
     let calls = || std::fs::read_to_string(fake.join("calls")).unwrap_or_default();
-    // The database answers on its port once giong db up has recorded it.
-    let (redis, db_json) = (free_port(), dir.join(api).join(".giong/db.json"));
-    let listener = std::thread::spawn(move || {
-        let start = Instant::now();
-        while !db_json.exists() {
-            assert!(start.elapsed() < Duration::from_secs(60), "no db.json");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        TcpListener::bind(("127.0.0.1", redis)).unwrap()
-    });
+    let (redis, listener) = redis_once_recorded(dir.join(api).join(".giong/db.json"));
     let db = |words: &[&str]| {
         let run = giong(["db", "--json"].iter().chain(words))
             .dir(dir.join(api))
@@ -1119,9 +1154,16 @@ fn members_database(dir: &TempDir, api: &str, workspace: &str) {
     let v = with_docker(dev(dir, &["status"], port)).run().report("dev");
     assert_eq!(v["data"]["processes"][0]["running"], true, "{v:#}");
 
+    // As `git clean -fdx` does. The runner writes what both held again.
+    let db_json = format!("{api}/.giong/db.json");
+    let recorded = dir.read(&db_json);
+    for giong in [".giong".into(), format!("{api}/.giong")] {
+        std::fs::remove_dir_all(dir.join(giong)).unwrap();
+    }
     db(&["down"]);
     let v = with_docker(dev(dir, &["status"], port)).run().report("dev");
     assert_eq!(v["data"]["processes"], giong_json::json!([]), "{v:#}");
+    assert_eq!(dir.read(&db_json), recorded);
 }
 
 /// Users who share a project can meet the giong dev of another one. The system
@@ -1592,14 +1634,15 @@ fn a_worktree_that_lost_its_port_takes_the_next() {
                 .run()
         };
         at(&["--background"]).expect_code(0);
-        assert_eq!(body_of(port).as_deref(), Some("lost"));
+        let (body, log) = (body_of(port), dir.read(".giong/runner.log"));
+        assert_eq!(body.as_deref(), Some("lost"), "{port}: {log}");
         assert_eq!(port_notes(&dir), [""; 0]);
 
         dir.write("src/main.rs", "fn main() { let x: u32 = \"no\"; }\n");
         at(&["wait"]).expect_code(1);
         let mut other = None;
         wait_for("the port to be free", Duration::from_secs(30), || {
-            other = TcpListener::bind(("127.0.0.1", port)).ok();
+            other = listen_at(port).ok();
             other.is_some()
         });
         dir.write("src/main.rs", MEETS);
@@ -1647,7 +1690,7 @@ fn a_port_refused_to_the_service_is_gone_on_from() {
     dir.write("target/refused", &format!("127.0.0.1:{port}"));
     known_address(&dir, port);
     linked_worktree(&dir, "refused");
-    let second = TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = listen_at(0).unwrap();
     let second_port = second.local_addr().unwrap().port();
     let at = |words: &[&str]| {
         dev(&dir, words, second_port)
@@ -1737,7 +1780,7 @@ fn another_giong_devs_service_is_not_taken_for_the_own_one() {
     tree.write("src/main.rs", "fn main() { let x: u32 = \"no\"; }\n");
     run(&tree, &["wait"]).run().expect_code(1);
     wait_for("the port to be free", Duration::from_secs(30), || {
-        TcpListener::bind(("127.0.0.1", port)).is_ok()
+        is_free(port)
     });
     tree.write("target/late", "");
     tree.write("src/main.rs", MEETS);
@@ -1775,6 +1818,52 @@ fn another_giong_devs_service_is_not_taken_for_the_own_one() {
     assert!(out.elapsed < Duration::from_secs(200), "{}", out.dump());
 }
 
+/// Code that makes the file `here` and goes on once there is one named `on`.
+fn says_and_waits(here: &str, on: &str) -> String {
+    format!(
+        "\n    std::fs::write({here:?}, \"\").unwrap();\n    \
+         while !std::path::Path::new({on:?}).exists() {{\n        \
+         std::thread::sleep(std::time::Duration::from_millis(10));\n    }}\n"
+    )
+}
+
+/// While a port is another one's when the service starts, one that shares it
+/// may be up without a sign. Once it is free again the service has to bind it:
+/// one that never does has not started, however long it lives.
+#[test]
+fn a_port_that_is_free_again_is_no_sign_of_the_service() {
+    if !has_command("dev") || !toolchain("a_port_that_is_free_again_is_no_sign_of_the_service") {
+        return;
+    }
+    let dir = project("devctl-never-binds");
+    let _stop = StopOnDrop(&dir);
+    let port = free_ports(1);
+    let builds = says_and_waits("target/builds", "target/build");
+    dir.write("build.rs", &format!("fn main() {{{builds}}}\n"));
+    dir.write(
+        "src/main.rs",
+        "fn main() {\n    loop {\n        std::thread::sleep(std::time::Duration::from_secs(1));\n    \
+         }\n}\n",
+    );
+    known_address(&dir, port);
+    let start = dev(&dir, &["--background", "--ready-timeout", "5"], port)
+        .env("GIONG_HOME", dir.join("target/home"));
+    let started = std::thread::spawn(move || start.run());
+    wait_for("the build", Duration::from_secs(100), || {
+        dir.join("target/builds").exists()
+    });
+    let other = listen_at(port).unwrap();
+    other.set_nonblocking(true).unwrap();
+    dir.write("target/build", "");
+    wait_for("a look at the port", Duration::from_secs(100), || {
+        other.accept().is_ok()
+    });
+    drop(other);
+    let out = started.join().unwrap();
+    out.expect_code(1);
+    assert!(out.stdout.contains("GIONG-E5018"), "{}", out.dump());
+}
+
 /// A giong dev that wants to know whether a port is free listens there for a
 /// moment, and so may any program. An answer that is gone again is no sign of
 /// the service, nor that the port is taken: the service counts as started
@@ -1791,17 +1880,10 @@ fn a_port_that_answers_for_a_moment_is_neither_taken_nor_served() {
     let port = free_ports(1);
     // The build and the service each say that they are there and go on once
     // the test says so: neither goes by unseen.
-    let waits = |here: &str, on: &str| {
-        format!(
-            "\n    std::fs::write({here:?}, \"\").unwrap();\n    \
-             while !std::path::Path::new({on:?}).exists() {{\n        \
-             std::thread::sleep(std::time::Duration::from_millis(10));\n    }}\n"
-        )
-    };
-    let builds = waits("target/builds", "target/build");
+    let builds = says_and_waits("target/builds", "target/build");
     dir.write("build.rs", &format!("fn main() {{{builds}}}\n"));
     let listen = "\n    let l = ";
-    let waits = waits("target/up", "target/bind") + &listen[1..];
+    let waits = says_and_waits("target/up", "target/bind") + &listen[1..];
     let service = service_by_listen().replacen(listen, &waits, 1);
     assert!(service.contains("target/bind"));
     dir.write("src/main.rs", &service);
@@ -1833,7 +1915,7 @@ fn a_port_that_answers_for_a_moment_is_neither_taken_nor_served() {
         wait(file, pause, &mut || dir.join(file).exists());
     };
     let listens = || {
-        let moment = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let moment = listen_at(port).unwrap();
         moment.set_nonblocking(true).unwrap();
         moment
     };
@@ -1925,6 +2007,326 @@ fn a_new_runner_in_a_worktree_does_not_wait_for_the_main_checkouts_port() {
         at(waits + 1) - at(waits) < 2000
     });
     assert!(quick, "{}", dir.read(".giong/runner.log"));
+}
+
+/// [`status`] once the runner has written its state again: a busy machine may
+/// not let it do so within the time a command waits for it.
+fn status_again(dir: &TempDir, port: u16) -> giong_json::Value {
+    let mut last = giong_json::Value::Null;
+    wait_for("the runner's state", Duration::from_secs(60), || {
+        last = status(dir, port);
+        assert_eq!(last["data"]["running"], true, "{last:#}");
+        last["data"]["restarts"].is_u64()
+    });
+    last
+}
+
+/// `git clean -fdx` deletes `.giong` with everything else that git ignores.
+/// `giong dev status` said that nothing runs, and nothing could stop the runner
+/// that served on: the next command of the project has it write `.giong` again.
+#[test]
+fn a_runner_whose_state_was_deleted_is_found_again() {
+    if !has_command("dev") || !toolchain("a_runner_whose_state_was_deleted_is_found_again") {
+        return;
+    }
+    let dir = project("devctl-cleaned");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    wait_serving(&dir, port);
+    let before = status(&dir, port);
+    std::fs::remove_dir_all(dir.join(".giong")).unwrap();
+    // Windows does not delete the program of a service that runs.
+    if !cfg!(windows) {
+        std::fs::remove_dir_all(dir.join("target")).unwrap();
+        // `cargo check` or an editor's own makes one without the program.
+        std::fs::create_dir_all(dir.join("target/debug")).unwrap();
+    }
+    let v = status_again(&dir, port);
+    assert_eq!(v["data"]["state"], "serving", "{v:#}");
+    for same in ["pid", "service_pid"] {
+        assert_eq!(v["data"][same], before["data"][same], "{v:#}");
+    }
+
+    // The log goes on in a new file.
+    let logged = || {
+        let v = dev(&dir, &["logs"], port).run().report("dev");
+        v["data"]["lines"].to_string().contains("served a request")
+    };
+    assert!(!logged());
+    assert!(answers(port));
+    wait_for("the request in the log", Duration::from_secs(60), logged);
+
+    std::fs::remove_dir_all(dir.join(".giong")).unwrap();
+    dir.write("src/main.rs", &service_saying("cleaned-up"));
+    dev(&dir, &["wait"], port).run().expect_code(0);
+    assert_eq!(body_of(port).as_deref(), Some("cleaned-up"));
+    std::fs::remove_dir_all(dir.join(".giong")).unwrap();
+    let out = dev(&dir, &["stop"], port).run();
+    let v = out.report("dev");
+    assert_eq!(v["data"]["stopped"][0]["pid"], before["data"]["pid"]);
+    assert!(!out.stdout.contains("with a signal"), "{}", out.dump());
+    assert!(!answers(port));
+}
+
+/// Two runners served a git worktree whose `.giong` was deleted: the second
+/// `giong dev` found none, and took the next free port. `giong dev stop` then
+/// stopped one of them.
+#[test]
+fn a_second_start_finds_the_runner_whose_state_was_deleted() {
+    let test = "a_second_start_finds_the_runner_whose_state_was_deleted";
+    if !has_command("dev") || !toolchain(test) {
+        return;
+    }
+    let dir = project("devctl-cleaned-twice");
+    let _stop = StopOnDrop(&dir);
+    dir.write("src/main.rs", &service_by_listen());
+    dir.write(".git", "gitdir: /w/.git/worktrees/tree\n");
+    let port = free_ports(8);
+    known_address(&dir, port);
+    let start = |words: &[&str]| {
+        let run = dev(&dir, words, port).timeout(Duration::from_secs(120));
+        run.run()
+    };
+    // As a runner that was killed leaves it in the list.
+    let killed = giong_json::json!({"pid": 3999999, "pid_started": "1", "started_at": 1,
+                                    "root": dir.path().display().to_string()});
+    let killed = dir.write("home/run/3999999.json", &killed.to_string());
+    start(&["--background"]).expect_code(0);
+    assert!(!killed.exists());
+    let pid = status(&dir, port)["data"]["pid"].clone();
+    let clean = || std::fs::remove_dir_all(dir.join(".giong")).unwrap();
+
+    clean();
+    let out = start(&["--background"]);
+    assert_eq!(out.report("dev")["data"]["pid"], pid, "{}", out.dump());
+    assert!(!answers(port + 1), "a second one runs: {}", out.dump());
+    clean();
+    let out = start(&[]);
+    let v = out.report("dev");
+    assert_eq!(v["error"]["code"], "GIONG-E5022", "{}", out.dump());
+
+    clean();
+    dev(&dir, &["stop"], port).run().expect_code(0);
+    assert_eq!(status(&dir, port)["data"]["running"], false);
+    assert!(!answers(port));
+}
+
+/// A project may be deleted slowly, `.giong` first and a `target` of many
+/// gigabytes after it. The runner took that for `git clean` and made `.giong`
+/// again, and the directory could not go: nobody has asked it to. Nor do
+/// commands about other projects, which know it by the list of runners alone.
+/// Unix only: on Windows no other project is told who holds the port.
+#[cfg(unix)]
+#[test]
+fn a_deletion_that_takes_long_is_not_disturbed() {
+    if !has_command("dev") || !toolchain("a_deletion_that_takes_long_is_not_disturbed") {
+        return;
+    }
+    let dir = project("devctl-slowly");
+    let _stop = StopOnDrop(&dir);
+    let other = takes_sockets("devctl-slowly-other", HOLDS_A_REQUEST);
+    let port = free_port();
+    known_address(&dir, port);
+    known_address(&other, port);
+    // One list of runners, where neither project watches.
+    let home = other.join("target/home");
+    let at = |dir: &TempDir, words: &[&str]| {
+        let run = dev(dir, words, port).env("GIONG_HOME", &home);
+        run.timeout(Duration::from_secs(120)).run()
+    };
+    at(&dir, &["--background"]).expect_code(0);
+    let pid = status(&dir, port)["data"]["pid"].clone();
+    std::fs::remove_dir_all(dir.join(".giong")).unwrap();
+
+    for _ in 0..2 {
+        let out = at(&other, &["--background"]);
+        let v = out.report("dev");
+        assert_eq!(v["error"]["code"], "GIONG-E5014", "{}", out.dump());
+        let holder = format!("giong dev of {} listens there", dir.path().display());
+        let fix = v["error"]["fix"].as_str().unwrap_or("");
+        assert!(fix.contains(&holder), "{}", out.dump());
+        let out = at(&other, &["status", "--all"]);
+        let v = out.report("dev");
+        let listed = &v["data"]["projects"][0];
+        assert_eq!(listed["pid"], pid, "{}", out.dump());
+        assert_eq!(listed["running"], true, "{}", out.dump());
+        // Longer than a runner waits before it takes a project for deleted.
+        std::thread::sleep(Duration::from_secs(4));
+    }
+    assert!(!dir.join(".giong").exists());
+
+    let out = at(&other, &["stop", "--all"]);
+    let v = out.report("dev");
+    assert_eq!(v["data"]["stopped"][0]["pid"], pid, "{}", out.dump());
+    assert!(!answers(port));
+}
+
+/// The database container of the project is in `.giong` too, and the password
+/// its data was made with. After `git clean -fdx` nothing stopped the container,
+/// `giong db up` could not start it again, and what `giong db down` removed came
+/// back with the state of the runner.
+#[cfg(unix)]
+#[test]
+fn a_database_stays_known_though_giong_was_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    let test = "a_database_stays_known_though_giong_was_deleted";
+    if !has_command("dev") || !toolchain(test) {
+        return;
+    }
+    let dir = TempDir::new("devctl-cleaned-db");
+    let redis = "\n[package.metadata.e2e]\ngiong-redis = \"1\"\n";
+    new_package(&dir, "devctl", redis);
+    dir.write("src/main.rs", SERVICE);
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    let _stop = StopOnDrop(&dir);
+    let fake = dir.join("target/fake");
+    fake_tool(&fake, "docker", FAKE_DOCKER, "");
+    let port = free_port();
+    known_address(&dir, port);
+    let with_docker = |run: Run| {
+        let run = run.env("FAKE_DOCKER_DIR", &fake);
+        run.env("PATH", path_with(&fake)).run()
+    };
+    let at = |words: &[&str]| with_docker(dev(&dir, words, port));
+    let db = |words: &[&str]| {
+        let run = giong(["db", "--json"].iter().chain(words)).dir(dir.path());
+        let run = run.env("GIONG_HOME", dir.join("home"));
+        let out = with_docker(run.timeout(Duration::from_secs(120)));
+        out.expect_code(0);
+        out.report("db")["data"].clone()
+    };
+    // The runner may write there at that moment, right after a start.
+    let clean = || {
+        wait_for("the deletion", Duration::from_secs(60), || {
+            std::fs::remove_dir_all(dir.join(".giong")).is_ok()
+        })
+    };
+    let calls = |what: &str| dir.read("target/fake/calls").matches(what).count();
+
+    let (redis, listener) = redis_once_recorded(dir.join(".giong/db.json"));
+    db(&["up", "--port", &redis.to_string()]);
+    let _redis = listener.join().unwrap();
+    let recorded = dir.read(".giong/db.json");
+    let name = dir.read("target/fake/name").trim().to_string();
+    at(&["--background"]).expect_code(0);
+
+    clean();
+    status_again(&dir, port);
+    let out = at(&["stop"]);
+    let stopped = &out.report("dev")["data"]["stopped"];
+    assert_eq!(stopped[0]["kind"], "dev", "{}", out.dump());
+    assert_eq!(stopped[1]["name"], name, "{}", out.dump());
+    assert_eq!(dir.read(".giong/db.json"), recorded);
+    let file = std::fs::metadata(dir.join(".giong/db.json")).unwrap();
+    assert_eq!(file.permissions().mode() & 0o777, 0o600);
+    at(&["--background"]).expect_code(0);
+    assert_eq!(calls("\nstart "), 1);
+    let v = at(&["status"]).report("dev");
+    assert_eq!(v["data"]["state"], "serving", "{v:#}");
+    assert_eq!(v["data"]["processes"][0]["running"], true, "{v:#}");
+
+    clean();
+    assert_eq!(db(&["down"])["removed"][0], name);
+    let v = at(&["status"]).report("dev");
+    assert_eq!(v["data"]["processes"], giong_json::json!([]), "{v:#}");
+    let out = at(&["stop"]);
+    let v = out.report("dev");
+    assert_eq!(v["data"]["stopped"][1], giong_json::Value::Null, "{v:#}");
+    at(&["--background"]).expect_code(0);
+    assert_eq!(calls("\nrun "), 1, "{}", dir.read("target/fake/calls"));
+
+    // The data was kept, and so was what opens it.
+    clean();
+    assert_eq!(db(&["up"])["databases"][0]["action"], "created");
+    assert_eq!(dir.read(".giong/db.json"), recorded);
+
+    // Removed by hand: neither stopped nor started again.
+    std::fs::remove_file(fake.join("state")).unwrap();
+    let v = at(&["stop"]).report("dev");
+    assert_eq!(v["data"]["stopped"][1], giong_json::Value::Null, "{v:#}");
+    let v = at(&["status"]).report("dev");
+    assert_eq!(v["data"]["processes"], giong_json::json!([]), "{v:#}");
+}
+
+/// `git clean -fdx` deletes `.env` and `target` as well. A change of `.env` only
+/// starts the last build again, whose program was gone: nothing served until
+/// the next save. Unix only: Windows does not delete the program of a service
+/// that runs.
+#[cfg(unix)]
+#[test]
+fn a_changed_env_builds_what_was_deleted() {
+    if !has_command("dev") || !toolchain("a_changed_env_builds_what_was_deleted") {
+        return;
+    }
+    let dir = project("devctl-cleaned-env");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    dir.write(".env", "GREETING=hello\n");
+    dev(&dir, &["--background"], port).run().expect_code(0);
+    let before = served_by(&dir, port);
+    std::fs::remove_dir_all(dir.join("target")).unwrap();
+    std::fs::remove_file(dir.join(".env")).unwrap();
+    let out = dev(&dir, &["wait"], port).run();
+    out.expect_code(0);
+    let v = out.report("dev");
+    assert_eq!(v["data"]["state"], "serving", "{v:#}");
+    assert_ne!(served_by(&dir, port), before);
+}
+
+/// A runner is asked for its state while it builds, while it waits for a start
+/// and while it runs the service once, too.
+#[test]
+fn a_busy_runner_whose_state_was_deleted_is_found_again() {
+    let test = "a_busy_runner_whose_state_was_deleted_is_found_again";
+    if !has_command("dev") || !toolchain(test) {
+        return;
+    }
+    let dir = project("devctl-cleaned-busy");
+    let nap = "std::thread::sleep(std::time::Duration::from_millis(20));";
+    dir.write(
+        "build.rs",
+        &format!("fn main() {{ while !std::path::Path::new(\"target/go\").exists() {{ {nap} }} }}"),
+    );
+    dir.write(
+        "src/main.rs",
+        "fn main() { std::thread::sleep(std::time::Duration::from_secs(500)); }\n",
+    );
+    let port = free_port();
+    known_address(&dir, port);
+    let found = |state: &str| {
+        wait_for(state, Duration::from_secs(240), || {
+            status(&dir, port)["data"]["state"] == state
+        });
+        std::fs::remove_dir_all(dir.join(".giong")).unwrap();
+        let v = status_again(&dir, port);
+        assert_eq!(v["data"]["state"], state, "{v:#}");
+    };
+    let stop = || {
+        let out = dev(&dir, &["stop"], port).run();
+        out.expect_code(0);
+        assert!(!out.stdout.contains("with a signal"), "{}", out.dump());
+    };
+    let start = ["--background", "--grace", "0", "--ready-timeout", "600"];
+    std::thread::scope(|s| {
+        // In here: what the threads wait for has to end when the test fails.
+        let _stop = StopOnDrop(&dir);
+        let started = s.spawn(|| dev(&dir, &start, port).run());
+        found("building");
+        dir.write("target/go", "");
+        found("starting");
+        stop();
+        started.join().unwrap();
+
+        dir.write("src/main.rs", SERVICE);
+        let once = s.spawn(|| dev(&dir, &["--once"], port).run());
+        found("serving");
+        stop();
+        once.join().unwrap().expect_code(0);
+    });
+    assert!(!answers(port));
 }
 
 /// A project deleted while `giong dev` runs, as an agent's worktree is once
@@ -2329,13 +2731,8 @@ fn a_stale_state_file_never_touches_a_process_that_reused_the_pid() {
     if !has_command("dev") {
         return;
     }
-    let spawn = || -> Child {
-        Command::new("sleep")
-            .arg("300")
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap()
-    };
+    let spawn =
+        || -> Child { start_program(Command::new("sleep").arg("300").stdin(Stdio::null())) };
     struct Reap(Child);
     impl Drop for Reap {
         fn drop(&mut self) {
@@ -2576,14 +2973,6 @@ fn main() {
 }
 "#;
 
-/// A project of [`HOLDS_A_REQUEST`].
-#[cfg(unix)]
-fn project_holding_a_request(tag: &str) -> TempDir {
-    let dir = project_with_giong(tag);
-    dir.write("src/main.rs", HOLDS_A_REQUEST);
-    dir
-}
-
 /// A project with a giong that takes sockets.
 fn project_with_giong(tag: &str) -> TempDir {
     let dir = TempDir::new(tag);
@@ -2612,7 +3001,7 @@ fn a_failed_build_is_told_while_the_old_one_still_finishes_a_request() {
     {
         return;
     }
-    let dir = project_holding_a_request("devctl-open-request");
+    let dir = takes_sockets("devctl-open-request", HOLDS_A_REQUEST);
     let _stop = StopOnDrop(&dir);
     let port = free_port();
     known_address(&dir, port);
@@ -2658,6 +3047,186 @@ fn a_failed_build_is_told_while_the_old_one_still_finishes_a_request() {
     let _ = Command::new("kill")
         .args(["-KILL", &old.to_string(), &new.to_string()])
         .status();
+}
+
+/// A project whose `service` takes giong dev's sockets, as [`HOLDS_A_REQUEST`]
+/// does: for giong dev it is built on giong.
+#[cfg(unix)]
+fn takes_sockets(tag: &str, service: &str) -> TempDir {
+    let dir = project_with_giong(tag);
+    dir.write("src/main.rs", service);
+    dir
+}
+
+/// A build that hangs before it binds its address is not waited for once the
+/// next save is there, or `giong dev stop` asked: both used to wait for all of
+/// `--ready-timeout`. The third save in a row that hangs is no different.
+#[test]
+fn a_start_that_hangs_ends_at_the_next_save_and_at_a_stop() {
+    let test = "a_start_that_hangs_ends_at_the_next_save_and_at_a_stop";
+    if !has_command("dev") || !toolchain(test) {
+        return;
+    }
+    // Without giong dev's sockets, and with them.
+    hangs_and_is_mended(&project("devctl-hangs"), SERVICE);
+    #[cfg(unix)]
+    hangs_and_is_mended(
+        &takes_sockets("devctl-hangs-shared", HOLDS_A_REQUEST),
+        HOLDS_A_REQUEST,
+    );
+}
+
+fn hangs_and_is_mended(dir: &TempDir, service: &str) {
+    let _stop = StopOnDrop(dir);
+    let port = free_port();
+    known_address(dir, port);
+    let start = ["--background", "--grace", "0", "--ready-timeout", "600"];
+    dev(dir, &start, port).run().expect_code(0);
+    let hang = |seconds: u32| {
+        let sleep = format!("std::thread::sleep(std::time::Duration::from_secs({seconds}));");
+        let built = events(dir, "built");
+        dir.write("src/main.rs", &format!("fn main() {{ {sleep} }}\n"));
+        wait_for("the build that hangs", Duration::from_secs(240), || {
+            events(dir, "built") > built && status(dir, port)["data"]["state"] == "starting"
+        });
+    };
+    hang(500);
+    hang(502);
+    hang(503);
+    dir.write("src/main.rs", service);
+    dev(dir, &["wait", "--timeout", "60"], port)
+        .run()
+        .expect_code(0);
+    assert!(answers(port));
+
+    hang(501);
+    dev(dir, &["stop"], port).run().expect_code(0);
+    assert_eq!(
+        events(dir, "stopping"),
+        1,
+        "the runner had to be ended by a signal"
+    );
+}
+
+/// A build that has bound its address takes requests, though it is not called
+/// ready for a moment more: a save in that moment used to end it half a second
+/// later, with the requests it had. The services here save a file themselves
+/// then, at their first start.
+#[test]
+fn a_save_does_not_end_a_start_that_has_bound() {
+    let test = "a_save_does_not_end_a_start_that_has_bound";
+    if !has_command("dev") || !toolchain(test) {
+        return;
+    }
+    // Binds past the second in which no save ends a start.
+    let slow = r#"let first = !std::path::Path::new("saved.txt").exists();
+    if first { std::thread::sleep(std::time::Duration::from_millis(1200)); }"#;
+    let save = r#"std::fs::write("saved.txt", "").unwrap();"#;
+
+    // The first connection is giong dev's, which looks whether it accepts.
+    let binds = "println!(\"dev-ctl service listening on {port}\");";
+    let service = SERVICE
+        .replacen("let port", &format!("{slow}\n    let port"), 1)
+        .replacen(
+            binds,
+            &format!("if first {{ let _ = l.accept(); {save} }}"),
+            1,
+        );
+    let dir = project("devctl-bound-save");
+    dir.write("src/main.rs", &service);
+    saves_once_bound(&dir);
+
+    #[cfg(unix)]
+    {
+        let binds = "ready.write_all(b\"\\n\").unwrap();";
+        let nap = "std::thread::sleep(Duration::from_millis(50));";
+        let service = HOLDS_A_REQUEST.replacen(
+            binds,
+            &format!("{slow}\n    {binds}\n    if first {{ {nap} {save} }}"),
+            1,
+        );
+        saves_once_bound(&takes_sockets("devctl-bound-save-shared", &service));
+    }
+}
+
+fn saves_once_bound(dir: &TempDir) {
+    let _stop = StopOnDrop(dir);
+    let port = free_port();
+    known_address(dir, port);
+    dev(dir, &["--background", "--grace", "0"], port)
+        .run()
+        .expect_code(0);
+    wait_for("the save", Duration::from_secs(60), || {
+        dir.join("saved.txt").exists()
+    });
+    dev(dir, &["wait"], port).run().expect_code(0);
+    // The start that saved it, and the one for that save.
+    assert_eq!(events(dir, "ready"), 2);
+}
+
+/// A program the service started before it bound its address inherits the
+/// listening socket: `giong dev stop` left the port open with nobody to
+/// answer there, and the next `giong dev` was refused it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stop_closes_the_port_though_a_child_of_the_service_holds_it() {
+    let test = "a_stop_closes_the_port_though_a_child_of_the_service_holds_it";
+    if !has_command("dev") || !toolchain(test) {
+        return;
+    }
+    let main = "fn main() {";
+    let child = r#"
+    let child = std::process::Command::new("sleep").arg("300").spawn().unwrap();
+    std::fs::write("target/child", child.id().to_string()).unwrap();"#;
+    let service = HOLDS_A_REQUEST.replacen(main, &format!("{main}{child}"), 1);
+    let dir = takes_sockets("devctl-child", &service);
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    dev(&dir, &["--background", "--grace", "0"], port)
+        .run()
+        .expect_code(0);
+    assert!(answers(port));
+    let child = std::fs::read_to_string(dir.join("target/child")).unwrap();
+    dev(&dir, &["stop"], port).run().expect_code(0);
+    let runs = alive(child.parse().unwrap());
+    let client = TcpStream::connect(("127.0.0.1", port));
+    let _ = Command::new("kill").args(["-KILL", &child]).status();
+    assert!(runs, "the child of the service had ended");
+    assert_eq!(
+        client.map_err(|e| e.kind()).err(),
+        Some(std::io::ErrorKind::ConnectionRefused)
+    );
+}
+
+/// A service may write a line without an end (a dump, a body it logs): the
+/// log has all of it, and the runner, its state file and what it answers have
+/// the start of it.
+#[test]
+fn a_line_of_many_megabytes_goes_to_the_log_only() {
+    if !has_command("dev") || !toolchain("a_line_of_many_megabytes_goes_to_the_log_only") {
+        return;
+    }
+    let dir = project("devctl-long-line");
+    let line = "eprint!(\"{}\", \"x\".repeat(5 << 20)); eprintln!(\" its end\");";
+    dir.write(
+        "src/main.rs",
+        &format!("fn main() {{ {line} std::process::exit(3); }}\n"),
+    );
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    let out = dev(&dir, &["--background"], port).run();
+    assert_eq!(out.code(), 1);
+    wait_failed(&dir, port, "start");
+    let state = dir.read(".giong/dev.json");
+    assert!(state.contains("xxxx"), "the start of the line is missing");
+    assert!(state.len() < 100_000, "dev.json has {} bytes", state.len());
+    let log = dir.read(".giong/dev.log");
+    assert_eq!(
+        log.lines().map(str::len).collect::<Vec<_>>(),
+        [(5 << 20) + 8]
+    );
 }
 
 /// `SIGTERM` to the runner alone, as an editor or a script that started it
@@ -2730,7 +3299,7 @@ fn a_new_runner_waits_for_the_service_of_the_one_before() {
 
     // A pid that is another program's by now is let be.
     dev(&dir, &["stop"], port).run().expect_code(0);
-    let mut other = Command::new("sleep").arg("300").spawn().unwrap();
+    let mut other = start_program(Command::new("sleep").arg("300"));
     let sleep = std::fs::canonicalize("/bin/sleep").unwrap_or_else(|_| "/bin/sleep".into());
     for exe in [sleep, dir.join("target/debug/devctl")] {
         dir.write(
@@ -2763,7 +3332,7 @@ fn a_new_runner_waits_for_a_build_stopped_before_the_last_one_ended() {
     {
         return;
     }
-    let dir = project_holding_a_request("devctl-left-stopped");
+    let dir = takes_sockets("devctl-left-stopped", HOLDS_A_REQUEST);
     let _stop = StopOnDrop(&dir);
     let port = free_port();
     known_address(&dir, port);
@@ -2868,6 +3437,7 @@ const SLOW_BUILD: &str = r#"fn main() {
 
 /// A save while the build of the save before it still runs: that build is
 /// stopped, with all it started, and the newest files are built at once.
+/// `giong dev stop` ends a build the same way.
 #[test]
 fn a_newer_save_ends_the_build_of_the_older_one() {
     if !has_command("dev") || !toolchain("a_newer_save_ends_the_build_of_the_older_one") {
@@ -2882,23 +3452,94 @@ fn a_newer_save_ends_the_build_of_the_older_one() {
     wait_serving(&dir, port);
     assert_eq!(events(&dir, "built"), 1);
 
-    dir.write("target/slow", "");
-    dir.write("src/main.rs", &service_saying("dev-older-"));
-    let marker = dir.join("target/pid");
-    let mut script = None;
-    wait_for("the slow build", Duration::from_secs(240), || {
-        script = std::fs::read_to_string(&marker)
-            .ok()
-            .and_then(|p| p.parse::<u32>().ok());
-        script.is_some()
-    });
+    // Gives the pid of the build script that takes a minute.
+    let slow_build = |body: &str| {
+        let marker = dir.join("target/pid");
+        let _ = std::fs::remove_file(&marker);
+        dir.write("target/slow", "");
+        dir.write("src/main.rs", &service_saying(body));
+        let mut script = None;
+        wait_for("the slow build", Duration::from_secs(240), || {
+            script = std::fs::read_to_string(&marker)
+                .ok()
+                .and_then(|p| p.parse::<u32>().ok());
+            script.is_some()
+        });
+        script.unwrap()
+    };
+    let script = slow_build("dev-older-");
     dir.write("src/main.rs", &service_saying("dev-newer-"));
     dev(&dir, &["wait"], port).run().expect_code(0);
     assert_eq!(body_of(port).as_deref(), Some("dev-newer-"));
     let log = std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
     assert_eq!(events(&dir, "built"), 2, "the older save was built: {log}");
     #[cfg(unix)]
-    assert!(!alive(script.unwrap()), "its build script still runs");
+    assert!(!alive(script), "its build script still runs");
+
+    let last = slow_build("dev-last--");
+    dev(&dir, &["stop"], port).run().expect_code(0);
+    assert_eq!(
+        events(&dir, "stopping"),
+        1,
+        "the runner had to be ended by a signal"
+    );
+    // The runner waits for the cargo that started it. It sleeps for a minute.
+    #[cfg(unix)]
+    wait_for("the build script to end", Duration::from_secs(30), || {
+        !alive(last)
+    });
+    let _ = (script, last); // Windows has no `alive` here
+}
+
+/// `giong dev stop` ends the first build of a project as well, which no save
+/// ends: at once, with cargo and the build script that does not come to an
+/// end, so that the next cargo finds the build directory free.
+#[test]
+fn a_stop_ends_the_first_build_with_all_it_started() {
+    if !has_command("dev") || !toolchain("a_stop_ends_the_first_build_with_all_it_started") {
+        return;
+    }
+    for words in [&["--background"][..], &[]] {
+        let dir = project("devctl-stop-first");
+        dir.write("build.rs", SLOW_BUILD);
+        dir.write("target/slow", "");
+        let _stop = StopOnDrop(&dir);
+        let port = free_port();
+        known_address(&dir, port);
+        let run = dev(&dir, words, port);
+        let runner = std::thread::spawn(move || run.run());
+        let mut script = None;
+        wait_for("the build script", Duration::from_secs(240), || {
+            let pid = std::fs::read_to_string(dir.join("target/pid")).ok();
+            script = pid.and_then(|p| p.parse::<u32>().ok());
+            script.is_some()
+        });
+        dev(&dir, &["stop"], port).run().expect_code(0);
+        let out = runner.join().unwrap();
+        // Not by a signal.
+        if words.is_empty() {
+            out.expect_code(0);
+            assert!(!out.dump().contains("watching "), "{}", out.dump());
+        } else {
+            assert_eq!(events(&dir, "stopping"), 1, "{}", out.dump());
+            assert_eq!(events(&dir, "watching"), 0, "{}", out.dump());
+            // It did not come to run, and the cause is said.
+            out.expect_code(1);
+            let why = "stopped before its service ran: giong dev stop asked to stop";
+            assert!(out.dump().contains(why), "{}", out.dump());
+        }
+        #[cfg(unix)]
+        wait_for("the build script to end", Duration::from_secs(30), || {
+            !alive(script.unwrap())
+        });
+        let start = Instant::now();
+        let next = as_from_a_shell(&mut Command::new("cargo"))
+            .args(["build", "--quiet"])
+            .current_dir(dir.path())
+            .status();
+        assert!(next.unwrap().success());
+        assert!(start.elapsed() < Duration::from_secs(45), "{words:?}");
+    }
 }
 
 /// Saves at the moments that matter, made by a cargo that stands in for the
@@ -2986,6 +3627,214 @@ exit $code"#,
     assert_eq!(body_of(port).as_deref(), Some("dev-saved4"));
     let log = builds();
     assert!(log.starts_with("start slept end"), "given up: {log}");
+}
+
+/// What rustup does when the first cargo of a toolchain is started that is not
+/// installed: it installs it, for minutes. The first cargo after a change is the
+/// one that says what the project's line of the sandbox is, and `giong dev stop`
+/// ends that one like a build. (A stand-in for both: `$HELD/toolchain` has the
+/// pid of the cargo that is waited for.)
+#[cfg(unix)]
+#[test]
+fn a_toolchain_that_takes_long_to_install_holds_up_no_stop() {
+    if !has_command("dev") || !toolchain("a_toolchain_that_takes_long_to_install_holds_up_no_stop")
+    {
+        return;
+    }
+    let dir = project("devctl-toolchain");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    let real = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let held = TempDir::new("devctl-toolchain-held");
+    let fake = fake_tool(
+        &held.join("bin"),
+        "cargo",
+        r#"[ -e "$HELD/installs" ] || exec "$REAL_CARGO" "$@"
+echo "info: syncing channel updates for '1.99.0'" >&2
+echo "$1 $$" > "$HELD/now" && mv "$HELD/now" "$HELD/toolchain"
+sleep 300"#,
+        "",
+    );
+    dev(&dir, &["--background"], port)
+        .env("CARGO", &fake)
+        .env("REAL_CARGO", &real)
+        .env("HELD", held.path())
+        .env_remove("GIONG_BUILD_SANDBOX")
+        .run()
+        .expect_code(0);
+    wait_serving(&dir, port);
+    // As a `git switch` changes both.
+    let manifest = dir.read("Cargo.toml");
+    held.write("installs", "");
+    dir.write("rust-toolchain.toml", "[toolchain]\nchannel = \"1.99.0\"\n");
+    dir.write("Cargo.toml", &format!("{manifest}\n[features]\nn = []\n"));
+    let mut waits = String::new();
+    wait_for("the toolchain", Duration::from_secs(60), || {
+        waits = std::fs::read_to_string(held.join("toolchain")).unwrap_or_default();
+        !waits.is_empty()
+    });
+    let (subcommand, pid) = waits.trim().split_once(' ').unwrap();
+    assert_eq!(subcommand, "metadata");
+    assert!(answers(port), "the service ended for it");
+    let _ = std::fs::remove_file(dir.join("rust-toolchain.toml"));
+    assert_eq!(status(&dir, port)["data"]["state"], "building");
+    dev(&dir, &["stop"], port).run().expect_code(0);
+    assert_eq!(
+        events(&dir, "stopping"),
+        1,
+        "a signal had to end the runner"
+    );
+    assert!(!alive(pid.parse().unwrap()), "rustup still runs");
+}
+
+/// The toolchain may be named above the project, for all of a repository. An
+/// install that is ended leaves a part of it, which rustup does not go on with:
+/// a save does not end one, nor the build after it, which compiles every
+/// dependency again. One that fails is told as it said, once, and tried again
+/// for the next build.
+#[cfg(unix)]
+#[test]
+fn a_save_ends_no_install_of_a_toolchain() {
+    if !has_command("dev") || !toolchain("a_save_ends_no_install_of_a_toolchain") {
+        return;
+    }
+    let repository = TempDir::new("devctl-installs");
+    let dir = project_at(repository.inside("app"));
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    let real = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let held = TempDir::new("devctl-installs-held");
+    let fake = fake_tool(
+        &held.join("bin"),
+        "cargo",
+        r#"[ -e "$HELD/installs" ] || exec "$REAL_CARGO" "$@"
+echo "$1" >> "$HELD/calls"
+echo $$ > "$HELD/now" && mv "$HELD/now" "$HELD/$1"
+if [ "$1" = metadata ]; then ends=installed; else ends=built; fi
+while [ ! -e "$HELD/$ends" ]; do sleep 0.05; done
+[ "$1" = metadata ] && [ -e "$HELD/fails" ] || exec "$REAL_CARGO" "$@"
+echo "error: could not download file for channel 1.99.0" >&2
+exit 1"#,
+        "",
+    );
+    dev(&dir, &["--background"], port)
+        .env("CARGO", &fake)
+        .env("REAL_CARGO", &real)
+        .env("HELD", held.path())
+        .env_remove("GIONG_BUILD_SANDBOX")
+        .run()
+        .expect_code(0);
+    wait_serving(&dir, port);
+    let calls = || std::fs::read_to_string(held.join("calls")).unwrap_or_default();
+    let log = || std::fs::read_to_string(dir.join(".giong/runner.log")).unwrap_or_default();
+    let save = |what: &str| {
+        dir.write(
+            "src/main.rs",
+            &SERVICE.replace("ok\"", &format!("{what}\"")),
+        )
+    };
+    let installs = "rustup installs the toolchain";
+    // It names a toolchain that a cargo of the test's shall not look for.
+    let named = |yes: bool| match yes {
+        true => {
+            drop(repository.write("rust-toolchain.toml", "[toolchain]\nchannel = \"1.99.0\"\n"))
+        }
+        false => std::fs::remove_file(repository.join("rust-toolchain.toml")).unwrap(),
+    };
+
+    held.write("installs", "");
+    named(true);
+    save("v2");
+    let pid_of = |subcommand: &str| -> u32 {
+        wait_for(subcommand, Duration::from_secs(60), || {
+            held.join(subcommand).exists()
+        });
+        held.read(subcommand).trim().parse().unwrap()
+    };
+    let pid = pid_of("metadata");
+    save("v3");
+    wait_for("the word about it", Duration::from_secs(60), || {
+        log().contains(installs)
+    });
+    assert!(alive(pid), "a save ended the install");
+    assert_eq!(calls(), "metadata\n");
+    named(false);
+    held.write("installed", "");
+    let pid = pid_of("build");
+    save("v4");
+    wait_for("the word about it", Duration::from_secs(60), || {
+        log().contains("still building")
+    });
+    assert!(alive(pid), "a save ended the build of the dependencies");
+    held.write("built", "");
+    dev(&dir, &["wait"], port).run().expect_code(0);
+    assert!(answer_of(port, "/").ends_with("dev-ctl-v4"));
+
+    // (No name for its cargo from here on: it fails before it looks.)
+    held.write("fails", "");
+    held.write("calls", "");
+    named(true);
+    save("v5");
+    wait_failed(&dir, port, "build");
+    let why = status(&dir, port)["data"]["failure"].to_string();
+    assert!(
+        why.contains("could not download file for channel 1.99.0"),
+        "{why}"
+    );
+    assert_eq!(calls(), "metadata\n", "cargo was asked again for its words");
+    named(false);
+    std::fs::remove_file(held.join("fails")).unwrap();
+    save("v6");
+    dev(&dir, &["wait"], port).run().expect_code(0);
+    assert!(answer_of(port, "/").ends_with("dev-ctl-v6"));
+}
+
+/// Whether a build is in the sandbox is said as it starts, by the status too.
+#[cfg(unix)]
+#[test]
+fn status_names_the_sandbox_of_the_build_that_runs() {
+    if !has_command("dev") || !toolchain("status_names_the_sandbox_of_the_build_that_runs") {
+        return;
+    }
+    let dir = project("devctl-sandbox-now");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    let real = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let held = TempDir::new("devctl-sandbox-now-held");
+    let fake = fake_tool(
+        &held.join("bin"),
+        "cargo",
+        r#"if [ "$1" = build ] && [ -e "$HELD/hold" ]; then
+  : > "$HELD/builds"
+  while [ -e "$HELD/hold" ]; do sleep 0.05; done
+fi
+exec "$REAL_CARGO" "$@""#,
+        "",
+    );
+    dev(&dir, &["--background"], port)
+        .env("CARGO", &fake)
+        .env("REAL_CARGO", &real)
+        .env("HELD", held.path())
+        .env_remove("GIONG_BUILD_SANDBOX")
+        .run()
+        .expect_code(0);
+    wait_serving(&dir, port);
+    let by = || status(&dir, port)["data"]["build"]["build_sandbox"]["by"].clone();
+    assert_eq!(by(), giong_json::Value::Null);
+    held.write("hold", "");
+    let manifest = dir.read("Cargo.toml");
+    let line = "[package.metadata.giong]\nbuild-sandbox = false\n";
+    dir.write("Cargo.toml", &format!("{manifest}\n{line}"));
+    wait_for("the build", Duration::from_secs(60), || {
+        held.join("builds").exists()
+    });
+    assert_eq!(by(), "project");
+    std::fs::remove_file(held.join("hold")).unwrap();
+    dev(&dir, &["wait"], port).run().expect_code(0);
+    assert_eq!(by(), "project");
 }
 
 /// Cargo exits a moment after it said that the build is done. The service
@@ -3629,16 +4478,16 @@ fn a_person_sees_that_it_builds_and_short_backtraces() {
 
     // Whoever read these lines may be gone (`2>&1 | head -1`): the start goes
     // on, and stdout still says where it serves.
-    let mut child = as_from_a_shell(&mut Command::new(GIONG))
-        .args(["dev", "--background"])
-        .current_dir(dir.path())
-        .env("GIONG_HOME", dir.join("home"))
-        .env("E2E_PORT", port.to_string())
-        .env_remove("LISTEN")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = start_program(
+        as_from_a_shell(&mut Command::new(GIONG))
+            .args(["dev", "--background"])
+            .current_dir(dir.path())
+            .env("GIONG_HOME", dir.join("home"))
+            .env("E2E_PORT", port.to_string())
+            .env_remove("LISTEN")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
     drop(child.stderr.take());
     let out = child.wait_with_output().unwrap();
     let said = String::from_utf8_lossy(&out.stdout);
@@ -3704,14 +4553,14 @@ fn logs_follow_prints_new_lines_across_the_move_until_dev_stops() {
     wait_for("the service to answer", Duration::from_secs(240), || {
         answers(port)
     });
-    let mut child = Command::new(GIONG)
-        .args(["dev", "logs", "-f", "--json", "--lines", "1000"])
-        .current_dir(dir.path())
-        .env("GIONG_HOME", dir.join("home"))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = start_program(
+        Command::new(GIONG)
+            .args(["dev", "logs", "-f", "--json", "--lines", "1000"])
+            .current_dir(dir.path())
+            .env("GIONG_HOME", dir.join("home"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    );
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     let stdout = child.stdout.take().unwrap();
     let reader = std::thread::spawn(move || {
@@ -3806,7 +4655,7 @@ fn a_benchmark_of_the_debug_build_says_so() {
     // that has its port now.
     let mut left = giong_json::parse(&dir.read(".giong/dev.json")).unwrap();
     dev(&dir, &["stop"], port).run().expect_code(0);
-    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let other = listen_at(0).unwrap();
     let address = other.local_addr().unwrap();
     left["pid_started"] = giong_json::json!("1");
     left["addresses"] = giong_json::json!([address.to_string()]);
@@ -4020,13 +4869,11 @@ fn a_service_lets_go_of_its_database_for_a_reset() {
     }
     let exe = format!("target/debug/devctl{}", std::env::consts::EXE_SUFFIX);
     let other = free_port();
-    let _by_hand = ByHand(
-        std::process::Command::new(dir.join(exe))
+    let _by_hand = ByHand(start_program(
+        Command::new(dir.join(exe))
             .current_dir(dir.path())
-            .env("LISTEN", format!("127.0.0.1:{other}"))
-            .spawn()
-            .unwrap(),
-    );
+            .env("LISTEN", format!("127.0.0.1:{other}")),
+    ));
     wait_for("the other service", Duration::from_secs(60), || {
         answers(other)
     });

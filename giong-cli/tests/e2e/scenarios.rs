@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::harness::{free_port, giong, grep_files, has_command, slow_enabled, TempDir, GIONG};
+use crate::harness::{
+    free_port, giong, grep_files, has_command, slow_enabled, start_program, TempDir, GIONG,
+};
 
 /// The workspace crates a generated project may depend on.
 const CRATES: &[(&str, &str)] = &[
@@ -125,19 +127,19 @@ impl Dev {
     }
 
     fn start_on(project: &Path, listen: &str, port: u16) -> Dev {
-        let mut child = Command::new(GIONG)
-            .args(["dev", "--json"])
-            .current_dir(project)
-            // The templates read LISTEN; PORT for any other convention.
-            .env("LISTEN", listen)
-            .env("PORT", port.to_string())
-            .env("WORKERS", "2")
-            .env_remove("CARGO_TARGET_DIR")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("start giong dev");
+        let mut child = start_program(
+            Command::new(GIONG)
+                .args(["dev", "--json"])
+                .current_dir(project)
+                // The templates read LISTEN; PORT for any other convention.
+                .env("LISTEN", listen)
+                .env("PORT", port.to_string())
+                .env("WORKERS", "2")
+                .env_remove("CARGO_TARGET_DIR")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        );
         let out = Arc::new(Mutex::new(String::new()));
         for pipe in [
             Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>,
