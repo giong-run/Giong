@@ -3254,6 +3254,153 @@ fn a_runner_told_to_end_takes_its_service_along() {
     assert!(!answers(port));
 }
 
+/// The time of `event` number `n` (from 0) in the runner's log, in unix ms.
+#[cfg(unix)]
+fn event_time(dir: &TempDir, event: &str, n: usize) -> u64 {
+    std::fs::read_to_string(dir.join(".giong/runner.log"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| giong_json::parse(l).ok())
+        .filter(|v| v["event"] == event)
+        .nth(n)
+        .and_then(|v| v["time"].as_u64())
+        .unwrap_or_else(|| panic!("no {event} number {n}"))
+}
+
+/// A build whose listener says that it is asked for connections has started:
+/// `giong dev` used to look on for 200 ms more, at every save.
+#[cfg(unix)]
+#[test]
+fn a_build_that_says_it_accepts_has_started() {
+    if !has_command("dev") || !toolchain("a_build_that_says_it_accepts_has_started") {
+        return;
+    }
+    let dir = project_with_giong("devctl-accepts");
+    let bound = "ready.write_all(b\"\\n\").unwrap();";
+    assert!(HOLDS_A_REQUEST.contains(bound));
+    let service = HOLDS_A_REQUEST.replace(
+        bound,
+        "let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
+    std::fs::write(\"target/bound\", now.to_string()).unwrap();
+    ready.write_all(b\"\\na\").unwrap();",
+    );
+    dir.write("src/main.rs", &service);
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    dev(&dir, &["--background", "--grace", "0"], port)
+        .run()
+        .expect_code(0);
+    // The best of a few: a busy machine makes any one of them late, and none
+    // of them could be under 200 ms.
+    let mut waited = Vec::new();
+    for round in 0..6 {
+        if round > 0 {
+            // Another binary: one that is the same is not started.
+            let main = "fn main() {";
+            let next = service.replacen(main, &format!("{main} println!(\"round {round}\");"), 1);
+            dir.write("src/main.rs", &next);
+            dev(&dir, &["wait"], port).run().expect_code(0);
+        }
+        let bound: u64 = std::fs::read_to_string(dir.join("target/bound"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        waited.push(event_time(&dir, "ready", round).saturating_sub(bound));
+        if waited[round] < 150 {
+            return;
+        }
+    }
+    panic!("ready came {waited:?} ms after each build said that it accepts");
+}
+
+/// A build that binds and then dies has not started, and is never `ready`.
+/// The first one's listener does not say that it is asked for connections,
+/// as with an older giong. The second has two and only one of them says so:
+/// the other one's worker failed before it accepted.
+#[cfg(unix)]
+#[test]
+fn a_build_that_dies_before_all_its_listeners_accept_has_not_started() {
+    let name = "a_build_that_dies_before_all_its_listeners_accept_has_not_started";
+    if !has_command("dev") || !toolchain(name) {
+        return;
+    }
+    for (tag, signs) in [
+        ("devctl-dies-bound", "\\n"),
+        ("devctl-dies-half", "\\n\\na"),
+    ] {
+        let dir = project_with_giong(tag);
+        let _stop = StopOnDrop(&dir);
+        let port = free_port();
+        known_address(&dir, port);
+        // One of a few: a machine that stands still lets the build live past
+        // the 200 ms, and it counts as started then, rightly.
+        let caught = (0..6).any(|round| {
+            dir.write(
+                "src/main.rs",
+                &format!(
+                    r#"use std::io::Write;
+use std::os::fd::FromRawFd;
+fn main() {{
+    println!("round {round}");
+    let fd = std::env::var("GIONG_DEV_READY").unwrap();
+    let fd = fd.split('=').next().unwrap().parse().unwrap();
+    let mut ready = unsafe {{ std::os::unix::net::UnixStream::from_raw_fd(fd) }};
+    ready.write_all(b"{signs}").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    std::process::exit(3);
+}}
+"#
+                ),
+            );
+            let words = if round == 0 { "--background" } else { "wait" };
+            dev(&dir, &[words], port).run();
+            let mut v = giong_json::Value::Null;
+            wait_for("the build to have died", Duration::from_secs(60), || {
+                v = status(&dir, port);
+                v["data"]["state"] == "failed"
+            });
+            let caught = v["data"]["failure"]["stage"] == "start";
+            // Every one before it was ready, and died after that.
+            let ready = round + usize::from(!caught);
+            assert_eq!(events(&dir, "ready"), ready, "{tag}: {v:#}");
+            caught
+        });
+        assert!(caught, "{tag}: every build that died was ready before");
+    }
+}
+
+/// `giong dev stop` ends the wait for a save at once: the runner used to see
+/// it when that wait of 250 ms was over.
+#[cfg(unix)]
+#[test]
+fn a_stop_ends_the_wait_for_a_save() {
+    if !has_command("dev") || !toolchain("a_stop_ends_the_wait_for_a_save") {
+        return;
+    }
+    let dir = project("devctl-stop-seen");
+    let _stop = StopOnDrop(&dir);
+    let port = free_port();
+    known_address(&dir, port);
+    // The best of a few: a busy machine makes any one of them late. None could
+    // be this soon without: the runner has just begun a wait when it has
+    // answered `giong dev wait`.
+    let mut seen = Vec::new();
+    for _ in 0..6 {
+        dev(&dir, &["--background"], port).run().expect_code(0);
+        let pid = status(&dir, port)["data"]["pid"].as_u64().unwrap() as u32;
+        dev(&dir, &["wait"], port).run().expect_code(0);
+        let asked = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+        dir.write(".giong/stop", "");
+        wait_for("the runner to end", Duration::from_secs(60), || !alive(pid));
+        seen.push(event_time(&dir, "stopping", 0).saturating_sub(asked));
+        if seen[seen.len() - 1] < 100 {
+            return;
+        }
+    }
+    panic!("the runner saw giong dev stop after {seen:?} ms");
+}
+
 /// A runner ends at once at Ctrl-C or a signal of its own, its service a
 /// moment later, or never when nobody told it. Started again right away,
 /// `giong dev` was refused its port by the service it had just stopped.
