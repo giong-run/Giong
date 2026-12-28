@@ -77,6 +77,7 @@ Take the first that fits:
 | HTTP/1.1, HTTP/2 server | `giong-http` (`Server::serve`, `serve_tls` with feature `tls`) | hyper, axum |
 | Routing, JSON, middleware | `giong-web` (`Router`, `RequestId`, `Logger`, `Cors`, `Compression`, `Timeout`, `RateLimit`, `Metrics`; `Jwt` with feature `jwt`, `Otlp` with feature `otlp`; `Req::multipart` for uploads, `Req::cookie` and `SetCookie`, `Response::redirect`) | axum, tower-http, jsonwebtoken, multer, opentelemetry-otlp |
 | WebSocket | `giong-http` feature `websocket` (`giong_web::websocket` with giong-web's) | tokio-tungstenite |
+| Static files, downloads | giong-web's `files::Dir` (`.route()`, `.send(&req, path)`) and `files::send` | tower-http's `ServeDir` |
 | Metrics for Prometheus | `giong::metrics::Registry` and giong-web's `metrics::route` | prometheus, metrics |
 | Locks, semaphores, notifications | `giong::sync::{Mutex, RwLock, Semaphore, Notify, watch, broadcast}` | `tokio::sync` |
 | HTTP client | `giong-http`, feature `client` (`client::Client`, one per worker) | reqwest |

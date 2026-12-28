@@ -1,0 +1,106 @@
+case,server,round,requests_per_s,us_cpu_per_request
+1k.css,giong,0,119078,8.17
+1k.css,giong-epoll,0,63640,15.15
+1k.css,axum,0,25593,38.73
+16k.js,giong,0,62114,16.10
+16k.js,giong-epoll,0,52199,19.34
+16k.js,axum,0,22462,44.94
+64k.js,giong,0,52561,18.86
+64k.js,giong-epoll,0,48492,20.62
+64k.js,axum,0,17812,55.65
+256k.png,giong,0,26600,37.58
+256k.png,giong-epoll,0,23745,42.12
+256k.png,axum,0,5213,189.80
+4m.mp4,giong,0,1351,252.28
+4m.mp4,giong-epoll,0,1242,197.72
+4m.mp4,axum,0,524,1909.72
+304,giong,0,100217,9.98
+304,giong-epoll,0,65417,15.29
+304,axum,0,31947,31.59
+range 100k,giong,0,46469,21.34
+range 100k,giong-epoll,0,44882,22.29
+range 100k,axum,0,12392,80.71
+1k.css,giong-epoll,1,64173,15.58
+1k.css,axum,1,24848,39.89
+1k.css,giong,1,125345,7.91
+16k.js,giong-epoll,1,54657,18.29
+16k.js,axum,1,22388,44.67
+16k.js,giong,1,63478,15.75
+64k.js,giong-epoll,1,48608,20.58
+64k.js,axum,1,17232,58.04
+64k.js,giong,1,53057,18.68
+256k.png,giong-epoll,1,22432,44.59
+256k.png,axum,1,7051,143.13
+256k.png,giong,1,28640,34.60
+4m.mp4,giong-epoll,1,1399,198.36
+4m.mp4,axum,1,499,1985.43
+4m.mp4,giong,1,1257,215.45
+304,giong-epoll,1,66227,14.96
+304,axum,1,31557,31.71
+304,giong,1,123608,8.17
+range 100k,giong-epoll,1,43923,22.99
+range 100k,axum,1,12978,77.04
+range 100k,giong,1,40296,24.60
+1k.css,axum,2,23372,42.80
+1k.css,giong,2,124577,7.96
+1k.css,giong-epoll,2,63083,15.71
+16k.js,axum,2,21101,46.98
+16k.js,giong,2,65528,15.26
+16k.js,giong-epoll,2,51320,19.50
+64k.js,axum,2,16754,60.24
+64k.js,giong,2,52077,19.03
+64k.js,giong-epoll,2,47999,20.84
+256k.png,axum,2,7031,140.97
+256k.png,giong,2,27471,36.41
+256k.png,giong-epoll,2,20481,48.83
+4m.mp4,axum,2,513,1964.60
+4m.mp4,giong,2,1472,282.78
+4m.mp4,giong-epoll,2,1365,208.19
+304,axum,2,31034,32.24
+304,giong,2,121547,8.16
+304,giong-epoll,2,66963,15.07
+range 100k,axum,2,12864,77.76
+range 100k,giong,2,44050,22.71
+range 100k,giong-epoll,2,42934,23.08
+1k.css,giong,3,125878,7.95
+1k.css,giong-epoll,3,65105,15.36
+1k.css,axum,3,22947,43.21
+16k.js,giong,3,66208,14.97
+16k.js,giong-epoll,3,52497,19.05
+16k.js,axum,3,21624,46.26
+64k.js,giong,3,52222,19.15
+64k.js,giong-epoll,3,48885,20.64
+64k.js,axum,3,17137,58.88
+256k.png,giong,3,21594,45.89
+256k.png,giong-epoll,3,24754,40.05
+256k.png,axum,3,6994,142.95
+4m.mp4,giong,3,1369,227.42
+4m.mp4,giong-epoll,3,1275,216.42
+4m.mp4,axum,3,499,1985.43
+304,giong,3,126943,7.88
+304,giong-epoll,3,66977,14.94
+304,axum,3,31091,32.46
+range 100k,giong,3,47561,20.64
+range 100k,giong-epoll,3,43551,22.97
+range 100k,axum,3,12772,78.28
+1k.css,giong-epoll,4,67170,14.76
+1k.css,axum,4,22701,43.65
+1k.css,giong,4,127905,7.89
+16k.js,giong-epoll,4,56195,17.96
+16k.js,axum,4,21451,47.05
+16k.js,giong,4,70911,13.98
+64k.js,giong-epoll,4,50467,19.81
+64k.js,axum,4,18224,54.40
+64k.js,giong,4,55962,17.87
+256k.png,giong-epoll,4,22648,43.75
+256k.png,axum,4,7004,144.08
+256k.png,giong,4,23069,43.36
+4m.mp4,giong-epoll,4,1458,145.31
+4m.mp4,axum,4,524,1909.72
+4m.mp4,giong,4,1580,167.06
+304,giong-epoll,4,68926,14.64
+304,axum,4,32374,30.88
+304,giong,4,126770,7.96
+range 100k,giong-epoll,4,43383,22.85
+range 100k,axum,4,12132,82.42
+range 100k,giong,4,43078,23.00

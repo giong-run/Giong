@@ -46,6 +46,7 @@ mod timeout;
 #[cfg(feature = "tracing")]
 mod trace;
 
+pub(crate) use compression::compressible;
 pub use compression::Compression;
 #[cfg(any(test, fuzzing))]
 pub(crate) use compression::{check_round_trip, gunzip};

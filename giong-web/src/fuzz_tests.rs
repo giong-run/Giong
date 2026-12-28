@@ -314,6 +314,25 @@ fn request(rng: &mut Rng) -> Vec<u8> {
             "Cookie: ;=; to; echo=\u{e9}",
         ],
         &[
+            "Range: bytes=0-4",
+            "Range: bytes=5-",
+            "Range: bytes=-3",
+            "Range: bytes=18446744073709551615-18446744073709551616",
+            "Range: bytes=0-1,3-",
+        ],
+        &[
+            "If-None-Match: W/\"5-a\"",
+            "If-None-Match: \"x\",, *",
+            "If-Match: \"5-a\", \"",
+            "If-Range: \"5-a\"",
+        ],
+        &[
+            "If-Modified-Since: Sun, 06 Nov 1994 08:49:37 GMT",
+            "If-Unmodified-Since: Sun, 06 Nov 1994 08:49:36 GMT",
+            "If-Range: Sun, 06 Nov 1994 08:49:60 GMT",
+            "If-Modified-Since: Mon, 31 Feb 9999 00:00:00 GMT",
+        ],
+        &[
             "X-Request-Id: abc-123",
             "X-Request-Id: bad id with spaces",
             "X-Request-Id: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
@@ -383,7 +402,7 @@ fn the_fuzz_seeds_are_valid_requests() {
         statuses.push(crate::fuzzing::app::check(req).status());
     }
     statuses.sort_unstable();
-    assert_eq!(statuses, [200, 200, 200, 200, 201, 204, 405]);
+    assert_eq!(statuses, [200, 200, 200, 200, 200, 201, 204, 405]);
 }
 
 /// Random tokens, and signed tokens changed at a random byte.

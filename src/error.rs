@@ -694,6 +694,15 @@ codes! {
     /// not parse: its default is used, or no traces are exported for an
     /// endpoint or protocol that cannot work. Written to standard error.
     WebOtlpConfig = 1221, InvalidInput, "invalid OpenTelemetry setting";
+    /// giong-web's `files` found no file to answer with: answered with `404
+    /// Not Found`; why goes to the log.
+    WebNoSuchFile = 1222, NotFound, "no such file";
+    /// A `Range` asked for starts past the end of the file: answered with
+    /// `416 Range Not Satisfiable`.
+    WebRangeNotSatisfiable = 1223, InvalidInput, "the range is past the end of the file";
+    /// A file is not the version an `If-Match` or `If-Unmodified-Since` asks
+    /// for: answered with `412 Precondition Failed`.
+    WebFileChanged = 1224, Other, "the file has changed";
 
     // --------------------------------------------------------- giong-mcp
     /// The MCP server was asked to listen on an address other machines can

@@ -85,6 +85,10 @@ pub struct Req<S = ()> {
     params: Params,
     id: Option<IdBuf>,
     extensions: Vec<Box<dyn Any>>,
+    /// The longest body the `Compression` middleware would compress for this
+    /// request, 0 without it: what `files` reads instead of sending from the
+    /// page cache.
+    pub(crate) gzip_up_to: usize,
 }
 
 impl<S> Req<S> {
@@ -101,6 +105,7 @@ impl<S> Req<S> {
             params,
             id: None,
             extensions: Vec::new(),
+            gzip_up_to: 0,
         }
     }
 
@@ -312,6 +317,12 @@ impl<S> Req<S> {
     /// `405`).
     pub fn route(&self) -> Option<&str> {
         self.route.as_deref().map(|r| &*r.pattern)
+    }
+
+    /// The name of the matched route's last path parameter.
+    pub(crate) fn last_param(&self) -> Option<&str> {
+        let names = &self.route.as_deref()?.names;
+        names.last().map(|name| &**name)
     }
 
     /// The matched route itself, shared: for middleware that keep the
@@ -532,7 +543,7 @@ impl<S> Req<S> {
 /// Why a percent-decoded path parameter is refused, if it is: a value that
 /// a handler joining it to a directory would take outside that directory.
 /// See [`Req::param`].
-fn check_path_value(text: &str, catch_all: bool) -> Result<(), &'static str> {
+pub(crate) fn check_path_value(text: &str, catch_all: bool) -> Result<(), &'static str> {
     check_path_value_on(text, catch_all, cfg!(windows))
 }
 

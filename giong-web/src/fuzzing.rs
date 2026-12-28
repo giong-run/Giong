@@ -238,6 +238,7 @@ pub(crate) mod app {
             .and_then(|(_, v)| std::str::from_utf8(v).ok())
             .map(str::to_string);
 
+        crate::files::check(&req);
         LINES.with(|l| l.borrow_mut().clear());
         let resp = APP.with(|app| run(app.handle(req)));
         let what = format!("{method} {path:?}");
