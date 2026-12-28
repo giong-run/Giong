@@ -1478,6 +1478,9 @@ struct OffWorker {
     /// The batch being read: kept across a dropped `next_entry`, so that its
     /// entries are not lost.
     pending: Option<crate::lane::BlockingHandle<io::Result<Vec<u8>>>>,
+    /// Each batch is there at the first look.
+    #[cfg(test)]
+    at_once: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -1488,6 +1491,8 @@ impl OffWorker {
         Ok(Self {
             fd: Arc::new(fd),
             pending: None,
+            #[cfg(test)]
+            at_once: false,
         })
     }
 }
@@ -1544,17 +1549,26 @@ impl ReadDir {
     #[cfg(target_os = "linux")]
     async fn read_batch_off_worker(&mut self) -> io::Result<()> {
         let off = self.off_worker.as_mut().expect("reading off the worker");
-        let pending = off.pending.get_or_insert_with(|| {
+        if off.pending.is_none() {
             let fd = off.fd.clone();
             let mut buf = mem::take(&mut self.buf);
-            crate::spawn_blocking(move || {
+            let batch = crate::spawn_blocking(move || {
                 buf.clear();
                 buf.reserve(DIR_BATCH);
                 let mut state = sys::DirState::default();
                 sys::read_dir_batch(&mut state, fd.as_raw_fd(), &mut buf).map(|_| buf)
-            })
-        });
-        let res = pending.await;
+            });
+            #[cfg(test)]
+            while off.at_once && !batch.is_finished() {
+                std::thread::yield_now();
+            }
+            off.pending = Some(batch);
+            // The batch may be there at the first look, and so may the next
+            // ones: other tasks run in between all the same. If this future
+            // is dropped here, the next call waits for the batch.
+            crate::yield_now().await;
+        }
+        let res = off.pending.as_mut().expect("a batch is being read").await;
         off.pending = None;
         let buf = res.map_err(|e| {
             io::Error::other(format!(
@@ -1741,6 +1755,45 @@ mod tests {
         assert_eq!(on.len(), 1500);
         assert_eq!(names_in(&dir, true, 0), on);
         assert_eq!(names_in(&dir, true, 3), on);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Between the batches that the blocking lane reads other tasks run, also
+    /// when each batch is there at the first look.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no fstatfs or getdents64")]
+    fn a_directory_read_off_the_worker_does_not_hold_up_others() {
+        let dir = std::env::temp_dir().join(format!("giong-read-dir-gap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        for i in 0..1500 {
+            std::fs::write(dir.join(format!("entry-with-a-longish-name-{i:05}")), b"").unwrap();
+        }
+        let path = dir.clone();
+        crate::block_on(async move {
+            let ticks = std::rc::Rc::new(std::cell::Cell::new(0));
+            let ticker = crate::spawn({
+                let ticks = ticks.clone();
+                async move {
+                    loop {
+                        ticks.set(ticks.get() + 1);
+                        crate::yield_now().await;
+                    }
+                }
+            });
+            let mut listing = read_dir(&path).await.unwrap();
+            let mut off_worker = OffWorker::new(listing.dir.fd).unwrap();
+            off_worker.at_once = true;
+            listing.off_worker = Some(off_worker);
+            let (before, mut batches, mut at) = (ticks.get(), 0, usize::MAX);
+            while listing.next_entry().await.unwrap().is_some() {
+                batches += usize::from(listing.pos <= at);
+                at = listing.pos;
+            }
+            let ran = ticks.get() - before;
+            assert!(batches > 5 && ran >= batches, "{ran} of {batches}");
+            ticker.abort();
+        });
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
