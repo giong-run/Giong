@@ -199,7 +199,7 @@ A request that got no response, or one that says "not now" (408, 425, 429, 500, 
 | E0702 | a recorded value does not decode as the type asked for, or is too large |
 | E0703 | a step failed, and its attempts have run out |
 | E0705 | a workflow with this id was started with another input |
-| E0706 | another execution recorded this step first |
+| E0706 | another execution recorded this step first, or has the workflow now |
 | E0707 | an HTTP step got no response |
 | E0708 | the workflow finished with a failure |
 | E0709 | a message for a workflow that is not running |

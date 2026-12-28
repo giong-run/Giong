@@ -1193,29 +1193,23 @@ impl<J: Journal> Engine<J> {
         data: Vec<u8>,
     ) -> Result<(), Error> {
         self.open()?;
-        if self.deliver(to.clone(), topic, once, data).await? {
+        let message = Message {
+            to: to.clone(),
+            topic: topic.to_owned(),
+            key: once,
+            data,
+            from: None,
+        };
+        if self.deliver(message).await? {
             Ok(())
         } else {
             Err(Error::not_running(&to))
         }
     }
 
-    pub(crate) async fn deliver(
-        &self,
-        to: Key,
-        topic: &str,
-        once: Option<String>,
-        data: Vec<u8>,
-    ) -> Result<bool, Error> {
-        let stored = self
-            .journal
-            .send(Message {
-                to: to.clone(),
-                topic: topic.to_owned(),
-                key: once,
-                data,
-            })
-            .await;
+    pub(crate) async fn deliver(&self, message: Message) -> Result<bool, Error> {
+        let to = message.to.clone();
+        let stored = self.journal.send(message).await;
         // It may be there although the answer was lost.
         if !matches!(stored, Ok(false)) {
             tell(Some(news_id(&to)));

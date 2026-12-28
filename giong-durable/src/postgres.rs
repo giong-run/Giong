@@ -56,7 +56,7 @@ use crate::engine::news_id;
 use crate::group::{Backend, GroupCommit};
 use crate::store::{
     new_run, step_name, Answer, Key, Kind, Lease, Loaded, Message, Outcome, Record, Start, Store,
-    Tally, Wait,
+    Tally, Wait, BY_A_STEP, NO_MESSAGE,
 };
 use crate::value::encoded;
 use crate::{Code, Error, Failure, Retry, Run, Value};
@@ -713,20 +713,33 @@ struct Sender {
     notify: Cell<bool>,
 }
 
-impl Backend for Sender {
-    type Item = Message;
+/// A message on its way.
+struct Sent {
+    message: Message,
+    /// This worker, when it was sent.
+    owner: i64,
+    /// Refused because it was sent by a workflow, and this worker's are
+    /// others' by now.
+    lost: Cell<bool>,
+}
 
-    fn refused(m: &Message) -> Error {
-        Error::not_running(&m.to)
+impl Backend for Sender {
+    type Item = Sent;
+
+    fn refused(sent: &Sent) -> Error {
+        match &sent.message.from {
+            Some((key, seq)) if sent.lost.get() => Error::conflict(key, *seq),
+            _ => Error::not_running(&sent.message.to),
+        }
     }
 
-    async fn commit(&self, batch: &[Message]) -> Result<Vec<bool>, Error> {
+    async fn commit(&self, batch: &[Sent]) -> Result<Vec<bool>, Error> {
         // Sorted, so that two workers that store messages with the same keys
         // wait for each other in one order; those for one workflow stay in
         // the order they were sent in.
         let mut order: Vec<usize> = (0..batch.len()).collect();
-        order.sort_by_key(|&i| &batch[i].to);
-        let chunks = chunks(order, |i| batch[i].data.len());
+        order.sort_by_key(|&i| &batch[i].message.to);
+        let chunks = chunks(order, |i| batch[i].message.data.len());
         let stored = together(async || self.store(batch, &chunks).await).await;
         let stored = stored.map_err(Error::journal)?;
         Ok(stored)
@@ -777,10 +790,11 @@ async fn together<T>(
 
 impl Sender {
     /// Stores the messages of `batch`; says for each whether its workflow
-    /// runs, or had a message with its key.
+    /// runs, or had a message with its key. No as well, with
+    /// [`lost`](Sent::lost) set, for those that are refused.
     async fn store(
         &self,
-        batch: &[Message],
+        batch: &[Sent],
         chunks: &[Vec<usize>],
     ) -> Result<Vec<bool>, giong_postgres::Error> {
         let mut stored = vec![false; batch.len()];
@@ -790,7 +804,7 @@ impl Sender {
         } else {
             let mut c = self.pool.get().await?;
             let tx = c.transaction().await?;
-            let brief = brief(largest(chunks, |i| batch[i].data.len()));
+            let brief = brief(largest(chunks, |i| batch[i].message.data.len()));
             tx.batch_execute(&brief).await?;
             for chunk in chunks {
                 self.store_chunk(&*tx, batch, chunk, &mut stored).await?;
@@ -803,16 +817,21 @@ impl Sender {
     async fn store_chunk(
         &self,
         on: &impl Queries,
-        batch: &[Message],
+        batch: &[Sent],
         chunk: &[usize],
         stored: &mut [bool],
     ) -> Result<(), giong_postgres::Error> {
-        let all = || chunk.iter().map(|&i| &batch[i]);
+        let all = || chunk.iter().map(|&i| &batch[i].message);
         let to: Vec<&str> = all().map(|m| &*m.to).collect();
         let topics: Vec<&str> = all().map(|m| &*m.topic).collect();
         let keys: Vec<Option<&str>> = all().map(|m| m.key.as_deref()).collect();
         let data: Vec<Bytes> = all().map(|m| Bytes(&m.data)).collect();
-        let mut params: Vec<&dyn ToSql> = vec![&to, &topics, &keys, &data];
+        // One for all: if this worker had to register again with some of
+        // them on their way, all that workflows sent are refused, and those
+        // that it has now send again.
+        let sent = chunk.iter().map(|&i| &batch[i]);
+        let owner = sent.map(|s| s.owner).min().unwrap_or(0);
+        let mut params: Vec<&dyn ToSql> = vec![&to, &topics, &keys, &data, &owner];
         let told;
         if self.notify.get() {
             // Sorted by workflow, so each is there once.
@@ -825,8 +844,10 @@ impl Sender {
             .rows(known(&self.tables).send(self.notify.get()), &params)
             .await?;
         for r in &rows {
-            let n: i64 = r.get(0)?;
-            stored[chunk[n as usize - 1]] = true;
+            let (n, lost): (i64, bool) = (r.get(0)?, r.get(1)?);
+            let i = chunk[n as usize - 1];
+            batch[i].lost.set(lost);
+            stored[i] = !lost;
         }
         Ok(())
     }
@@ -834,16 +855,20 @@ impl Sender {
 
 impl Tables {
     /// The statement that stores messages, and returns the places in the
-    /// batch of those whose workflow runs or had a message with the same key.
+    /// batch of those whose workflow runs or had a message with the same key,
+    /// and of those that it refused, each with whether it did.
     fn send(&self, notify: bool) -> &str {
         let Tables {
-            workflows, inbox, ..
+            workflows,
+            inbox,
+            workers,
+            ..
         } = self;
         self.send[usize::from(notify)].get_or_init(|| {
             let (tell, told) = if notify {
                 (
                     format!(
-                        ", n AS (SELECT pg_notify('{CHANNEL}', p) FROM unnest($5::text[]) AS p
+                        ", n AS (SELECT pg_notify('{CHANNEL}', p) FROM unnest($6::text[]) AS p
                          WHERE EXISTS (SELECT 1 FROM i))"
                     ),
                     ", (SELECT count(*) FROM n)",
@@ -853,18 +878,31 @@ impl Tables {
             };
             // Every part of a WITH sees the tables as they were before it: `i`
             // says what was stored now, the last line what was there.
+            //
+            // So it takes no lock to tell whether the workflows that send are
+            // still this worker's, which they are until another one takes the
+            // first of them, and ends the lease for good with that. If one of
+            // them has sent the same message elsewhere by now, and nobody was
+            // there to get it, then a statement that sees somebody there sees
+            // that this worker was replaced as well. (What it does not see is
+            // a worker that sent the same again itself, because the answer
+            // was lost with the connection, when the server only begins with
+            // the first after that.)
             format!(
                 "WITH m AS (
-                 SELECT v.*, w.run, w.finished
+                 SELECT v.*, w.run, w.finished, (starts_with(v.once, '{BY_A_STEP}') AND (
+                     SELECT until > 0 FROM {workers} WHERE id = $5
+                 ) IS NOT TRUE) IS TRUE AS lost
                  FROM unnest({}, {}, {}, {}) WITH ORDINALITY
                       AS v (key, topic, once, data, n),
                  LATERAL (SELECT run, finished FROM {workflows} WHERE key = v.key LIMIT 1) w
              ), i AS (
                  INSERT INTO {inbox} (run, topic, once, data)
-                 SELECT run, topic, once, data FROM m WHERE finished IS NULL ORDER BY n
+                 SELECT run, topic, once, data FROM m
+                 WHERE finished IS NULL AND NOT lost ORDER BY n
                  ON CONFLICT DO NOTHING RETURNING run
              ){tell}
-             SELECT n{told} FROM m WHERE finished IS NULL OR once IS NOT NULL AND (
+             SELECT n, lost{told} FROM m WHERE lost OR finished IS NULL OR once IS NOT NULL AND (
                  SELECT b.id FROM {inbox} b WHERE b.run = m.run AND b.once = m.once
              ) IS NOT NULL",
                 unseen(1, "text"),
@@ -2091,8 +2129,18 @@ impl Store for PgJournal {
         Ok(Some(stuck.map_or(Answer::Running, Answer::Stuck)))
     }
 
-    async fn send(&self, m: Message) -> Result<bool, Error> {
-        match self.sends.append(m).await {
+    async fn send(&self, message: Message) -> Result<bool, Error> {
+        let by_a_step = |key: &String| key.starts_with(BY_A_STEP);
+        debug_assert_eq!(
+            message.from.is_some(),
+            message.key.as_ref().is_some_and(by_a_step)
+        );
+        let sent = Sent {
+            message,
+            owner: self.owner.get(),
+            lost: Cell::new(false),
+        };
+        match self.sends.append(sent).await {
             Ok(()) => Ok(true),
             Err(e) if e.code() == Code::DurableNotRunning => Ok(false),
             Err(e) => Err(e),
@@ -2283,11 +2331,6 @@ impl Store for PgJournal {
 /// The workflow rests ever longer in between, more than 6 s in all: a proxy
 /// that drops connections for a moment is not the step's fault.
 const LOST: u32 = 8;
-
-/// A message that no workflow has, for a record that takes none, and is
-/// written all the same by the worker that has the workflow only. The first
-/// has the number 1, and the journal's own have negative ones.
-const NO_MESSAGE: u64 = 0;
 
 /// Whether the database could not be asked, went away under the statement,
 /// is starting or stopping, or takes no writes: the pool's connection is to

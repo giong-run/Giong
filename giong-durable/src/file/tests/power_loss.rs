@@ -150,6 +150,7 @@ pub(super) async fn held(j: &FileJournal) -> Result<Model, Error> {
             topic: m.topic.to_string(),
             key: m.key.as_deref().map(Into::into),
             data,
+            from: None,
         };
         model.messages.insert(id, (m.run, message, consumed));
     }
@@ -235,6 +236,7 @@ async fn run(
                             topic: "topic".into(),
                             key: rng.chance(50).then(|| format!("key {next_message}")),
                             data: value(rng),
+                            from: None,
                         };
                         model.messages.insert(next_message, (run, m.clone(), false));
                         next_message += 1;

@@ -117,7 +117,21 @@ pub struct Message {
     pub key: Option<String>,
     /// The encoded value.
     pub data: Vec<u8>,
+    /// The workflow that sends it, and the place of the step that does;
+    /// `None` if no workflow does. The key begins with [`BY_A_STEP`] then,
+    /// and only then.
+    pub from: Option<(Key, u32)>,
 }
+
+/// What the key of a message that a workflow sends begins with. After it
+/// comes the key of the step.
+pub(crate) const BY_A_STEP: &str = "step ";
+
+/// A message that no workflow has, for a record that takes none, and is
+/// written all the same by the worker that has the workflow only. The first
+/// has the number 1, and those that PostgreSQL's tables are filled up with
+/// have negative ones.
+pub(crate) const NO_MESSAGE: u64 = 0;
 
 /// What a task waits for.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -268,6 +282,10 @@ pub trait Store: 'static {
     /// Stores a message for a running workflow. False if the workflow never
     /// started or has finished. A message whose key the workflow already has
     /// one for is not stored again, and that is true.
+    ///
+    /// Fails with `GIONG-E0706`, and stores nothing, if a workflow sends it
+    /// and another worker took workflows of this one over: the one that has
+    /// this workflow now may have recorded that nobody was there to get it.
     fn send(&self, message: Message) -> impl Future<Output = Result<bool, Error>>;
 
     /// The oldest message for `key` on `topic` that is not consumed, with

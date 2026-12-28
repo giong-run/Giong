@@ -2511,6 +2511,10 @@ fn a_long_backlog_of_one_workflow_slows_nobody() {
                 let v: Option<u64> = run.recv("v", LONG * 9).await?;
                 Ok(n + v.unwrap())
             })
+            .workflow("sends", async |run: &mut PgRun, n: u64| {
+                run.send("w", n, "v", &n).await?;
+                Ok(())
+            })
             .open()
             .await
             .unwrap()
@@ -2544,13 +2548,24 @@ fn a_long_backlog_of_one_workflow_slows_nobody() {
         let send = format!(
             "BEGIN; SET LOCAL enable_seqscan = off;
              INSERT INTO {INBOX} (run, topic, data)
-                 SELECT run, 'v', input FROM {WORKFLOWS} WHERE key LIKE 'w/%'; COMMIT"
+                 SELECT run, 'v', input FROM {WORKFLOWS} WHERE key LIKE 'w/1%'; COMMIT"
         );
         at_once(&at, &send).await;
+        // And as its own workflows send them.
+        let sent: Vec<u64> = (0..N)
+            .filter(|id| !id.to_string().starts_with('1'))
+            .collect();
+        for id in &sent {
+            d.start("sends", id, id).await.unwrap();
+        }
         for id in 0..N {
             assert_eq!(d.call::<_, u64>("w", id, &id).await.unwrap(), 2 * id);
         }
-        assert_eq!(d.forget(Duration::ZERO).await.unwrap(), N);
+        for id in &sent {
+            d.call::<_, ()>("sends", id, id).await.unwrap();
+        }
+        let all = N + sent.len() as u64;
+        assert_eq!(d.forget(Duration::ZERO).await.unwrap(), all);
         d.shutdown(LONG).await.unwrap();
         drop(d);
         assert_eq!(whole_reads(&at).await, before);

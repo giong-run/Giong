@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use crate::engine::{left_until, time_after, Busy, Engine, Live};
 use crate::store::{
-    name_hash, split, step_name, Journal, Kind, Loaded, Outcome, Record, Start, Wait,
+    name_hash, split, step_name, Journal, Kind, Loaded, Message, Outcome, Record, Start, Wait,
+    BY_A_STEP, NO_MESSAGE,
 };
 use crate::value::encoded;
 use crate::{Code, Error, Failure, Retry, Value};
@@ -585,15 +586,26 @@ impl<J: Journal> Run<J> {
         crate::store::check_topic(topic)?;
         let data = self.unbroken(encoded(value)).await;
         let step = format!("send {to} {topic}");
-        let once = format!("step {}", self.key(&step));
+        let once = format!("{BY_A_STEP}{}", self.key(&step));
         let there = self
             .fact(&step, async |run| {
                 // Sent by a start that is durable: another execution of this
                 // workflow would send it under another key.
                 run.ensure_started().await;
-                run.engine
-                    .deliver(to.clone(), topic, Some(once), data)
-                    .await
+                let message = Message {
+                    to: to.clone(),
+                    topic: topic.to_owned(),
+                    key: Some(once),
+                    data,
+                    from: Some((run.start.key.clone(), run.next)),
+                };
+                let there = run.engine.deliver(message).await?;
+                if !there {
+                    // For another worker that took this workflow over, it may
+                    // have been there by now, and got the message.
+                    run.takes = Some(NO_MESSAGE);
+                }
+                Ok(there)
             })
             .await;
         if there {

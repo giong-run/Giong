@@ -14,7 +14,7 @@ mod upkeep;
 use crate::engine::CLOCK_SET_BY;
 use crate::store::{Answer, Key, Lease, Loaded, Message, Record, Start, Store, Tally, Wait};
 use crate::value::encoded;
-use crate::{Code, Durable, Error, Failure, MemoryJournal, Retry, Run, Started};
+use crate::{Code, Durable, Error, Failure, MemoryJournal, Retry, Run, Started, Status};
 
 /// What happens to a call on the journal.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -437,6 +437,7 @@ fn a_worker_that_lost_a_workflow_takes_none_of_its_messages() {
             topic: "t".into(),
             key: None,
             data: encoded(&7u32).unwrap(),
+            from: None,
         };
         assert!(memory.send(message).await.unwrap());
         answers::until("the first tries", async || taken.get() == 2).await;
@@ -447,6 +448,112 @@ fn a_worker_that_lost_a_workflow_takes_none_of_its_messages() {
         assert_eq!(got.unwrap(), Some(7));
         down.set(false);
         answers::until("the first lets go", async || first.running() == 0).await;
+    });
+}
+
+/// A worker with the workflow `from`, which sends `to` a message and returns
+/// whether that was there to get it.
+async fn sender(journal: Faulty) -> Durable<Faulty> {
+    Durable::builder(journal)
+        .workflow("from", async |run: &mut Run<Faulty>, _: ()| {
+            match run.send("to", 1, "t", &7u32).await {
+                Err(e) if e.code() == Code::DurableNotRunning => Ok(false),
+                sent => Ok(sent.map(|()| true)?),
+            }
+        })
+        .workflow("to", async |run: &mut Run<Faulty>, _: ()| {
+            let got: Option<u32> = run.recv("t", Duration::from_secs(3600)).await?;
+            Ok(got)
+        })
+        .lease(300 * MS)
+        .poll(5 * MS)
+        .open()
+        .await
+        .unwrap()
+}
+
+/// Two workers have a workflow for a while, and each sends its message. The
+/// message comes if the workflow recorded that it was sent, and only then:
+/// here the first one's is late, when the second one recorded that nobody was
+/// there to get it.
+#[test]
+fn a_message_that_was_recorded_as_not_sent_does_not_come() {
+    giong::block_on(async {
+        let memory = MemoryJournal::new();
+        let (down, sent) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
+        let (is_down, sends) = (down.clone(), sent.clone());
+        let journal = faulty(&memory, move |call| {
+            sends.set(sends.get() + u32::from(call == "send"));
+            match call {
+                "renew" if is_down.get() => Fate::Fails,
+                _ => Fate::Works,
+            }
+        });
+        let held = journal.held.clone();
+        let late = answers::hold(&held, "before send");
+        let first = sender(journal).await;
+        first.start("from", 1, &()).await.unwrap();
+        answers::is_held(&held, "before send").await;
+        let second = sender(faulty(&memory, |_| Fate::Works)).await;
+        down.set(true);
+        let call = second.call::<_, bool>("from", 1, &());
+        assert!(!call.await.unwrap());
+
+        // Now somebody is there.
+        second.start("to", 1, &()).await.unwrap();
+        assert_eq!(sent.get(), 0);
+        late();
+        answers::until("the first sends", async || sent.get() == 1).await;
+        giong::time::sleep(20 * MS).await;
+        assert_eq!(memory.receive(&"to/1".into(), "t").await.unwrap(), None);
+        let status = second.status("to", 1).await.unwrap();
+        assert_eq!(status, Some(Status::Running));
+        down.set(false);
+    });
+}
+
+/// And here the first one learned that nobody was there, and comes to record
+/// it when the second one has sent the message.
+#[test]
+fn a_message_that_comes_is_recorded_as_sent() {
+    giong::block_on(async {
+        let memory = MemoryJournal::new();
+        let (down, recorded) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
+        let (is_down, records) = (down.clone(), recorded.clone());
+        let journal = faulty(&memory, move |call| {
+            records.set(records.get() + u32::from(call == "append"));
+            match call {
+                "renew" if is_down.get() => Fate::Fails,
+                _ => Fate::Works,
+            }
+        });
+        let held = journal.held.clone();
+        let answer = answers::hold(&held, "send");
+        let first = sender(journal).await;
+        first.start("from", 1, &()).await.unwrap();
+        answers::is_held(&held, "send").await;
+
+        let journal = faulty(&memory, |_| Fate::Works);
+        let held = journal.held.clone();
+        let second = sender(journal).await;
+        second.start("to", 1, &()).await.unwrap();
+        answers::until("it waits", async || second.running() == 1).await;
+        giong::time::sleep(20 * MS).await;
+        // That of the message, and the one that `to` received it.
+        let record = answers::hold(&held, "before append");
+        down.set(true);
+        answers::is_held(&held, "before append").await;
+        let there = async || memory.receive(&"to/1".into(), "t").await.unwrap().is_some();
+        answers::until("the second sends", there).await;
+        answer();
+        answers::until("the first records", async || recorded.get() == 1).await;
+        giong::time::sleep(20 * MS).await;
+        record();
+        let call = second.call::<_, bool>("from", 1, &());
+        assert!(call.await.unwrap());
+        let call = second.call::<_, Option<u32>>("to", 1, &());
+        assert_eq!(call.await.unwrap(), Some(7));
+        down.set(false);
     });
 }
 

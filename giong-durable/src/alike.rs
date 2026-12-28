@@ -15,7 +15,7 @@ use std::time::Duration;
 
 #[cfg(all(unix, feature = "postgres"))]
 use crate::postgres::PgJournal;
-use crate::store::{self, Key, Kind, Loaded, Message, Record, Start, Store, Wait};
+use crate::store::{self, Key, Kind, Loaded, Message, Record, Start, Store, Wait, BY_A_STEP};
 use crate::tests::{random, seeds};
 use crate::{Error, MemoryJournal};
 
@@ -215,12 +215,17 @@ impl Drawn {
                     };
                     batch.push(Write::Whole(start, finish));
                 }
-                1 => batch.push(Write::Send(Message {
-                    to: key,
-                    topic: TOPICS[rng(2) as usize].into(),
-                    key: (rng(2) == 0).then(|| format!("k{}", rng(3))),
-                    data,
-                })),
+                1 => {
+                    let topic = TOPICS[rng(2) as usize].into();
+                    let once = (rng(2) == 0).then(|| ["", BY_A_STEP][rng(2) as usize]);
+                    batch.push(Write::Send(Message {
+                        to: key,
+                        topic,
+                        key: once.map(|by| format!("{by}k{}", rng(3))),
+                        data,
+                        from: (once == Some(BY_A_STEP)).then(|| (keys[0].clone(), 1)),
+                    }));
+                }
                 // The finish of a worker that was away while others finished
                 // the workflow, forgot it and perhaps started it again.
                 2 if rng(8) == 0 && !self.gone.is_empty() => {
@@ -754,6 +759,8 @@ fn memory_takes_a_message_with_its_record_only() {
         let next = j.clone();
         next.register(HOUR).await.unwrap();
         takes_what_was_sent_to_its_own(&j, &next).await;
+        j.register(HOUR).await.unwrap();
+        sends_for_its_own(&j, &next).await;
     });
 }
 
@@ -786,6 +793,7 @@ async fn takes_what_was_sent_to_its_own<J: Store>(was: &J, is: &J) {
             topic: "t".into(),
             key: (run == 1).then(|| "k".into()),
             data: vec![0],
+            from: None,
         };
         assert!(is.send(message).await.unwrap());
     }
@@ -835,6 +843,71 @@ async fn takes_what_was_sent_to_its_own<J: Store>(was: &J, is: &J) {
     }
 }
 
+/// A worker that was replaced sends nothing for its workflows any more: where
+/// they run now, nobody may have been there to send to, and they went on with
+/// that. The message must not come after it.
+async fn sends_for_its_own<J: Store>(was: &J, is: &J) {
+    let start = |id: &str, run: u128| Start {
+        key: format!("a/{id}").into(),
+        run: 300 + run,
+        input: Rc::default(),
+    };
+    let (to, from) = (start("to", 0), start("from", 1));
+    let message = |to: &str, key: &str, from: Option<&str>| Message {
+        to: to.into(),
+        topic: "t".into(),
+        key: Some(format!("{}{key}", from.map_or("", |_| BY_A_STEP))),
+        data: vec![0],
+        from: from.map(|key| (key.into(), 7)),
+    };
+    let by = Some("a/from");
+    let code = |r: Result<bool, Error>| r.map_err(|e| e.code());
+    was.start(from).await.unwrap();
+    // Nobody is there to get it, whoever sends it.
+    assert_eq!(code(was.send(message("a/to", "1", by)).await), Ok(false));
+    is.start(to.clone()).await.unwrap();
+    assert_eq!(code(was.send(message("a/to", "2", by)).await), Ok(true));
+    // Its lease is over, which nobody has acted on yet: they are its own.
+    was.renew(Duration::ZERO).await.unwrap();
+    giong::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(code(was.send(message("a/to", "3", by)).await), Ok(true));
+    assert_eq!(claim(is).await.len(), 1);
+
+    // Alone, and among others: from outside, it sends as before.
+    let refused = was.send(message("a/to", "4", by)).await.unwrap_err();
+    assert_eq!(refused.code(), crate::Code::DurableConflict);
+    assert!(refused.to_string().contains("a/from recorded its step 7"));
+    let all = vec![
+        was.send(message("a/to", "4", by)),
+        was.send(message("a/to", "5", None)),
+        was.send(message("a/nobody", "4", None)),
+        // Also one that is there already: the answer is for the one that
+        // has the workflow.
+        was.send(message("a/to", "3", by)),
+    ];
+    let all: Vec<_> = together(all).await.into_iter().map(code).collect();
+    let refused = Err(crate::Code::DurableConflict);
+    assert_eq!(all, [refused, Ok(true), Ok(false), refused]);
+    assert_eq!(code(is.send(message("a/to", "3", by)).await), Ok(true));
+    // And for those that it has when it is back.
+    was.register(HOUR).await.unwrap();
+    assert_eq!(code(was.send(message("a/to", "6", by)).await), Ok(true));
+
+    // Those that were sent are there, once each: 2, 3, 5 and 6.
+    for seq in 1..=4 {
+        let (id, _) = is.receive(&to.key, "t").await.unwrap().expect("a message");
+        let takes = Record {
+            seq,
+            kind: Kind::Step,
+            name: "s".into(),
+            data: vec![0],
+            takes: Some(id),
+        };
+        is.append(&to, takes).await.unwrap();
+    }
+    assert!(is.receive(&to.key, "t").await.unwrap().is_none());
+}
+
 /// The same of PostgreSQL, also when the workflow is taken over in the very
 /// moment, and whatever the isolation of its transactions is.
 #[cfg(all(unix, feature = "postgres"))]
@@ -860,6 +933,8 @@ fn postgres_gives_a_message_to_the_worker_that_has_the_workflow() {
         was.register(HOUR).await.unwrap();
         is.register(HOUR).await.unwrap();
         takes_what_was_sent_to_its_own(&was, &is).await;
+        was.register(HOUR).await.unwrap();
+        sends_for_its_own(&was, &is).await;
 
         // The record comes while another transaction gives the workflow away:
         // it waits for that one, and is refused.
@@ -880,6 +955,7 @@ fn postgres_gives_a_message_to_the_worker_that_has_the_workflow() {
                     topic: "t".into(),
                     key: None,
                     data: vec![0],
+                    from: None,
                 };
                 assert!(was.send(message).await.unwrap());
                 let (id, _) = was.receive(&start(n).key, "t").await.unwrap().unwrap();
@@ -910,6 +986,41 @@ fn postgres_gives_a_message_to_the_worker_that_has_the_workflow() {
             let left = was.receive(&start(0).key, "t").await.unwrap();
             assert!(left.is_some(), "{isolation}: it took what is another's");
         }
+
+        // One statement has what it sent before it had to register again, and
+        // what it sent after that. The old ones are not stored, and the new
+        // ones not without them: their workflows send them again.
+        let send = |key: &str, by: Option<&str>| {
+            let message = Message {
+                to: "a/to".into(),
+                topic: "t".into(),
+                key: Some(format!("{}{key}", by.map_or("", |_| BY_A_STEP))),
+                data: vec![0],
+                from: by.map(|by| (by.into(), 1)),
+            };
+            let was = was.clone();
+            giong::spawn(async move { was.send(message).await.map_err(|e| e.code()) })
+        };
+        let tx = other.transaction().await.unwrap();
+        let hold = "LOCK TABLE giong_durable_inbox IN EXCLUSIVE MODE";
+        tx.batch_execute(hold).await.unwrap();
+        let first = send("7", None);
+        giong::time::sleep(Duration::from_millis(20)).await;
+        let old = send("8", Some("a/from"));
+        giong::yield_now().await;
+        was.register(HOUR).await.unwrap();
+        let new = send("9", Some("a/from"));
+        giong::yield_now().await;
+        tx.commit().await.unwrap();
+        let sent = [first, old, new].map(|t| async { t.await.unwrap() });
+        let refused = Err(crate::Code::DurableConflict);
+        assert_eq!(
+            together(sent.into()).await,
+            [Ok(true), refused, refused],
+            "{isolation}"
+        );
+        let new = send("9", Some("a/from")).await.unwrap();
+        assert_eq!(new, Ok(true), "{isolation}");
     };
     giong::block_on(async {
         for isolation in ["read committed", "repeatable read", "serializable"] {
@@ -941,6 +1052,7 @@ async fn takes_with_its_record_only<J: Store>(j: &J) {
             topic: "t".into(),
             key: once.map(|k| format!("{k}{data}")),
             data: vec![data],
+            from: None,
         };
         assert!(j.send(message(1)).await.unwrap());
         assert!(j.send(message(2)).await.unwrap());

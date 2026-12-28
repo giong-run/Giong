@@ -67,6 +67,7 @@ fn message(id: u64, topic: &str, key: Option<&str>, data: &[u8]) -> Message {
         topic: topic.into(),
         key: key.map(Into::into),
         data: data.to_vec(),
+        from: None,
     }
 }
 

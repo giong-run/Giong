@@ -291,6 +291,11 @@ impl Store for MemoryJournal {
 
     async fn send(&self, message: Message) -> Result<bool, Error> {
         let mut world = self.world.borrow_mut();
+        if let Some((key, seq)) = &message.from {
+            if !world.leases.contains_key(&self.owner()) {
+                return Err(Error::conflict(key, *seq));
+            }
+        }
         world.messages += 1;
         let id = world.messages;
         let Some(w) = world.workflows.get_mut(&message.to) else {
