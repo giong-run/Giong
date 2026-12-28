@@ -324,8 +324,10 @@ struct State {
     accept_wakers: Waiters,
     driver_waker: Option<Waker>,
     wake: bool,
-    /// The application was given a connection that has sent nothing yet.
-    opens: bool,
+    /// Connections with early data that the application was given just now.
+    /// They are `dirty`, but not among those: the driver lets the tasks that
+    /// were woken for one have a turn before it looks at it.
+    opened: Vec<usize>,
     /// When the driver has its next turn if nothing wakes it.
     comes: Option<Instant>,
     /// The `Endpoint` handle is gone: no new connections.
@@ -426,6 +428,13 @@ impl State {
                 w.wake();
             }
         }
+    }
+
+    /// The connection marked last has early data, and the application gets it
+    /// now: the driver looks at it a turn later. Until then nobody else does,
+    /// whatever marks it.
+    fn opens_early(&mut self) {
+        self.opened.extend(self.dirty.pop());
     }
 
     fn put(&mut self, slot: usize, conn: Conn) {
@@ -939,15 +948,8 @@ async fn drive((sh, sock, route): Bound<Shared>) {
         None => (None, None),
     };
     let mut alarm = giong::time::Alarm::new();
+    let mut gave_way = false;
     loop {
-        // Those woken for a connection with early data have a turn before the
-        // datagram that opens it is made, which has room for a request.
-        let opens = sh.st.borrow().opens;
-        if opens {
-            giong::yield_now().await;
-            // Also for one that was opened just now: its turn is this one.
-            sh.st.borrow_mut().opens = false;
-        }
         let now = Instant::now();
         let late = std::mem::take(&mut sh.st.borrow_mut().late);
         for mut d in late {
@@ -976,6 +978,20 @@ async fn drive((sh, sock, route): Bound<Shared>) {
         if done {
             return;
         }
+        // Those woken for a connection with early data have a turn before the
+        // datagram that opens it is made, which has room for a request. Here,
+        // where nothing that was read waits to be told; and the socket is read
+        // before those of the next have theirs.
+        let opened = sh.st.borrow().opened.len();
+        gave_way = opened > 0 && !gave_way;
+        if gave_way {
+            giong::yield_now().await;
+            let mut st = sh.st.borrow_mut();
+            let st = &mut *st;
+            // Not those opened meanwhile.
+            st.dirty.extend(st.opened.drain(..opened));
+            continue;
+        }
         let first = {
             let mut recv = pin!(sock.recv_from());
             let passed = async {
@@ -998,7 +1014,7 @@ async fn drive((sh, sock, route): Bound<Shared>) {
                     }
                 }
                 let mut st = sh.st.borrow_mut();
-                if st.wake {
+                if st.wake || !st.opened.is_empty() {
                     return Poll::Ready(Woke::Other);
                 }
                 st.driver_waker = Some(cx.waker().clone());
@@ -1248,7 +1264,7 @@ fn on(sock: Rc<UdpSocket>, at: SocketAddr, server: Option<Rc<ServerConfig>>) -> 
             driver_waker: None,
             comes: None,
             wake: false,
-            opens: false,
+            opened: Vec::new(),
             closed: false,
             broken: false,
             abandoned: false,
@@ -1394,6 +1410,15 @@ impl Shared {
         self.st.borrow_mut().give_up_all();
     }
 
+    /// A turn as the task has that sends for a full socket.
+    #[cfg(test)]
+    pub(crate) fn turn_in_line(&self) {
+        let sock = self.sock();
+        let mut st = self.st.borrow_mut();
+        st.turn(&sock, Instant::now(), false);
+        st.wake = false;
+    }
+
     /// Has the driver panic once it has read what comes next, and before it
     /// tells anybody of that.
     #[cfg(test)]
@@ -1458,7 +1483,7 @@ impl Shared {
             st.put(h, conn);
             st.mark(h);
             if early {
-                st.opens = true;
+                st.opens_early();
                 return Ok(h);
             }
             h
@@ -3297,6 +3322,42 @@ mod tests {
         let client = ClientConfig::with_root_pem(pem.as_bytes()).unwrap();
         let client = client.alpn(&[b"t"]).early_data(true);
         ([server(), server()], client)
+    }
+
+    /// The task that sends for a full socket has turns of its own. It leaves a
+    /// connection with early data that was opened just now to the driver,
+    /// which comes for it though that task had a turn.
+    #[test]
+    fn who_sends_for_a_full_socket_leaves_an_early_connection_to_the_driver() {
+        for native in [false, true] {
+            giong::block_on(async {
+                let ([first, _second], cc) = early_servers();
+                let c = endpoint(native, None).unwrap();
+                let to = first.local_addr().unwrap();
+                let conn = c.connect(to, "localhost", &cc).await.unwrap();
+                giong::time::sleep(PAUSE).await;
+                conn.close(0, b"");
+                // Never answers.
+                let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let to = silent.local_addr().unwrap();
+                let conn = c.connect_early(to, "localhost", &cc).await.unwrap();
+                let mut s = conn.open_uni().await.unwrap();
+                assert!(s.is_early());
+                s.write_all(b"early").await.unwrap();
+                s.finish().unwrap();
+                match &c.engine() {
+                    Engine::Native(sh) => sh.turn_in_line(),
+                    Engine::Quinn(sh) => sh.turn_in_line(),
+                }
+                assert_eq!(conn.stats().sent_datagrams, 0, "{}", engine(native));
+                for _ in 0..100 {
+                    giong::yield_now().await;
+                }
+                let stats = conn.stats();
+                assert!(stats.sent_datagrams > 0, "{}", engine(native));
+                assert_eq!(stats.sent_bytes, 1200 * stats.sent_datagrams);
+            });
+        }
     }
 
     /// A client writes more early data than its send buffer holds and waits

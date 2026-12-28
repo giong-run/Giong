@@ -15,4 +15,5 @@
   request over HTTP/3.
 - **giong-quic**: a waker that the application wrote itself and that panics, or something of the
   application's that panics as it is dropped with its connection, no longer ends the task that
-  drives the endpoint.
+  drives the endpoint. (Two such panics in one drop, as of two owners of bytes in one stream, still
+  end the process: Rust aborts it.)

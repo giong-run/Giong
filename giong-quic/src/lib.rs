@@ -398,7 +398,7 @@ impl Parked {
         let h = std::mem::replace(&mut self.h, PUT_AWAY);
         let ids = recv.iter().copied().chain([send]);
         self.sh.unpark(h, ids);
-        // The handshake was over long before: none is of refused early data.
+        // A server's: only a client has early data that was refused.
         let sid = |id| Sid { id, early: false };
         let conn = Connection {
             sh: self.sh.clone(),

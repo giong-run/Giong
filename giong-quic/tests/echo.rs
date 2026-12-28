@@ -860,7 +860,8 @@ fn early_server(
                 while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                     noted.borrow_mut().push(recv.is_early());
                     let Ok(mut req) = recv.read_to_end(1 << 20).await else {
-                        return;
+                        // Reset, or the connection is over.
+                        continue;
                     };
                     req.reverse();
                     let _ = send.write_all(&req).await;
@@ -1312,6 +1313,176 @@ fn who_waits_for_an_early_connection_sends_in_its_first_datagram() {
             // answer the client sends the whole again.)
             assert!(stats.sent_datagrams > 0);
             assert_eq!(stats.sent_bytes, 1200 * stats.sent_datagrams, "{stats:?}");
+        })
+        .unwrap();
+}
+
+/// A client's tickets, as many as it gets.
+#[derive(Debug, Default)]
+struct Tickets(std::sync::Mutex<Vec<rustls::client::Tls13ClientSessionValue>>);
+
+impl Tickets {
+    fn left(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
+    /// Connects to `addr`, which gives 32 at a time, until there are `n`.
+    async fn gather(&self, n: usize, client: &Endpoint, addr: SocketAddr, cfg: &ClientConfig) {
+        while self.left() < n {
+            let conn = client.connect(addr, "localhost", cfg).await.unwrap();
+            assert_eq!(echo_on(&conn, b"one").await.unwrap(), b"eno");
+            conn.close(0, b"");
+        }
+    }
+}
+
+impl rustls::client::ClientSessionStore for Tickets {
+    fn set_kx_hint(&self, _: rustls::pki_types::ServerName<'static>, _: rustls::NamedGroup) {}
+
+    fn kx_hint(&self, _: &rustls::pki_types::ServerName<'_>) -> Option<rustls::NamedGroup> {
+        None
+    }
+
+    fn set_tls12_session(
+        &self,
+        _: rustls::pki_types::ServerName<'static>,
+        _: rustls::client::Tls12ClientSessionValue,
+    ) {
+    }
+
+    fn tls12_session(
+        &self,
+        _: &rustls::pki_types::ServerName<'_>,
+    ) -> Option<rustls::client::Tls12ClientSessionValue> {
+        None
+    }
+
+    fn remove_tls12_session(&self, _: &rustls::pki_types::ServerName<'static>) {}
+
+    fn insert_tls13_ticket(
+        &self,
+        _: rustls::pki_types::ServerName<'static>,
+        ticket: rustls::client::Tls13ClientSessionValue,
+    ) {
+        self.0.lock().unwrap().push(ticket);
+    }
+
+    fn take_tls13_ticket(
+        &self,
+        _: &rustls::pki_types::ServerName<'static>,
+    ) -> Option<rustls::client::Tls13ClientSessionValue> {
+        self.0.lock().unwrap().pop()
+    }
+}
+
+/// A server that takes early data and gives 32 tickets for a connection, one
+/// that gives none and to which those mean nothing, and a client for both.
+fn servers_and_tickets() -> ([SocketAddr; 2], Endpoint, ClientConfig, Arc<Tickets>) {
+    let (mut tls, ca) = server_tls();
+    tls.send_tls13_tickets = 32;
+    let mut other = tls.clone();
+    other.session_storage = rustls::server::ServerSessionMemoryCache::new(256);
+    other.send_tls13_tickets = 0;
+    let servers = [early_server(tls, true).0, early_server(other, true).0];
+    let tickets = Arc::new(Tickets::default());
+    let mut tls = client_tls(ca);
+    tls.resumption = rustls::client::Resumption::store(tickets.clone());
+    let cfg = ClientConfig::new(tls).unwrap().early_data(true);
+    let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    (servers, client, cfg, tickets)
+}
+
+/// As above for each of several, though one is opened as those woken for
+/// another have their turn.
+#[test]
+fn who_waits_for_an_early_connection_beside_another_sends_in_its_first_datagram() {
+    giong::Builder::new()
+        .block_on(async {
+            let ([addr, _], client, cfg, tickets) = servers_and_tickets();
+            tickets.gather(8, &client, addr, &cfg).await;
+            let client = Rc::new(client);
+
+            // Never answers.
+            let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let to = silent.local_addr().unwrap();
+            let mut waiting = Vec::new();
+            for after in [0, 1, 1, 2, 2, 3] {
+                let (opened, waits) = giong::sync::oneshot::channel();
+                waiting.push(giong::spawn(async move {
+                    let conn: giong_quic::Connection = waits.await.unwrap();
+                    let (mut send, recv) = conn.open_bi().await.unwrap();
+                    assert!(recv.is_early());
+                    send.write_all(b"early").await.unwrap();
+                    send.finish().unwrap();
+                    for _ in 0..100 {
+                        giong::yield_now().await;
+                    }
+                    conn.stats()
+                }));
+                let (client, cfg) = (client.clone(), cfg.clone());
+                drop(giong::spawn(async move {
+                    for _ in 0..after {
+                        giong::yield_now().await;
+                    }
+                    let conn = client.connect_early(to, "localhost", &cfg).await;
+                    assert!(opened.send(conn.unwrap()).is_ok());
+                }));
+            }
+            for (i, sends) in waiting.into_iter().enumerate() {
+                let stats = sends.await.unwrap();
+                assert!(stats.sent_datagrams > 0, "{i}");
+                assert_eq!(
+                    stats.sent_bytes,
+                    1200 * stats.sent_datagrams,
+                    "{i}: {stats:?}"
+                );
+            }
+        })
+        .unwrap();
+}
+
+/// The server refuses the early data of one connection while others are
+/// opened beside it. A stream opened as soon as that is known is no stream of
+/// the refused early data: the server gets what is sent on it, and it ends.
+#[test]
+fn a_stream_opened_as_the_early_data_is_refused_works() {
+    giong::Builder::new()
+        .block_on(async {
+            let ([first, second], client, cfg, tickets) = servers_and_tickets();
+            let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let to = silent.local_addr().unwrap();
+
+            for round in 0..20 {
+                tickets.gather(91, &client, first, &cfg).await;
+                let conn = client.connect_early(second, "localhost", &cfg).await;
+                let conn = conn.unwrap();
+                let mut handshake = std::pin::pin!(conn.handshake());
+                let mut beside = Vec::new();
+                loop {
+                    let known = std::future::poll_fn(|cx| {
+                        std::task::Poll::Ready(std::future::Future::poll(handshake.as_mut(), cx))
+                    });
+                    if let std::task::Poll::Ready(taken) = known.await {
+                        assert!(!taken.unwrap(), "{round}: the early data was taken");
+                        break;
+                    }
+                    // Fewer than the 100 streams that it may open.
+                    assert!(beside.len() < 90, "{round}: the answer is not read");
+                    let other = client.connect_early(to, "localhost", &cfg).await;
+                    beside.push(other.unwrap());
+                    giong::yield_now().await;
+                    drop(conn.open_bi().await.unwrap());
+                }
+                let long = Duration::from_secs(5);
+                let echo = giong::time::timeout(long, echo_on(&conn, b"two")).await;
+                let echo = echo.unwrap_or_else(|_| panic!("{round}: no answer"));
+                assert_eq!(echo.unwrap(), b"owt", "{round}");
+                let flushed = giong::time::timeout(long, conn.flushed()).await;
+                assert!(
+                    flushed.is_ok(),
+                    "{round}: a stream that nobody has is not over"
+                );
+            }
         })
         .unwrap();
 }
