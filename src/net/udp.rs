@@ -15,6 +15,8 @@ use std::task::{Context, Poll};
 use crate::sys::socket::{Domain, Protocol, SockAddr, Socket, Type};
 
 use super::addr::{resolved, ToSocketAddrs};
+#[cfg(feature = "unstable-udp-offload")]
+use super::heard::Heard;
 use super::sendq::{self, Sent};
 use super::{
     close_socket, inet_addr, no_addresses, os_err, share, unexpected, wait_for_pool, MultiSlot,
@@ -537,6 +539,10 @@ pub struct UdpSocket {
     /// `recv_from`.
     #[cfg(feature = "unstable-udp-offload")]
     control: std::cell::Cell<bool>,
+    /// The grants it was bound under let it listen at its address (see
+    /// [`Heard`]).
+    #[cfg(all(feature = "unstable-udp-offload", feature = "unstable-grants"))]
+    listens: bool,
     /// The socket's hold on its port, for one that [`bind`](Self::bind)
     /// made on a port of the caller's choice (see `share`).
     held: Option<share::Held>,
@@ -605,9 +611,15 @@ impl UdpSocket {
             // Port 0 is a socket that only sends: its datagrams are checked.
             #[cfg(feature = "unstable-grants")]
             if addr.port() != 0 {
-                crate::grant::check(&crate::grant::Effect::Listen(addr))?;
+                crate::grant::check(crate::grant::Effect::listen(addr))?;
             }
             match Self::bind_addr(addr) {
+                #[cfg(all(feature = "unstable-udp-offload", feature = "unstable-grants"))]
+                Ok(mut socket) => {
+                    socket.listens = addr.port() != 0 || crate::grant::may_listen(addr);
+                    return Ok(socket);
+                }
+                #[cfg(not(all(feature = "unstable-udp-offload", feature = "unstable-grants")))]
                 Ok(socket) => return Ok(socket),
                 Err(e) => last_err = Some(e),
             }
@@ -702,6 +714,8 @@ impl UdpSocket {
             receivers: super::seats::Seats::of_a_socket(),
             #[cfg(feature = "unstable-udp-offload")]
             control: std::cell::Cell::new(false),
+            #[cfg(all(feature = "unstable-udp-offload", feature = "unstable-grants"))]
+            listens: false,
             held: None,
             #[cfg(windows)]
             spread: None,
@@ -779,6 +793,19 @@ impl UdpSocket {
     /// Cancel safe, like [`recv_from`](Self::recv_from).
     pub async fn recv(&self) -> io::Result<Datagram> {
         Ok(self.recv_from().await?.0)
+    }
+
+    /// [`recv_from`](Self::recv_from), with where the datagram came from as
+    /// what [`SendOptions::answers`] takes. As cancel safe.
+    #[cfg(feature = "unstable-udp-offload")]
+    #[doc(hidden)]
+    pub async fn recv_heard(&self) -> io::Result<(Datagram, Heard)> {
+        #[cfg(feature = "unstable-grants")]
+        let asked = self.listens;
+        #[cfg(not(feature = "unstable-grants"))]
+        let asked = false;
+        let (datagram, from) = self.recv_from().await?;
+        Ok((datagram, Heard::new(from, asked)))
     }
 
     fn poll_recv_from(&self, cx: &mut Context<'_>) -> Poll<io::Result<(Datagram, SocketAddr)>> {
@@ -1495,8 +1522,10 @@ impl UdpSocket {
         options: &SendOptions,
     ) -> (io::Result<usize>, B) {
         #[cfg(feature = "unstable-grants")]
-        if let Err(e) = crate::grant::check_connect(addr) {
-            return (Err(e), buf);
+        if options.answers != Some(addr) {
+            if let Err(e) = crate::grant::check_connect(addr) {
+                return (Err(e), buf);
+            }
         }
         let (segment_size, ecn) = (options.segment_size, options.ecn);
         #[cfg(target_os = "macos")]
@@ -1914,6 +1943,9 @@ pub struct SendOptions {
     segment_size: usize,
     ecn: u8,
     source: Option<IpAddr>,
+    /// Where a send is an answer (see [`Heard`]).
+    #[cfg(feature = "unstable-grants")]
+    answers: Option<SocketAddr>,
 }
 
 #[cfg(feature = "unstable-udp-offload")]
@@ -1947,6 +1979,19 @@ impl SendOptions {
     /// `EINVAL` if the machine does not have the address.
     pub fn source(mut self, ip: IpAddr) -> Self {
         self.source = Some(ip);
+        self
+    }
+
+    /// A send to the address of `to` is an answer, if a datagram came from
+    /// there: see [`Heard`].
+    #[doc(hidden)]
+    pub fn answers(self, _to: Heard) -> Self {
+        #[cfg(feature = "unstable-grants")]
+        return Self {
+            answers: _to.asked.then_some(_to.addr()),
+            ..self
+        };
+        #[cfg(not(feature = "unstable-grants"))]
         self
     }
 }

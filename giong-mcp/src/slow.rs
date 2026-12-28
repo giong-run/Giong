@@ -13,7 +13,8 @@ use giong::observe::{self, Breakdown, PollProfile, RequestRecord, RouteStats};
 use giong_json::{json, Map, Value};
 
 use crate::tools::{
-    ask_all, check_args, http_connection, int_arg, location, ms, ours, round, snapshots, State,
+    ask_all, check_args, http_connection, int_arg, location, may_switch_on, ms, ours, round,
+    snapshots, State,
 };
 
 /// Tail requests needed for a verdict of high confidence.
@@ -80,6 +81,7 @@ pub(crate) async fn slow_requests(state: &State, args: &Map) -> Result<Value, St
         Some(Value::String(s)) if !s.is_empty() && s.len() <= 512 => Some(s.clone()),
         Some(v) => return Err(format!("route must be a non-empty string, not {v}")),
     };
+    may_switch_on("request tracing")?;
     if state.tracing.get() {
         return Err("slow_requests is already running; ask again when it is done".into());
     }

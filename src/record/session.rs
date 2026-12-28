@@ -108,9 +108,9 @@ pub(crate) enum Plan {
     Replay(Arc<Recording>),
 }
 
-/// The file worker `index` records to under `dir`.
-pub(crate) fn file_of(dir: &Path, index: usize) -> PathBuf {
-    dir.join(format!("worker-{index}.giongrec"))
+/// The file worker `index` records to, in the recording's directory.
+fn file_name(index: usize) -> String {
+    format!("worker-{index}.giongrec")
 }
 
 fn record_failed(what: impl fmt::Display, err: &io::Error) -> io::Error {
@@ -142,13 +142,33 @@ struct Recorder {
     cut: bool,
 }
 
+/// Creates `dir` and, in it, the file `name`.
+fn create(dir: &Path, name: &str) -> io::Result<File> {
+    // Of a runtime started on a lane thread by work under a grant: made
+    // beneath the granted directory, through no link.
+    #[cfg(all(unix, feature = "unstable-grants"))]
+    if let Some(made) = crate::grant::create_dirs(dir, "create")? {
+        let given = dir.join(name);
+        return crate::fs::create_in(&made, name.as_ref(), &given, "create");
+    }
+    #[cfg(all(windows, feature = "unstable-grants"))]
+    let dir = &*crate::grant::by_path(dir, "create")?;
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(name);
+    #[cfg(all(windows, feature = "unstable-grants"))]
+    crate::grant::by_path(&path, "create")?;
+    File::create(path)
+}
+
 /// Starts recording this worker into `dir`. Call before any task runs.
 pub(crate) fn begin_record(dir: &Path, header: Header) -> io::Result<()> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| record_failed(format_args!("cannot create {}", dir.display()), &e))?;
-    let path = file_of(dir, header.worker);
-    let mut file = File::create(&path)
-        .map_err(|e| record_failed(format_args!("cannot create {}", path.display()), &e))?;
+    let name = file_name(header.worker);
+    let path = dir.join(&name);
+    let mut file = create(dir, &name).map_err(|e| match crate::error::code(&e) {
+        // A refusal by a grant.
+        Some(_) => e,
+        None => record_failed(format_args!("cannot create {}", path.display()), &e),
+    })?;
     let mut buf = Vec::with_capacity(CHUNK * 2);
     header.encode(&mut buf);
     let (tx, rx) = sync_channel::<Vec<u8>>(BACKLOG);

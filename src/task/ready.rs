@@ -5,8 +5,9 @@
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Wake, Waker};
+use std::task::{RawWaker, RawWakerVTable, Waker};
 
+use crate::companion::{kept_waker, wakes_same};
 use crate::runtime::lock;
 
 #[derive(Default)]
@@ -26,8 +27,8 @@ impl Ready {
     pub(crate) fn set_parent(&self, waker: &Waker) {
         let mut inner = lock(&self.inner);
         let old = match &inner.parent {
-            Some(w) if w.will_wake(waker) => return,
-            _ => inner.parent.replace(waker.clone()),
+            Some(w) if wakes_same(w, waker) => return,
+            _ => inner.parent.replace(kept_waker(waker)),
         };
         // Outside the lock: the last waker of a task may take what the task
         // owned with it, and that may wake a member.
@@ -84,7 +85,7 @@ impl MemberWaker {
             queued: AtomicBool::new(true),
         });
         ready.push(id);
-        let waker = Waker::from(state.clone());
+        let waker = state.clone().into_waker();
         (state, waker)
     }
 
@@ -96,8 +97,14 @@ impl MemberWaker {
             ready: ready.clone(),
             queued: AtomicBool::new(false),
         });
-        let waker = Waker::from(state.clone());
+        let waker = state.clone().into_waker();
         (state, waker)
+    }
+
+    fn into_waker(self: Arc<Self>) -> Waker {
+        // SAFETY: the pointer owns a count of an `Arc<MemberWaker>`, which
+        // is `Send` and `Sync`, and `MEMBER_WAKER` treats it as such.
+        unsafe { Waker::from_raw(RawWaker::new(Arc::into_raw(self).cast(), &MEMBER_WAKER)) }
     }
 
     /// Called right before the member is polled.
@@ -113,12 +120,26 @@ impl MemberWaker {
     }
 }
 
-impl Wake for MemberWaker {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
+/// The waker of a member: its pointer owns a count of an `Arc<MemberWaker>`.
+/// Written out rather than made by `Waker::from`, so that it has one
+/// address, by which `giong::grant` knows a waker of giong's own.
+pub(crate) static MEMBER_WAKER: RawWakerVTable = RawWakerVTable::new(
+    |p| {
+        // SAFETY: the pointer is of an `Arc<MemberWaker>` this waker holds a
+        // count of (as in the three below).
+        unsafe { Arc::increment_strong_count(p.cast::<MemberWaker>()) };
+        RawWaker::new(p, &MEMBER_WAKER)
+    },
+    // SAFETY: as above; `wake` gives the count back.
+    |p| unsafe { Arc::from_raw(p.cast::<MemberWaker>()) }.wake(),
+    // SAFETY: as above; the waker keeps its count.
+    |p| unsafe { &*p.cast::<MemberWaker>() }.wake(),
+    // SAFETY: as above; the waker's count, given back once.
+    |p| drop(unsafe { Arc::from_raw(p.cast::<MemberWaker>()) }),
+);
 
-    fn wake_by_ref(self: &Arc<Self>) {
+impl MemberWaker {
+    fn wake(&self) {
         if !self.queued.swap(true, Ordering::AcqRel) {
             self.ready.push(self.id);
         }

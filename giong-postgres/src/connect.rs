@@ -268,11 +268,13 @@ pub(crate) struct Startup {
 }
 
 fn connect_error(config: &Config, message: impl std::fmt::Display, e: io::Error) -> Error {
-    Error::io(
-        ErrorKind::Connect,
-        format!("cannot connect to {}: {message}", config.target()),
-        e,
-    )
+    let target = config.target();
+    // A capability grant that refused it says what to do.
+    let message = match giong::grant::is_refusal(&e) {
+        true => format!("cannot connect to {target}"),
+        false => format!("cannot connect to {target}: {message}"),
+    };
+    Error::io(ErrorKind::Connect, message, e)
 }
 
 /// Opens the socket and, when the configuration asks for it, starts TLS.
@@ -834,11 +836,47 @@ impl From<Error> for Attempt {
 
 /// The error when no host fits: every host and why it was not used. Of the
 /// kind of the hosts' errors when they all have the same one (all refused
-/// the password, say), [`ErrorKind::Connect`] otherwise.
+/// the password, say), [`ErrorKind::Connect`] otherwise. Where capability
+/// grants refused every one, it is a refusal too: trying again changes nothing.
 fn no_host(
     attrs: TargetSessionAttrs,
     failures: Vec<(String, Result<&'static str, Error>)>,
 ) -> Error {
+    let what = match attrs {
+        TargetSessionAttrs::Any => String::from("no host could be connected to"),
+        other => format!(
+            "no host is a server for target_session_attrs={}",
+            other.name()
+        ),
+    };
+    let refused = |(_, f): &(String, Result<_, Error>)| {
+        let e = f.as_ref().err();
+        e.is_some_and(|e| giong::grant::is_refusal(e))
+    };
+    // All were: the last one has its own words, so that it stays the cause.
+    let last = match failures.last() {
+        Some((host, Err(last))) if failures.iter().all(refused) => Some((host, last)),
+        _ => None,
+    };
+    let shown = last.map(|(_, e)| e.giong_code());
+    let reasons: Vec<String> = failures
+        .iter()
+        .map(|failure| match failure {
+            (host, Ok(why)) => format!("{host}: {why}"),
+            // With its code, if that is not the one of the error returned.
+            (host, Err(e)) if refused(failure) && shown != Some(e.giong_code()) => {
+                format!("{host}: {}: {}", e.giong_code(), e.what())
+            }
+            (host, Err(e)) => format!("{host}: {}", e.what()),
+        })
+        .collect();
+    if let Some((host, last)) = last {
+        let others: String = reasons[..reasons.len() - 1]
+            .iter()
+            .map(|r| format!("{r}; "))
+            .collect();
+        return last.context(&format!("{what}: {others}{host}"));
+    }
     let mut kinds = failures.iter().map(|(_, f)| match f {
         Ok(_) => ErrorKind::Connect,
         Err(e) => e.kind(),
@@ -848,20 +886,6 @@ fn no_host(
         first
     } else {
         ErrorKind::Connect
-    };
-    let reasons: Vec<String> = failures
-        .iter()
-        .map(|(host, f)| match f {
-            Ok(why) => format!("{host}: {why}"),
-            Err(e) => format!("{host}: {}", e.what()),
-        })
-        .collect();
-    let what = match attrs {
-        TargetSessionAttrs::Any => String::from("no host could be connected to"),
-        other => format!(
-            "no host is a server for target_session_attrs={}",
-            other.name()
-        ),
     };
     Error::new(
         kind,

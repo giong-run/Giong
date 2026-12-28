@@ -1222,6 +1222,27 @@ mod tests {
         assert!(opened());
     }
 
+    /// A server may start under a capability grant, which has no rule for
+    /// these files: it goes by the same ones there.
+    #[cfg(all(target_os = "linux", feature = "unstable-grants"))]
+    #[test]
+    fn a_grant_leaves_a_server_its_files() {
+        let open = || {
+            let own = Path::new("/proc/self/cgroup");
+            let limits = Limits::open(Path::new("/sys/fs/cgroup"), own);
+            let levels = limits.levels().iter().enumerate().map(|(at, level)| {
+                let usage = Usage::open(&limits, at).map(|files| files.stat.is_some());
+                (level.dir.clone(), level.limits.len(), usage)
+            });
+            (levels.collect::<Vec<_>>(), machine_total())
+        };
+        let outside = open();
+        assert!(outside.1.is_some());
+        let grant = giong::grant::Grant::builder("nothing").build().unwrap();
+        let inside = giong::block_on(grant.scope(|| async { open() }));
+        assert_eq!(inside, outside);
+    }
+
     /// Requests on connections that stay open bring no accept: a worker that
     /// refuses one, or holds many of their bytes, has the limit read again
     /// itself.

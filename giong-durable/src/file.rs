@@ -171,6 +171,11 @@ impl FileJournal {
     ///
     /// Not async: it reads the whole log, in pieces, and holds the worker
     /// until it is done, so call it before the worker has other tasks.
+    ///
+    /// Under a capability grant (giong's `unstable-grants`), whoever uses the
+    /// journal later: it writes for all of them under the grants it was
+    /// opened under, which need a rule to write in the file's directory.
+    /// Without one this fails with [`Code::GrantDenied`](crate::Code).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         Self::open_with(path.as_ref(), Limits::default())
     }

@@ -1309,3 +1309,76 @@ fn cancelled_commands_leave_the_cluster_usable() {
         assert_eq!(cluster.primaries(), 3);
     });
 }
+
+/// Like a pool, a cluster stands for the grants of the code that connected
+/// to it: the connections to its other nodes are opened under those, for a
+/// task under a grant that allows nothing too, and not told apart by who
+/// needed one first.
+#[cfg(feature = "unstable-grants")]
+#[test]
+fn nodes_are_reached_under_the_grants_of_the_cluster() {
+    use giong::grant::Grant;
+
+    run(3, 0, |tc| async move {
+        let cluster = Cluster::connect(&[tc.seed()]).await.unwrap();
+        let nothing = Grant::builder("nothing").build().unwrap();
+        let inside = nothing.scope(|| async {
+            for i in 0..16 {
+                cluster.set(&format!("{}:{i}", key("grant")), "ok").await?;
+            }
+            let own = cluster.client_for(&key("grant")).await?;
+            own.query::<String>(&cmd("PING")).await?;
+            Ok::<_, std::io::Error>(())
+        });
+        inside.await.unwrap();
+    });
+}
+
+/// What a grant refuses is not asked again and again: the error comes at
+/// once, and the journal keeps room for others. A command without a key goes
+/// to a node that the grant allows.
+#[cfg(feature = "unstable-grants")]
+#[test]
+fn a_node_that_the_grant_refuses_is_tried_once() {
+    use giong::grant::{recent_decisions, Grant, Verdict};
+
+    run(3, 0, |tc| async move {
+        let port = tc.nodes[0].port;
+        let any = connect(port).await;
+        let mut theirs = key("theirs");
+        while tc.owner(slot_of(&any, &theirs).await).await == port {
+            theirs = key("theirs");
+        }
+        let grant = Grant::builder("one node").connect(&format!("127.0.0.1:{port}"));
+        let grant = grant.build().unwrap();
+        let inside = grant.scope(|| async {
+            let cluster = Cluster::connect(&[tc.seed()]).await?;
+            let refusals = || {
+                let mut all = recent_decisions();
+                all.retain(|d| d.grant == "one node" && d.verdict == Verdict::Refused);
+                all.len()
+            };
+            let get = Pipeline::new()
+                .add(cmd("GET").arg(&theirs))
+                .add(cmd("GET").arg(&theirs));
+            for way in 0..3 {
+                let before = refusals();
+                let e = match way {
+                    0 => cluster.set(&theirs, 1).await.unwrap_err(),
+                    1 => cluster.pipeline::<Value>(&get).await.unwrap_err(),
+                    _ => cluster.client_for(&theirs).await.unwrap_err(),
+                };
+                assert!(giong::grant::is_refusal(&e), "{e}");
+                // The map may be read again too, from up to two others.
+                assert!(refusals() - before <= 3, "way {way}");
+            }
+            for _ in 0..6 {
+                cluster.query::<String>(&cmd("PING")).await?;
+                let pings = Pipeline::new().add(cmd("PING")).add(cmd("PING"));
+                cluster.pipeline::<Value>(&pings).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        inside.await.unwrap();
+    });
+}

@@ -20,7 +20,7 @@ struct Inner {
     kind: ErrorKind,
     message: String,
     status: Option<u16>,
-    source: Option<io::Error>,
+    source: Option<Arc<io::Error>>,
     /// What to do about it, shown after the source.
     advice: Option<String>,
 }
@@ -101,7 +101,7 @@ impl Error {
             kind,
             message: message.into(),
             status: None,
-            source: Some(source),
+            source: Some(Arc::new(source)),
             advice: None,
         }))
     }
@@ -144,22 +144,25 @@ impl Error {
 
     /// The same error with `advice` after its message and source.
     pub(crate) fn advise(self, advice: impl Into<String>) -> Self {
-        // A shared (cloned) error keeps its source's kind and text only:
-        // the original's `source()` chain and `raw_os_error()` are lost.
-        let inner = Arc::try_unwrap(self.0).unwrap_or_else(|shared| Inner {
+        self.change(|e| e.advice = Some(advice.into()))
+    }
+
+    /// The same error, of a request that the answer of `by`, a URL, sent there.
+    pub(crate) fn redirected(self, by: &str) -> Self {
+        self.change(|e| e.message.push_str(&format!(" (redirected there by {by})")))
+    }
+
+    /// The same error but for `change`, which others that hold it do not see.
+    fn change(self, change: impl FnOnce(&mut Inner)) -> Self {
+        let mut inner = Arc::try_unwrap(self.0).unwrap_or_else(|shared| Inner {
             kind: shared.kind,
             message: shared.message.clone(),
             status: shared.status,
-            source: shared
-                .source
-                .as_ref()
-                .map(|s| io::Error::new(s.kind(), s.to_string())),
-            advice: None,
+            source: shared.source.clone(),
+            advice: shared.advice.clone(),
         });
-        Self(Arc::new(Inner {
-            advice: Some(advice.into()),
-            ..inner
-        }))
+        change(&mut inner);
+        Self(Arc::new(inner))
     }
 
     /// What kind of error this is.
@@ -167,9 +170,11 @@ impl Error {
         self.0.kind
     }
 
-    /// The giong error code, shown at the start of the message.
+    /// The giong error code, shown at the start of the message: the one of
+    /// its [`kind`](Self::kind), or [`Code::GrantDenied`] or
+    /// [`Code::SecretDenied`] where a capability grant refused.
     pub fn giong_code(&self) -> Code {
-        self.0.kind.giong_code()
+        giong::companion::refusal_code(self).unwrap_or_else(|| self.0.kind.giong_code())
     }
 
     /// The response's status, for [`ErrorKind::Status`]; the proxy's, for
@@ -182,6 +187,9 @@ impl Error {
     /// connections and connections closed early. Whether it is safe to
     /// repeat (a `POST` may have been processed) is for the caller to say.
     pub fn is_transient(&self) -> bool {
+        if giong::grant::is_refusal(self) {
+            return false;
+        }
         matches!(
             self.0.kind,
             ErrorKind::Connect | ErrorKind::Timeout | ErrorKind::Closed
@@ -197,7 +205,7 @@ impl fmt::Display for Error {
         let code = self.giong_code();
         let mut what = self.0.message.clone();
         if let Some(source) = &self.0.source {
-            what = format!("{what}: {source}");
+            what = format!("{what}: {}", giong::companion::cause(code, source));
         }
         if let Some(advice) = &self.0.advice {
             what = format!("{what}; {advice}");
@@ -218,7 +226,7 @@ impl fmt::Debug for Error {
 
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.0.source.as_ref().map(|e| e as _)
+        self.0.source.as_deref().map(|e| e as _)
     }
 }
 
@@ -278,6 +286,19 @@ mod tests {
             assert_eq!(e.kind(), ErrorKind::Closed);
             assert_eq!(io::Error::from(e).kind(), io::ErrorKind::ConnectionReset);
         }
+    }
+
+    /// Also of an error that others hold too: `giong::grant::is_refusal` looks
+    /// there, and whoever wants the system's own number.
+    #[test]
+    fn advice_keeps_the_source_itself() {
+        let source = io::Error::from_raw_os_error(5);
+        let e = Error::io(ErrorKind::Closed, "POST http://x/: reading failed", source);
+        let _held = e.clone();
+        let e = e.advise("retry if that is safe");
+        let source = std::error::Error::source(&e).unwrap();
+        let source = source.downcast_ref::<io::Error>().unwrap();
+        assert_eq!(source.raw_os_error(), Some(5));
     }
 
     #[test]

@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use giong::companion::MadeUnder;
 use giong::error::Code;
 use giong::metrics::Registry;
 use giong_http::Version;
@@ -117,6 +118,7 @@ impl Otlp {
                 batch: 512,
                 delay: Duration::from_secs(5),
                 timeout: Duration::from_secs(10),
+                grants: MadeUnder::new(),
             }),
         }
     }
@@ -255,6 +257,7 @@ impl Otlp {
                 batch,
                 delay: Duration::from_millis(number("OTEL_BSP_SCHEDULE_DELAY", 5000)),
                 timeout: Duration::from_millis(timeout),
+                grants: MadeUnder::new(),
             }),
         })
     }

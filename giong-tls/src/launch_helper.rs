@@ -49,6 +49,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
+use giong::grant::{check, Effect};
+
 pub(crate) const ENV: &str = "GIONG_GATEWAY_LAUNCH_HELPER";
 
 /// How long the helper waits for its engines to exit after `SIGTERM`, when
@@ -77,6 +79,20 @@ pub struct Spec {
     /// answer in the engine's place. (The gateway looks too, but a sandbox
     /// whose rules name the ports it may bind refuses its look.)
     pub listens_on: Option<std::net::SocketAddr>,
+}
+
+impl Spec {
+    /// The command that starts it, in the helper: whose environment and
+    /// directory are this process's when the helper was started.
+    fn command(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(&self.program);
+        command
+            .args(&self.args)
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
+            .env_remove(ENV)
+            .stdin(std::process::Stdio::null());
+        command
+    }
 }
 
 /// Why an engine could not start, in an `F` answer.
@@ -120,8 +136,12 @@ struct Engine {
 impl Engine {
     /// Has the task of `cx` woken at the helper's next word about it.
     fn wake_me(&mut self, cx: &std::task::Context<'_>) {
-        if !self.waiting.iter().any(|w| w.will_wake(cx.waker())) {
-            self.waiting.push(cx.waker().clone());
+        if !self
+            .waiting
+            .iter()
+            .any(|w| giong::companion::wakes_same(w, cx.waker()))
+        {
+            self.waiting.push(giong::companion::kept_waker(cx.waker()));
         }
     }
 
@@ -142,6 +162,18 @@ impl Engine {
 impl Helper {
     /// Starts the helper for `engines`, which it starts by their index.
     pub fn start(engines: &[Spec]) -> io::Result<Arc<Helper>> {
+        // The helper starts them, and looks at their ports, outside the
+        // capability grants in force here: so what it is to do for work under
+        // a grant is what the grant lets that work do. An engine with
+        // variables of its own is for a gateway that is built outside.
+        if giong::companion::active() {
+            for spec in engines {
+                check(Effect::run(&spec.command()))?;
+                if let Some(at) = spec.listens_on {
+                    check(Effect::listen(at))?;
+                }
+            }
+        }
         // The helper is this program with `HOOK` run before `main`: keep it
         // linked in wherever the helper can be started.
         std::hint::black_box(&HOOK);
@@ -584,13 +616,7 @@ fn serve(mut socket: UnixStream) {
                     answer_failed(&out, i, PORT_IN_USE, &why);
                     continue;
                 }
-                let spawned = std::process::Command::new(&spec.program)
-                    .args(&spec.args)
-                    .envs(spec.env.iter().map(|(k, v)| (k, v)))
-                    .env_remove(ENV)
-                    .stdin(std::process::Stdio::null())
-                    .spawn();
-                match spawned {
+                match spec.command().spawn() {
                     Ok(child) => {
                         let pid = child.id();
                         lock(&running)[i] = Some(Run { pid, killed: false });
@@ -983,6 +1009,62 @@ mod tests {
             assert!(e.to_string().contains("no such engine"), "{e}");
         });
     }
+
+    /// The helper runs what it is given outside the grant of the work that
+    /// starts it, and looks at its port there.
+    #[cfg(feature = "unstable-grants")]
+    #[test]
+    fn a_program_or_a_port_the_grant_does_not_allow_gets_no_helper() {
+        use giong::error::{code, Code};
+        use giong::grant::Grant;
+        // A free port, of which the grant has one and not the next.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port();
+        let engine = |program: &str, env: Option<(&str, &str)>, port: Option<u16>| Spec {
+            program: program.into(),
+            args: Vec::new(),
+            env: env
+                .map(|(name, value)| (name.into(), value.into()))
+                .into_iter()
+                .collect(),
+            listens_on: port.map(|port| ([127, 0, 0, 1], port).into()),
+        };
+        let own = std::env::current_exe().unwrap();
+        let program = own.to_str().unwrap();
+        let grant = Grant::builder("one engine")
+            .run(program)
+            .listen(&format!("127.0.0.1:{port}"))
+            .build()
+            .unwrap();
+        let path = std::env::var("PATH").unwrap();
+        let elsewhere = format!("/tmp/planted:{path}");
+        let allowed = [
+            engine(program, None, Some(port)),
+            engine(program, Some(("PATH", &path)), None),
+        ];
+        let refused = [
+            engine("/bin/sh", None, None),
+            // A name, which the helper would look up in its `PATH`.
+            engine("sh", None, None),
+            // The allowed program with an environment of its own.
+            engine(program, Some(("PATH", &elsewhere)), None),
+            engine(program, Some(("ENGINE_HOME", "/srv")), None),
+            engine(program, None, Some(port ^ 1)),
+        ];
+        let work = async {
+            Helper::start(&allowed)?;
+            for spec in refused {
+                let started = Helper::start(&[allowed[0].clone(), spec.clone()]).err();
+                let e = started.unwrap_or_else(|| panic!("a helper for {spec:?}"));
+                assert_eq!(code(&e), Some(Code::GrantDenied), "{spec:?}: {e}");
+            }
+            Ok::<_, io::Error>(())
+        };
+        giong::block_on(grant.scope(|| work)).unwrap();
+    }
+
     /// The test in the helper's place, on the other end of the pair.
     #[test]
     fn a_start_given_up_kills_what_it_starts_and_its_answers_are_not_the_next_starts() {

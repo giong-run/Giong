@@ -140,9 +140,6 @@ pub struct Config {
     pub(crate) statement_timeout: Duration,
     pub(crate) max_result_size: usize,
     pub(crate) statement_cache: usize,
-    /// The name to check the server's certificate against, when the host is
-    /// an address the connection was resolved to (a cancel request).
-    pub(crate) tls_name: Option<String>,
 }
 
 impl Default for Config {
@@ -193,7 +190,6 @@ impl Config {
             statement_timeout: Duration::from_secs(30),
             max_result_size: 64 << 20,
             statement_cache: 64,
-            tls_name: None,
         }
     }
 
@@ -776,7 +772,7 @@ fn parse(url: &str) -> Result<Config, Error> {
                 config = config.host(&value);
             }
             "server-public-key-path" => {
-                let pem = std::fs::read(&value).map_err(|e| {
+                let pem = giong::companion::read_granted(value.as_ref()).map_err(|e| {
                     Error::io(
                         ErrorKind::Config,
                         format!("cannot read server-public-key-path {value:?}"),
@@ -813,7 +809,7 @@ fn parse(url: &str) -> Result<Config, Error> {
                  check the certificate against the machine's authorities and the host name"
             )));
         };
-        let pem = std::fs::read(path)
+        let pem = giong::companion::read_granted(path.as_ref())
             .map_err(|e| Error::io(ErrorKind::Config, format!("cannot read ssl-ca {path:?}"), e))?;
         Tls::verify_ca(&pem)
     };
@@ -829,7 +825,7 @@ fn parse(url: &str) -> Result<Config, Error> {
                 },
             )?)),
             Some(path) => {
-                let pem = std::fs::read(path).map_err(|e| {
+                let pem = giong::companion::read_granted(path.as_ref()).map_err(|e| {
                     Error::io(ErrorKind::Config, format!("cannot read ssl-ca {path:?}"), e)
                 })?;
                 let connector = TlsConnector::with_root_pem(&pem).map_err(|e| {
@@ -1139,5 +1135,64 @@ mod tests {
         assert_eq!(c.password.as_deref(), Some("s3cr/et"));
         assert_eq!(c.target(), "db:3306");
         assert_eq!(c.database.as_deref(), Some("x@y"));
+    }
+
+    /// A file a URL names is read under the grant of the code that parses
+    /// it: also when the name is a link out of a granted directory.
+    #[cfg(all(feature = "unstable-grants", unix))]
+    #[test]
+    fn a_file_in_a_url_needs_a_grant() {
+        use giong::error::Code;
+        use giong::grant::{Access, Grant};
+        let base = std::env::temp_dir().join(format!("giong-mysql-url-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("in")).unwrap();
+        let base = std::fs::canonicalize(base).unwrap();
+        let (dir, other) = (base.join("in"), base.join("other.pem"));
+        std::fs::write(&other, "not a certificate").unwrap();
+        std::fs::write(dir.join("in.pem"), "not a certificate").unwrap();
+        std::os::unix::fs::symlink(&other, dir.join("link.pem")).unwrap();
+        let code = |url: String| {
+            let e = Config::from_url(&url).unwrap_err();
+            let mut source = std::error::Error::source(&e);
+            while let Some(s) = source {
+                if let Some(io) = s.downcast_ref::<std::io::Error>() {
+                    return giong::error::code(io);
+                }
+                source = s.source();
+            }
+            None
+        };
+        // The first is read (and holds no certificate); the others are not.
+        let named_only = |inside: String, link: String, outside: String| {
+            assert_ne!(code(inside), Some(Code::GrantDenied));
+            assert_eq!(code(link), Some(Code::GrantDenied));
+            assert_eq!(code(outside), Some(Code::GrantDenied));
+        };
+        let grant = Grant::builder("files")
+            .files(&dir, Access::ReadOnly)
+            .build()
+            .unwrap();
+        let work = async {
+            let url = |file: &std::path::Path| format!("mysql://u@h/db?ssl-ca={}", file.display());
+            named_only(
+                url(&dir.join("in.pem")),
+                url(&dir.join("link.pem")),
+                url(&other),
+            );
+            let url = |file: &std::path::Path| {
+                format!(
+                    "mysql://u@h/db?ssl-mode=VERIFY_CA&ssl-ca={}",
+                    file.display()
+                )
+            };
+            named_only(
+                url(&dir.join("in.pem")),
+                url(&dir.join("link.pem")),
+                url(&other),
+            );
+        };
+        giong::block_on(grant.scope(|| work));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

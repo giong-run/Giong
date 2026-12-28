@@ -2353,8 +2353,8 @@ fn take_over<P: Parkable>(
     slots: &Rc<Slots>,
     parking: Rc<Parking<P>>,
 ) -> Option<TakingOver> {
-    let listener = match crate::handoff::listener(path) {
-        Ok(listener) => listener,
+    let (listener, path) = match crate::handoff::listener(path) {
+        Ok(bound) => bound,
         Err(e) => {
             use std::io::Write as _;
             let _ = writeln!(
@@ -2377,12 +2377,14 @@ fn take_over<P: Parkable>(
         }
     };
     // This loop's share of what any loop of the process receives. Whichever
-    // loop deals it out, its connections are this one's, in its budget.
+    // loop deals it out, its connections are this one's: under its grants, in
+    // its budget.
     let take_up = {
         let (weak, parking) = (weak.clone(), parking.clone());
+        let made = giong::companion::MadeUnder::new();
         let budget = giong::budget::current();
         move |share: &crate::handoff::Share| {
-            giong::budget::within(budget.as_ref(), || {
+            let take = || {
                 let Some(slots) = weak.upgrade() else {
                     return;
                 };
@@ -2393,10 +2395,11 @@ fn take_over<P: Parkable>(
                     };
                     attach(conn, slot, &parking);
                 }
-            })
+            };
+            made.call(|| giong::budget::within(budget.as_ref(), take));
         }
     };
-    let round = crate::handoff::join_round(path, P::KIND, Rc::new(take_up));
+    let round = crate::handoff::join_round(&path, P::KIND, Rc::new(take_up));
     let path: Rc<std::path::Path> = path.into();
     Some(TakingOver(giong::spawn(async move {
         // No longer than that: the round holds the `Parking`, too.
@@ -2483,8 +2486,11 @@ struct SlotWaiters(RefCell<Vec<Waker>>);
 impl SlotWaiters {
     fn add(&self, waker: &Waker) {
         let mut waiting = self.0.borrow_mut();
-        if !waiting.iter().any(|w| w.will_wake(waker)) {
-            waiting.push(waker.clone());
+        if !waiting
+            .iter()
+            .any(|w| giong::companion::wakes_same(w, waker))
+        {
+            waiting.push(giong::companion::kept_waker(waker));
         }
     }
 
@@ -5789,6 +5795,7 @@ mod tests {
     impl Transport for Scripted {
         type Chunk = Vec<u8>;
 
+        #[allow(clippy::disallowed_methods)] // tells the two wakers of one task apart
         async fn recv(&self) -> io::Result<Vec<u8>> {
             let step = self.steps.borrow_mut().next();
             let late = match step {
@@ -6508,6 +6515,65 @@ mod tests {
             }
             assert_eq!(slots.open.get(), 0);
         });
+    }
+
+    /// Who waits for a slot, for a piece of a body or for room for one may
+    /// have a waker of its own: it is called under the capability grants of who
+    /// waits, not under those of who wakes, and once however often it waited.
+    #[cfg(feature = "unstable-grants")]
+    #[test]
+    fn a_waker_that_waits_has_its_grant() {
+        use giong::grant::{live, Grant};
+        use std::sync::{Arc, Mutex};
+
+        type Called = Arc<Mutex<Vec<(&'static str, String)>>>;
+
+        /// Notes the grant it is called under.
+        struct Notes(&'static str, Called);
+
+        impl std::task::Wake for Notes {
+            fn wake(self: Arc<Self>) {
+                let label = live().pop().unwrap().label().to_owned();
+                self.1.lock().unwrap().push((self.0, label));
+            }
+        }
+
+        /// Waits for `what` as two tasks do, each polled twice.
+        fn wait<F: Future>(name: &'static str, called: &Called, what: impl Fn() -> F) {
+            for _ in 0..2 {
+                let waker = Waker::from(Arc::new(Notes(name, called.clone())));
+                for _ in 0..2 {
+                    let polled = pin!(what()).poll(&mut Context::from_waker(&waker));
+                    assert!(polled.is_pending(), "{name}");
+                }
+            }
+        }
+
+        let called = Called::default();
+        giong::block_on(async {
+            let grant = |label: &str| Grant::builder(label).build().unwrap();
+            let slots = Rc::new(Slots::new(1, 0));
+            let slot = slots.take(false).await;
+            let pipe = Rc::new(crate::body::Pipe::new(None));
+            let request = crate::BodyStream::new(pipe.clone());
+            let (sender, response) = crate::body::channel();
+            sender.send("one").await.unwrap();
+            let waits = || async {
+                wait("slot", &called, || slots.take(false));
+                wait("piece", &called, || request.chunk());
+                wait("room", &called, || sender.send("two"));
+            };
+            grant("waits").scope(waits).await;
+            let wakes = || async {
+                drop(slot);
+                pipe.offer(vec![1], Waker::noop()).unwrap();
+                drop(response);
+            };
+            grant("wakes").scope(wakes).await;
+        });
+        let each = ["slot", "slot", "piece", "piece", "room", "room"];
+        let each = each.map(|name| (name, "waits".to_owned()));
+        assert_eq!(*called.lock().unwrap(), each);
     }
 
     /// A connection that waits for its next request: its slot and both ends.

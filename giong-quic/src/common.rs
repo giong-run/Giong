@@ -11,6 +11,7 @@ use std::task::Waker;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use giong::companion::{kept_waker, waker_key, wakes_same};
 use giong::net::{SendOptions, UdpSocket};
 
 use crate::depth::Depth;
@@ -43,12 +44,12 @@ const ASK_AFTER: Duration = Duration::from_secs(1);
 /// woken: who still waits comes back.
 pub(crate) fn add_waker(waiting: &mut Waiters, w: &Waker) {
     let list = &mut waiting.list;
-    if list.last().is_some_and(|last| last.will_wake(w)) {
+    if list.last().is_some_and(|last| wakes_same(last, w)) {
         return;
     }
     if list.len() == list.capacity() {
         let mut seen = std::collections::HashSet::new();
-        list.retain(|w| seen.insert((w.data(), std::ptr::from_ref(w.vtable()))));
+        list.retain(|w| seen.insert(waker_key(w)));
         if list.len() > MAY_BE_OVER {
             let now = Instant::now();
             if waiting.asked.is_none_or(|at| now >= at + ASK_AFTER) {
@@ -60,7 +61,7 @@ pub(crate) fn add_waker(waiting: &mut Waiters, w: &Waker) {
         // Room for as many again, so that this is not done for each one.
         list.reserve_exact(list.len().max(4));
     }
-    list.push(w.clone());
+    list.push(kept_waker(w));
 }
 
 pub(crate) fn wake_all(waiting: &mut Waiters) {
@@ -681,7 +682,7 @@ mod tests {
                     } else {
                         start(proto::bind(at, server).unwrap())
                     };
-                    Endpoint { sh }
+                    Endpoint::around(sh)
                 };
                 let listener = bind(Some(&server));
                 let to = listener.local_addr().unwrap();
@@ -1167,7 +1168,7 @@ mod tests {
         }
         assert!(list.len() <= 2 * tasks.len(), "{}", list.len());
         for (kept, w) in list.list.iter().zip(&tasks) {
-            assert!(kept.will_wake(w));
+            assert!(wakes_same(kept, w));
         }
     }
 
@@ -1211,7 +1212,7 @@ mod tests {
         for (n, task) in waiting.iter().enumerate() {
             let w = Waker::from(task.clone());
             assert!(
-                list.list.iter().any(|k| k.will_wake(&w)),
+                list.list.iter().any(|k| wakes_same(k, &w)),
                 "the {n}th is not there"
             );
         }

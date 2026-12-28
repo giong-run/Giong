@@ -1988,8 +1988,11 @@ impl TlsStream {
             }
             // A task polled again while it waits is listed once.
             let mut waiters = self.waiters.borrow_mut();
-            if !waiters.iter().any(|w| w.will_wake(cx.waker())) {
-                waiters.push(cx.waker().clone());
+            if !waiters
+                .iter()
+                .any(|w| giong::companion::wakes_same(w, cx.waker()))
+            {
+                waiters.push(giong::companion::kept_waker(cx.waker()));
             }
             Poll::Pending
         })
@@ -3768,37 +3771,35 @@ mod tests {
             let secret = Secret::new("TOKEN", b"t0ken".to_vec());
             let g = Grant::builder("tls")
                 .connect(&format!("localhost:{port}"))
-                .connect_net("127.0.0.1", Some(port))
+                .connect(&format!("127.0.0.1:{port}"))
                 .secret(&secret, &format!("localhost:{port}"))
                 .build()
                 .unwrap();
-            giong::task::Scope::new()
-                .grant(g)
-                .run(async {
-                    let token = grant::secret("TOKEN")?;
-                    let tcp = TcpStream::connect(("localhost", port)).await?;
-                    let tls = connector.connect("LocalHost.", tcp).await?;
-                    assert_eq!(token.reveal_to(&tls, |b| b.to_vec())?, b"t0ken");
-                    // Another TLS name over the same TCP host.
-                    let tcp = TcpStream::connect(("localhost", port)).await?;
-                    let tls = connector.connect("other.test", tcp).await?;
-                    let e = token.reveal_to(&tls, |_| ()).unwrap_err();
-                    assert_eq!(
-                        giong::error::code(&e),
-                        Some(giong::error::Code::SecretDenied)
-                    );
-                    // TCP connected by address: unknown destination.
-                    let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
-                    let tls = connector.connect("localhost", tcp).await?;
-                    let e = token.reveal_to(&tls, |_| ()).unwrap_err();
-                    assert_eq!(
-                        giong::error::code(&e),
-                        Some(giong::error::Code::SecretDenied)
-                    );
-                    Ok::<_, io::Error>(())
-                })
-                .await
-                .unwrap();
+            g.scope(|| async {
+                let token = grant::secret("TOKEN")?;
+                let tcp = TcpStream::connect(("localhost", port)).await?;
+                let tls = connector.connect("LocalHost.", tcp).await?;
+                assert_eq!(token.reveal_to(&tls, |b| b.to_vec())?, b"t0ken");
+                // Another TLS name over the same TCP host.
+                let tcp = TcpStream::connect(("localhost", port)).await?;
+                let tls = connector.connect("other.test", tcp).await?;
+                let e = token.reveal_to(&tls, |_| ()).unwrap_err();
+                assert_eq!(
+                    giong::error::code(&e),
+                    Some(giong::error::Code::SecretDenied)
+                );
+                // TCP connected by address: unknown destination.
+                let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
+                let tls = connector.connect("localhost", tcp).await?;
+                let e = token.reveal_to(&tls, |_| ()).unwrap_err();
+                assert_eq!(
+                    giong::error::code(&e),
+                    Some(giong::error::Code::SecretDenied)
+                );
+                Ok::<_, io::Error>(())
+            })
+            .await
+            .unwrap();
             server.await.unwrap();
         });
     }

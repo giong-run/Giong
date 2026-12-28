@@ -55,6 +55,8 @@ use std::time::{Duration, SystemTime};
 use crate::buf::{IoBuf, IoBufMut};
 use crate::driver::Io;
 use crate::error::{raise, Code};
+#[cfg(feature = "unstable-grants")]
+use crate::grant::Reach;
 use crate::kbox::KernelBox;
 use crate::op::Op;
 use crate::runtime;
@@ -84,13 +86,20 @@ fn c_path(path: &Path) -> io::Result<KernelBox<CString>> {
 /// Runs an operation whose only resource is one path.
 async fn path_op(path: KernelBox<CString>, io: Io) -> io::Result<i32> {
     sandbox_check(&io, path.get())?;
-    #[cfg(all(feature = "unstable-grants", target_os = "linux"))]
-    if let Io::OpenAt { flags, mode, .. } = io {
-        if crate::grant::active() {
-            // `None`: allowed by a grant in audit mode only, opened as asked.
-            if let Some(beneath) = grant_beneath(&path, flags)? {
-                return grant_open(path, beneath, flags, mode).await;
+    #[cfg(feature = "unstable-grants")]
+    if crate::grant::active() {
+        if let Io::OpenAt { flags, mode, .. } = io {
+            let (need, what) = open_need(flags);
+            no_set_id(path.get(), flags, mode)?;
+            // `None`: allowed by grants in audit mode only, opened as asked.
+            if let Some(beneath) = grant_place(path.get(), open_reach(flags, need), what)? {
+                let name = GrantName::new(path, beneath.rel)?;
+                let (res, name) = grant_open(name, beneath.dir, flags, mode).await;
+                return name.done(res, what);
             }
+        } else {
+            // Boxed, so that these operations stay the size they are.
+            return Box::pin(grant_change(path, io)).await;
         }
     }
     // SAFETY: the operation's only pointer is to the path in its
@@ -119,108 +128,673 @@ fn sandbox_check(io: &Io, path: &CStr) -> io::Result<()> {
         Io::RenameAt { .. } => (Need::Write, "rename"),
         _ => return Ok(()),
     };
-    crate::sandbox::check(need, what, path)?;
-    // An open under a grant is checked where it is made beneath the
-    // granted directory (`grant_open`), on Linux. A stat relative to a
-    // root's descriptor is checked by `Root::metadata`, against the root's
-    // path joined to it.
-    #[cfg(feature = "unstable-grants")]
-    if crate::grant::active()
-        && !(cfg!(target_os = "linux") && matches!(io, Io::OpenAt { .. }))
-        && !matches!(*io, Io::Statx { dir, .. } if dir != libc::AT_FDCWD)
-    {
-        grant_check(need, what, path)?;
-    }
-    Ok(())
+    crate::sandbox::check(need, what, path)
 }
 
-/// Checks an operation by path against the capability grant in force, if
-/// any (see [`crate::grant`]).
+/// Checks an operation by path against every capability grant in force,
+/// and says where to make it (see [`crate::grant::place`]).
 #[cfg(feature = "unstable-grants")]
 #[inline(never)]
-fn grant_check(need: crate::sandbox::Need, what: &'static str, path: &CStr) -> io::Result<()> {
-    crate::grant::check(&crate::grant::Effect::Path {
-        path: Path::new(std::ffi::OsStr::from_bytes(path.to_bytes())),
-        write: need == crate::sandbox::Need::Write,
-        what,
-    })
+fn grant_place(
+    path: &CStr,
+    reach: Reach,
+    what: &'static str,
+) -> io::Result<Option<crate::grant::Beneath>> {
+    let full = Path::new(OsStr::from_bytes(path.to_bytes()));
+    crate::grant::place(full, reach, what)
 }
 
-/// Checks an open under a capability grant against every grant in force,
-/// and says where to make it (see [`crate::grant::open_beneath`]).
-#[cfg(all(feature = "unstable-grants", target_os = "linux"))]
-#[inline(never)]
-fn grant_beneath(
-    path: &KernelBox<CString>,
-    flags: i32,
-) -> io::Result<Option<crate::grant::Beneath>> {
-    let (need, what) = open_need(flags);
-    let full = Path::new(OsStr::from_bytes(path.get().to_bytes()));
-    crate::grant::open_beneath(full, need == crate::sandbox::Need::Write, what)
+/// What an open with `flags` reaches, which needs `need`.
+#[cfg(feature = "unstable-grants")]
+fn open_reach(flags: i32, need: crate::sandbox::Need) -> Reach {
+    match need {
+        crate::sandbox::Need::Write => Reach::Write,
+        _ if flags & libc::O_DIRECTORY != 0 => Reach::List,
+        _ => Reach::Read,
+    }
+}
+
+/// Refuses, under a capability grant, to create a file at `path` whose `mode`
+/// has the set-user-ID or set-group-ID bit: whoever starts it would run it with
+/// the rights of the service, long after the work under the grant has ended.
+#[cfg(feature = "unstable-grants")]
+fn no_set_id(path: &CStr, flags: i32, mode: u32) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let nameless = flags & libc::O_TMPFILE == libc::O_TMPFILE;
+    #[cfg(not(target_os = "linux"))]
+    let nameless = false;
+    if mode & 0o6000 == 0 || !nameless && flags & libc::O_CREAT == 0 {
+        return Ok(());
+    }
+    crate::grant::refuse(
+        "create",
+        crate::grant::Target::Name(&path.to_string_lossy()),
+        "its mode has the set-user-ID or the set-group-ID bit, with which it runs as the user or \
+         the group of this process, whoever starts it",
+        "create the file without them, and set them outside the grant if it needs them",
+    )
+}
+
+/// A path under a capability grant, for an operation beneath a granted
+/// directory.
+#[cfg(feature = "unstable-grants")]
+struct GrantName {
+    /// Holds the relative path, from `offset` on: the end of the path as
+    /// given (no copy), or a path of its own when the given one was relative
+    /// or had `.` or `..` in it.
+    name: KernelBox<CString>,
+    offset: usize,
+    /// The path as given, if that is not `name`.
+    given: Option<KernelBox<CString>>,
+}
+
+#[cfg(feature = "unstable-grants")]
+impl GrantName {
+    /// `path`, whose place is at `rel` beneath a granted directory.
+    fn new(path: KernelBox<CString>, rel: crate::grant::Rel) -> io::Result<Self> {
+        Ok(match rel {
+            crate::grant::Rel::Offset(offset) => GrantName {
+                name: path,
+                offset,
+                given: None,
+            },
+            crate::grant::Rel::Owned(rel) => GrantName {
+                name: c_path(&rel)?,
+                offset: 0,
+                given: Some(path),
+            },
+        })
+    }
+
+    /// The relative path as a C string: the end of one is one. Valid as long
+    /// as `self` is, wherever it moves.
+    fn c_ptr(&self) -> *const libc::c_char {
+        // SAFETY: `offset` is at most the length of the C string, whose
+        // bytes and NUL stay where they are in its `KernelBox`.
+        unsafe { self.name.c_ptr().add(self.offset) }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.name.get().to_bytes()[self.offset..]
+    }
+
+    /// The path as given.
+    fn given(&self) -> &Path {
+        let given = self.given.as_ref().unwrap_or(&self.name);
+        Path::new(OsStr::from_bytes(given.get().to_bytes()))
+    }
+
+    /// The result `res` of doing `what` at this path.
+    fn done(&self, res: i32, what: &'static str) -> io::Result<i32> {
+        match res {
+            0.. => Ok(res),
+            _ => Err(grant_refusal(res, what, self.given())),
+        }
+    }
+}
+
+/// `res`, the kernel's refusal of `path` (as it was given) beneath a granted
+/// directory, as an error: coded, and in the journal, when the path leads
+/// out of the directory.
+#[cfg(feature = "unstable-grants")]
+#[cold]
+fn grant_refusal(res: i32, what: &'static str, path: &Path) -> io::Error {
+    match -res {
+        libc::ELOOP => crate::grant::link_refused(what, path),
+        libc::EXDEV => crate::grant::refused_after_all(
+            what,
+            path,
+            "the path leaves the granted directory by a `..`",
+            "write the path without `..`",
+        ),
+        _ => os_err(res),
+    }
 }
 
 /// An open under a capability grant, made by the kernel beneath the
-/// directory descriptor of the innermost grant's rule, without following
-/// symbolic links or `..` (as [`Root`] opens), so that a link planted in
-/// the granted tree cannot lead out of it.
-#[cfg(all(feature = "unstable-grants", target_os = "linux"))]
+/// directory descriptor of the grant's rule, without following symbolic
+/// links or a `..` out of it (as [`Root`] opens), so that a link planted in
+/// the granted tree cannot lead out of it. Gives the descriptor, or a
+/// negated error number, and the name back.
+///
+/// Cancel safe as [`OpenOptions::open`] is: the descriptor an open that was
+/// dropped may still produce is closed.
+#[cfg(feature = "unstable-grants")]
 async fn grant_open(
-    path: KernelBox<CString>,
-    beneath: crate::grant::Beneath,
+    mut name: GrantName,
+    dir: Arc<std::os::fd::OwnedFd>,
     flags: i32,
     mode: u32,
-) -> io::Result<i32> {
-    use crate::grant::Rel;
-    // The relative path: the end of the path as given (no copy), or a
-    // path of its own when the given one had `.` or `..` in it.
-    let (mut name, offset) = match beneath.rel {
-        Rel::Offset(n) => (path, n),
-        Rel::Owned(rel) => (c_path(&rel)?, 0),
-    };
+) -> (i32, GrantName) {
     let mut how = take_how(sys::open_how(flags, mode));
     let mut attempts = 1;
     loop {
-        // SAFETY: `offset` is at most the length of the C string, whose
-        // bytes and NUL stay where they are in its `KernelBox`.
-        let path = unsafe { name.c_ptr().add(offset) };
         let io = Io::OpenBeneath {
-            dir: std::os::fd::AsRawFd::as_raw_fd(&*beneath.dir),
-            path,
+            dir: std::os::fd::AsRawFd::as_raw_fd(&*dir),
+            path: name.c_ptr(),
             how: how.as_ptr(),
         };
         // SAFETY: the operation's pointers are into the path and to `how`,
         // both in `KernelBox`es; the directory's descriptor goes with them,
         // so it stays open until the operation is done.
-        let (res, _, back) = unsafe { Op::new(io, (name, how, beneath.dir.clone())) }.await;
+        let (res, _, back) = unsafe { Op::new(io, (name, how, dir.clone())) }.await;
         (name, how, _) = back;
-        if res >= 0 {
-            give_how(how);
-            return Ok(res);
-        }
         if res == -libc::EAGAIN && attempts < ROOT_ATTEMPTS {
             attempts += 1;
             continue;
         }
         give_how(how);
-        return Err(match -res {
-            libc::ELOOP | libc::EXDEV => raise(
-                Code::GrantDenied,
-                format!(
-                    "the capability grant refused to open {:?}: the path goes through a \
-                     symbolic link or a `..`, either of which could lead out of the granted \
-                     directory",
-                    Path::new(OsStr::from_bytes(name.get().to_bytes()))
-                ),
-                "open the file by a path without symbolic links or `..` that leave the granted \
-                 directory (the granted directories are canonical: write paths beneath them as \
-                 they really are)",
-            ),
-            _ => os_err(res),
-        });
+        return (res, name);
     }
 }
 
-#[cfg(all(feature = "unstable-grants", target_os = "linux"))]
+/// The directory entry a path names, under a capability grant: the
+/// directory that holds it, and its name there. An operation on it goes
+/// through no link: the directory was opened beneath the granted one, and
+/// the name is one component.
+#[cfg(feature = "unstable-grants")]
+struct Entry {
+    dir: EntryDir,
+    /// From its offset on, the component.
+    name: GrantName,
+}
+
+#[cfg(feature = "unstable-grants")]
+enum EntryDir {
+    /// The whole path is the name: only grants in audit mode are in force.
+    Working,
+    /// The granted directory itself.
+    Granted(Arc<std::os::fd::OwnedFd>),
+    /// One beneath it, opened for the operation.
+    Opened(File),
+}
+
+#[cfg(feature = "unstable-grants")]
+impl Entry {
+    /// The entry `path` names, whose place is `beneath`, to do `what` to it.
+    ///
+    /// Cancel safe: it changes nothing, and the descriptor of an open
+    /// that was dropped is closed.
+    async fn open(
+        path: KernelBox<CString>,
+        beneath: Option<crate::grant::Beneath>,
+        what: &'static str,
+    ) -> io::Result<Self> {
+        use crate::grant::{Beneath, Rel};
+        let Some(Beneath { dir, rel }) = beneath else {
+            return Ok(Entry {
+                dir: EntryDir::Working,
+                name: GrantName::new(path, Rel::Offset(0))?,
+            });
+        };
+        let mut name = GrantName::new(path, rel)?;
+        let (parent, start) = split_entry(name.bytes());
+        let parent = match parent {
+            b"" => None,
+            p => Some(c_path(Path::new(OsStr::from_bytes(p)))?),
+        };
+        name.offset += start;
+        // macOS follows a link whose name has a slash after it. Without
+        // the slash the kernel still says what is no directory, except to
+        // a rename.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let entry = name.bytes();
+            let len = entry.iter().rposition(|&b| b != b'/').map_or(0, |i| i + 1);
+            if len < entry.len() {
+                let bare = c_path(Path::new(OsStr::from_bytes(&entry[..len])))?;
+                let slashed = std::mem::replace(&mut name.name, bare);
+                name.given.get_or_insert(slashed);
+                name.offset = 0;
+            }
+        }
+        let dir = match parent {
+            None => EntryDir::Granted(dir),
+            Some(parent) => {
+                let parent = GrantName::new(parent, Rel::Offset(0))?;
+                let (res, _) = grant_open(parent, dir, sys::DIR_FLAGS, 0).await;
+                EntryDir::Opened(File::from_fd(name.done(res, what)?))
+            }
+        };
+        Ok(Entry { dir, name })
+    }
+
+    /// The directory for an operation, open as long as `self` is.
+    fn dir(&self) -> RawFd {
+        match &self.dir {
+            EntryDir::Working => libc::AT_FDCWD,
+            EntryDir::Granted(fd) => fd.as_raw_fd(),
+            EntryDir::Opened(file) => file.fd,
+        }
+    }
+
+    /// The name for an operation, valid as long as `self` is, wherever it
+    /// moves.
+    fn name(&self) -> *const libc::c_char {
+        self.name.c_ptr()
+    }
+}
+
+/// `rel` (relative, not empty) split before its last component: the
+/// directory that holds it (empty when that is the one `rel` is relative
+/// to), and where the component starts. The slashes after it stay with it.
+#[cfg(feature = "unstable-grants")]
+fn split_entry(rel: &[u8]) -> (&[u8], usize) {
+    let end = |b: &[u8]| b.iter().rposition(|&c| c != b'/').map_or(0, |i| i + 1);
+    let start = rel[..end(rel)]
+        .iter()
+        .rposition(|&c| c == b'/')
+        .map_or(0, |i| i + 1);
+    (&rel[..end(&rel[..start])], start)
+}
+
+/// Opens `path` beneath `dir` without following links, as [`grant_open`]
+/// does, but blocking: for what is done while a grant is built, or beside a
+/// system call that blocks itself. An error is what [`grant_refusal`] takes.
+#[cfg(feature = "unstable-grants")]
+fn open_now(
+    dir: &std::os::fd::OwnedFd,
+    path: *const libc::c_char,
+    flags: i32,
+    mode: u32,
+) -> Result<std::os::fd::OwnedFd, i32> {
+    let how = sys::open_how(flags, mode);
+    for _ in 0..ROOT_ATTEMPTS {
+        // SAFETY: a valid C string, and the directory is open.
+        let fd = unsafe { sys::open_beneath(dir.as_raw_fd(), path, &how) };
+        if fd >= 0 {
+            // SAFETY: the open just returned it, and nothing else has it.
+            return Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as RawFd) });
+        }
+        let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if errno != libc::EAGAIN {
+            return Err(-errno);
+        }
+    }
+    Err(-libc::EAGAIN)
+}
+
+/// Opens the directory `dir`, an absolute path, for a rule of a grant: where
+/// its place is under the grants around that, or from the root. No link is
+/// followed, and an error is that of the kernel. Blocking.
+#[cfg(feature = "unstable-grants")]
+pub(crate) fn open_granted(
+    dir: &Path,
+    place: Option<crate::grant::Beneath>,
+) -> io::Result<std::os::fd::OwnedFd> {
+    let place = place.map_or_else(|| from_root(dir), Ok)?;
+    let name = GrantName::new(c_path(dir)?, place.rel)?;
+    open_now(&place.dir, name.c_ptr(), sys::DIR_FLAGS, 0).map_err(os_err)
+}
+
+/// Opens `path`, whose place is `beneath` (see [`crate::grant::place`]), with
+/// `flags`. Blocking, as those below, which all tell a refusal to do `what` to
+/// the path `given`.
+#[cfg(feature = "unstable-grants")]
+pub(crate) fn open_placed(
+    beneath: crate::grant::Beneath,
+    path: &Path,
+    given: &Path,
+    flags: i32,
+    mode: u32,
+    what: &'static str,
+) -> io::Result<std::os::fd::OwnedFd> {
+    let name = GrantName::new(c_path(path)?, beneath.rel)?;
+    let opened = open_now(&beneath.dir, name.c_ptr(), flags, mode);
+    opened.map_err(|res| grant_refusal(res, what, given))
+}
+
+/// Creates the directory `plain`, whose place is `beneath`, with those
+/// missing on the way, as `std::fs::create_dir_all` does, and opens it: each
+/// is made in the one before it, by name. `plain` has no `..` in it (see
+/// [`crate::grant::lexical`]).
+#[cfg(all(feature = "unstable-grants", feature = "unstable-record"))]
+pub(crate) fn create_dirs_placed(
+    beneath: crate::grant::Beneath,
+    plain: &Path,
+    given: &Path,
+    what: &'static str,
+) -> io::Result<Arc<std::os::fd::OwnedFd>> {
+    let path = GrantName::new(c_path(plain)?, beneath.rel)?;
+    let mut at = beneath.dir;
+    let names = path.bytes().split(|&b| b == b'/');
+    for name in names.filter(|n| !matches!(*n, b"" | b".")) {
+        let name = c_path(Path::new(OsStr::from_bytes(name)))?;
+        // SAFETY: a valid C string, and the directory is open.
+        if unsafe { libc::mkdirat(at.as_raw_fd(), name.c_ptr(), 0o777) } < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
+        }
+        let next = open_now(&at, name.c_ptr(), sys::DIR_FLAGS, 0);
+        at = Arc::new(next.map_err(|res| grant_refusal(res, what, given))?);
+    }
+    Ok(at)
+}
+
+/// Creates the file `name`, or empties it, in the open directory `dir`,
+/// without following a link of that name.
+#[cfg(all(feature = "unstable-grants", feature = "unstable-record"))]
+pub(crate) fn create_in(
+    dir: &std::os::fd::OwnedFd,
+    name: &OsStr,
+    given: &Path,
+    what: &'static str,
+) -> io::Result<std::fs::File> {
+    let name = c_path(Path::new(name))?;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC;
+    let opened = open_now(dir, name.c_ptr(), flags, 0o666);
+    let file = opened.map_err(|res| grant_refusal(res, what, given))?;
+    Ok(file.into())
+}
+
+/// The directory entry `beneath` names, for a system call that takes no
+/// directory: the directory, opened beneath the granted one without
+/// following links, and the name there. `path` is the path that was given to
+/// [`crate::grant::place`].
+#[cfg(feature = "unstable-grants")]
+pub(crate) fn entry_beneath(
+    beneath: crate::grant::Beneath,
+    path: &Path,
+    given: &Path,
+    what: &'static str,
+) -> io::Result<(Arc<std::os::fd::OwnedFd>, CString)> {
+    let c_string = |bytes: &[u8]| c_path(Path::new(OsStr::from_bytes(bytes)));
+    let path = GrantName::new(c_path(path)?, beneath.rel)?;
+    let (parent, start) = split_entry(path.bytes());
+    let entry = c_string(&path.bytes()[start..])?.get().clone();
+    if parent.is_empty() {
+        return Ok((beneath.dir, entry));
+    }
+    let parent = c_string(parent)?;
+    let dir = open_now(&beneath.dir, parent.c_ptr(), sys::DIR_FLAGS, 0);
+    let dir = dir.map_err(|res| grant_refusal(res, what, given))?;
+    Ok((Arc::new(dir), entry))
+}
+
+/// An entry of a directory that is held open, for the calls of
+/// [`crate::grant::EntryAt`]: each is made in that directory, without a path
+/// that leads there and without following a link of the entry's name. Blocking.
+#[cfg(feature = "unstable-grants")]
+pub(crate) struct HeldEntry<'a> {
+    pub(crate) dir: &'a std::os::fd::OwnedFd,
+    pub(crate) name: &'a OsStr,
+    /// The path that was given, and what is done to it: for a refusal.
+    pub(crate) given: &'a Path,
+    pub(crate) what: &'static str,
+}
+
+#[cfg(feature = "unstable-grants")]
+impl HeldEntry<'_> {
+    /// Makes a system call with the directory and the name.
+    fn call(&self, f: impl Fn(RawFd, *const libc::c_char) -> i32) -> io::Result<()> {
+        let name = c_path(Path::new(self.name))?;
+        match f(self.dir.as_raw_fd(), name.c_ptr()) {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    pub(crate) fn open(&self, flags: i32, mode: u32) -> io::Result<std::fs::File> {
+        let name = c_path(Path::new(self.name))?;
+        let opened = open_now(self.dir, name.c_ptr(), flags, mode);
+        let file = opened.map_err(|res| grant_refusal(res, self.what, self.given))?;
+        Ok(file.into())
+    }
+
+    pub(crate) fn remove(&self) -> io::Result<()> {
+        // SAFETY: a valid C string, and the directory is open.
+        self.call(|dir, name| unsafe { libc::unlinkat(dir, name, 0) })
+    }
+
+    pub(crate) fn make_dir(&self, mode: u32) -> io::Result<()> {
+        // SAFETY: a valid C string, and the directory is open.
+        self.call(|dir, name| unsafe { libc::mkdirat(dir, name, mode as libc::mode_t) })
+    }
+
+    pub(crate) fn rename(&self, to: &HeldEntry<'_>) -> io::Result<()> {
+        let new = c_path(Path::new(to.name))?;
+        let new_dir = to.dir.as_raw_fd();
+        // SAFETY: valid C strings, and both directories are open.
+        self.call(|dir, name| unsafe { libc::renameat(dir, name, new_dir, new.c_ptr()) })
+    }
+
+    pub(crate) fn exists(&self) -> io::Result<bool> {
+        // SAFETY: all zeros is a valid `stat`.
+        let mut stat: libc::stat = unsafe { mem::zeroed() };
+        let out: *mut libc::stat = &mut stat;
+        // SAFETY: a valid C string, `stat` is writable, and the directory is
+        // open.
+        let look = |dir, name| unsafe { libc::fstatat(dir, name, out, libc::AT_SYMLINK_NOFOLLOW) };
+        match self.call(look) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The directory, to read or to sync: `dir` may be open for neither.
+    pub(crate) fn directory(&self) -> io::Result<std::fs::File> {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        let dir = open_now(self.dir, c".".as_ptr(), flags, 0).map_err(os_err)?;
+        Ok(dir.into())
+    }
+
+    pub(crate) fn names(&self) -> io::Result<Vec<OsString>> {
+        let dir = self.directory()?;
+        let mut state = sys::DirState::default();
+        let mut batch = Vec::with_capacity(DIR_BATCH);
+        let mut names = Vec::new();
+        while sys::read_dir_batch(&mut state, dir.as_raw_fd(), &mut batch)? > 0 {
+            let mut at = 0;
+            while let Some((record, next)) = DirRecord::read(&batch, at) {
+                if !matches!(record.name, b"." | b"..") {
+                    names.push(OsString::from_vec(record.name.to_vec()));
+                }
+                at = next;
+            }
+        }
+        Ok(names)
+    }
+}
+
+/// The place of `path`, an absolute one, in the whole file system: for a
+/// path a capability grant names itself, instead of a directory above it.
+#[cfg(feature = "unstable-grants")]
+fn from_root(path: &Path) -> io::Result<crate::grant::Beneath> {
+    let root = c_path(Path::new("/"))?;
+    // SAFETY: a valid C string; the descriptor returned is ours.
+    let fd = unsafe { libc::open(root.c_ptr(), sys::DIR_FLAGS) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the open just returned it, and nothing else has it.
+    let dir = Arc::new(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+    let slashes = path.as_os_str().as_bytes().iter();
+    let rel = crate::grant::Rel::Offset(slashes.take_while(|&&b| b == b'/').count());
+    Ok(crate::grant::Beneath { dir, rel })
+}
+
+/// The socket file at `path`, an absolute one, to connect to, without a
+/// right to read it: a name for it that nothing renames. No link is followed.
+/// `given` is the path as it was given.
+#[cfg(all(target_os = "linux", feature = "unstable-grants"))]
+pub(crate) fn open_socket(path: &Path, given: &Path) -> io::Result<std::os::fd::OwnedFd> {
+    let flags = libc::O_PATH | libc::O_CLOEXEC;
+    open_placed(from_root(path)?, path, given, flags, 0, "connect to")
+}
+
+/// Refuses to connect to a link at `path`, an absolute one, or through one
+/// on the way to it. `given` is the path as it was given.
+#[cfg(all(unix, not(target_os = "linux"), feature = "unstable-grants"))]
+pub(crate) fn no_link_at(path: &Path, given: &Path) -> io::Result<()> {
+    const WHAT: &str = "connect to";
+    let (dir, name) = entry_beneath(from_root(path)?, path, given, WHAT)?;
+    // SAFETY: all-zero is a valid stat buffer (plain integers).
+    let mut out: sys::StatBuf = unsafe { mem::zeroed() };
+    let flags = libc::AT_SYMLINK_NOFOLLOW;
+    // SAFETY: a valid C string and a valid place for the result.
+    let res = unsafe {
+        sys::stat_at(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            flags,
+            sys::STAT_MASK,
+            &mut out,
+        )
+    };
+    if res < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if sys::stat_fields(&out).1 & sys::mode::S_IFMT == sys::mode::S_IFLNK {
+        return Err(grant_refusal(-libc::ELOOP, WHAT, given));
+    }
+    Ok(())
+}
+
+/// Which file or directory `open` is: its device and inode. No other has them
+/// while it is open.
+#[cfg(feature = "unstable-grants")]
+pub(crate) fn which(open: &std::os::fd::OwnedFd) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let there = std::fs::File::from(open.try_clone()?).metadata()?;
+    Ok((there.dev(), there.ino()))
+}
+
+/// [`which`] directory `rel` is beneath the open directory `dir`, by a path
+/// that goes through no link; `None` if there is none. Blocking.
+#[cfg(feature = "unstable-grants")]
+pub(crate) fn which_beneath(dir: &std::os::fd::OwnedFd, rel: &Path) -> Option<(u64, u64)> {
+    let rel = c_path(rel).ok()?;
+    let there = open_now(dir, rel.c_ptr(), sys::DIR_FLAGS, 0).ok()?;
+    which(&there).ok()
+}
+
+/// `path` leads to the open directory `dir`, links followed. Blocking.
+#[cfg(feature = "unstable-grants")]
+pub(crate) fn is_at(dir: &std::os::fd::OwnedFd, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (which(dir), std::fs::metadata(path)) {
+        (Ok(held), Ok(there)) => held == (there.dev(), there.ino()),
+        _ => false,
+    }
+}
+
+/// A removal or a new directory under a capability grant, made by name in
+/// the directory that holds it (see [`Entry`]).
+///
+/// Not cancel safe, as what it stands for ([`remove_file`],
+/// [`create_dir`]): dropped, it may have been done.
+#[cfg(feature = "unstable-grants")]
+async fn grant_change(path: KernelBox<CString>, io: Io) -> io::Result<i32> {
+    // A granted directory that exists may be "created" (`mkdir -p` does,
+    // and the kernel says it exists); it cannot be removed.
+    let (reach, what) = match io {
+        Io::UnlinkAt { .. } => (Reach::Entry, "remove"),
+        _ => (Reach::Write, "create the directory"),
+    };
+    let place = grant_place(path.get(), reach, what)?;
+    #[cfg(not(target_os = "linux"))]
+    if matches!(io, Io::UnlinkAt { flags: 0, .. }) && path.get().to_bytes().ends_with(b"/") {
+        return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+    }
+    let at = Entry::open(path, place, what).await?;
+    let (dir, path) = (at.dir(), at.name());
+    let io = match io {
+        Io::UnlinkAt { flags, .. } => Io::UnlinkAt { dir, path, flags },
+        Io::MkDirAt { mode, .. } => Io::MkDirAt { dir, path, mode },
+        _ => unreachable!("only removals and new directories are made here"),
+    };
+    // SAFETY: the operation's pointer is into the entry's name, in a
+    // `KernelBox`; the entry goes with it, and keeps the directory open
+    // until the operation is done.
+    let (res, _, _at) = unsafe { Op::new(io, at) }.await;
+    if res < 0 {
+        Err(os_err(res))
+    } else {
+        Ok(res)
+    }
+}
+
+/// [`rename`] under a capability grant: both ends must be granted, and each
+/// is an entry of its directory (see [`Entry`]).
+///
+/// Not cancel safe, as [`rename`].
+#[cfg(feature = "unstable-grants")]
+async fn grant_rename(from: KernelBox<CString>, to: KernelBox<CString>) -> io::Result<()> {
+    const WHAT: [&str; 2] = ["rename", "rename to"];
+    let from_place = grant_place(from.get(), Reach::Entry, WHAT[0])?;
+    let to_place = grant_place(to.get(), Reach::Entry, WHAT[1])?;
+    let ends = (
+        Entry::open(from, from_place, WHAT[0]).await?,
+        Entry::open(to, to_place, WHAT[1]).await?,
+    );
+    let io = Io::RenameAt {
+        from_dir: ends.0.dir(),
+        from: ends.0.name(),
+        to_dir: ends.1.dir(),
+        to: ends.1.name(),
+    };
+    // SAFETY: as in `grant_change`, for both entries.
+    let (res, _, _ends) = unsafe { Op::new(io, ends) }.await;
+    if res < 0 {
+        Err(os_err(res))
+    } else {
+        Ok(())
+    }
+}
+
+/// [`metadata`] (`follow`) and [`symlink_metadata`] under a capability
+/// grant: of what the path names beneath the granted directory. A link at
+/// its end is refused where it would be followed, as every link is.
+///
+/// Cancel safe: it changes nothing.
+#[cfg(feature = "unstable-grants")]
+async fn grant_metadata(path: KernelBox<CString>, follow: bool) -> io::Result<Metadata> {
+    use crate::sandbox::Need;
+    const WHAT: &str = "read the metadata of";
+    crate::sandbox::check(Need::Read, WHAT, path.get())?;
+    let reach = if follow { Reach::Read } else { Reach::Look };
+    let Some(beneath) = grant_place(path.get(), reach, WHAT)? else {
+        let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
+        return statx(libc::AT_FDCWD, path, flags).await;
+    };
+    let name = GrantName::new(path, beneath.rel)?;
+    // Linux has no stat with `RESOLVE_BENEATH`: an `O_PATH` open, then a
+    // stat of what it opened, which is a link only where asked for.
+    #[cfg(target_os = "linux")]
+    {
+        let link = if follow { 0 } else { libc::O_NOFOLLOW };
+        let flags = libc::O_PATH | libc::O_CLOEXEC | link;
+        let (res, name) = grant_open(name, beneath.dir, flags, 0).await;
+        File::from_fd(name.done(res, WHAT)?).metadata().await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: all-zero is a valid stat buffer (plain integers).
+        let out: KernelBox<sys::StatBuf> = KernelBox::new(unsafe { mem::zeroed() });
+        let io = Io::Statx {
+            dir: beneath.dir.as_raw_fd(),
+            path: name.c_ptr(),
+            // Refuses a link on the way, and describes one at the end.
+            flags: sys::AT_SYMLINK_NOFOLLOW_ANY,
+            mask: sys::STAT_MASK,
+            out: out.as_ptr(),
+        };
+        // SAFETY: the path and the output are in `KernelBox`es; the
+        // directory goes with them, open until the operation is done.
+        let (res, _, (name, out, _dir)) = unsafe { Op::new(io, (name, out, beneath.dir)) }.await;
+        name.done(res, WHAT)?;
+        let meta = Metadata::of(out.get());
+        if follow && meta.is_symlink() {
+            name.done(-libc::ELOOP, WHAT)?;
+        }
+        Ok(meta)
+    }
+}
+
+#[cfg(feature = "unstable-grants")]
 thread_local! {
     /// `open_how`s of finished opens under a grant, for the next ones: an
     /// open then costs no allocation for it.
@@ -229,7 +803,7 @@ thread_local! {
 }
 
 /// A `KernelBox` holding `how`: a spare one when the thread has one.
-#[cfg(all(feature = "unstable-grants", target_os = "linux"))]
+#[cfg(feature = "unstable-grants")]
 fn take_how(how: sys::OpenHow) -> KernelBox<sys::OpenHow> {
     match HOWS.try_with(|h| h.borrow_mut().pop()).ok().flatten() {
         Some(b) => {
@@ -243,7 +817,7 @@ fn take_how(how: sys::OpenHow) -> KernelBox<sys::OpenHow> {
 }
 
 /// Keeps `how` (its operation is done) for the next open, up to a few.
-#[cfg(all(feature = "unstable-grants", target_os = "linux"))]
+#[cfg(feature = "unstable-grants")]
 fn give_how(how: KernelBox<sys::OpenHow>) {
     let _ = HOWS.try_with(|h| {
         let mut h = h.borrow_mut();
@@ -865,13 +1439,12 @@ pub struct Root {
     /// another directory.
     dir: Rc<File>,
     path: PathBuf,
+    /// `path` made absolute when the root was opened, if it was relative:
+    /// what a capability grant checks, whatever the process's directory is
+    /// by then.
+    #[cfg(feature = "unstable-grants")]
+    absolute: Option<PathBuf>,
 }
-
-/// How a root's directory is opened.
-#[cfg(target_os = "linux")]
-const ROOT_FLAGS: i32 = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
-#[cfg(not(target_os = "linux"))]
-const ROOT_FLAGS: i32 = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
 
 /// How many times an open beneath a root is tried when `openat2` answers
 /// `EAGAIN`: it may when a rename elsewhere raced with the lookup.
@@ -885,15 +1458,29 @@ impl Root {
     pub async fn new<P: AsRef<Path>>(dir: P) -> io::Result<Self> {
         let dir = dir.as_ref();
         let path = c_path(dir)?;
+        #[cfg(feature = "unstable-grants")]
+        let absolute = match dir.is_absolute() {
+            true => None,
+            false => std::env::current_dir().ok().map(|cwd| cwd.join(dir)),
+        };
+        // Under a grant, the directory of that path is the one to open:
+        // another thread may have changed the process's since.
+        #[cfg(feature = "unstable-grants")]
+        let path = match &absolute {
+            Some(absolute) if crate::grant::active() => c_path(absolute)?,
+            _ => path,
+        };
         let io = Io::OpenAt {
             path: path.c_ptr(),
-            flags: ROOT_FLAGS,
+            flags: sys::DIR_FLAGS,
             mode: 0,
         };
         let fd = path_op(path, io).await?;
         Ok(Self {
             dir: Rc::new(File::from_fd(fd)),
             path: dir.to_path_buf(),
+            #[cfg(feature = "unstable-grants")]
+            absolute,
         })
     }
 
@@ -928,7 +1515,7 @@ impl Root {
         if whole::in_one_job() {
             let path = path.as_ref();
             let flags = OpenOptions::new().read(true).flags()?;
-            let name = self.allowed(path, flags)?.get().clone();
+            let name = self.allowed(path, flags, 0)?.get().clone();
             match whole::read_beneath(Rc::clone(&self.dir), name, flags).await {
                 Ok((data, None)) => return Ok(data),
                 Ok((data, Some(file))) => return read_all(file, data).await,
@@ -961,9 +1548,9 @@ impl Root {
             self.check(path)?;
             #[cfg(feature = "unstable-grants")]
             if crate::grant::active() {
-                crate::grant::check(&crate::grant::Effect::Path {
-                    path: &self.path.join(path),
-                    write: false,
+                crate::grant::ask(&crate::grant::Asked::Path {
+                    path: &self.absolute.as_ref().unwrap_or(&self.path).join(path),
+                    reach: Reach::Read,
                     what: "read the metadata of",
                 })?;
             }
@@ -986,10 +1573,12 @@ impl Root {
     /// still produce is closed, and nothing else changes.
     pub async fn open_root<P: AsRef<Path>>(&self, path: P) -> io::Result<Root> {
         let path = path.as_ref();
-        let fd = self.open_beneath(path, ROOT_FLAGS, 0).await?;
+        let fd = self.open_beneath(path, sys::DIR_FLAGS, 0).await?;
         Ok(Root {
             dir: Rc::new(File::from_fd(fd)),
             path: self.path.join(path),
+            #[cfg(feature = "unstable-grants")]
+            absolute: self.absolute.as_ref().map(|a| a.join(path)),
         })
     }
 
@@ -1013,18 +1602,24 @@ impl Root {
         Ok(())
     }
 
-    /// `path` for the kernel, if it may be opened with `flags` beneath the
-    /// root: by its form, the runtime's sandbox and the grants in force.
-    fn allowed(&self, path: &Path, flags: i32) -> io::Result<KernelBox<CString>> {
+    /// `path` for the kernel, if it may be opened with `flags` and `mode`
+    /// beneath the root: by its form, the runtime's sandbox and the grants in force.
+    fn allowed(&self, path: &Path, flags: i32, _mode: u32) -> io::Result<KernelBox<CString>> {
         self.check(path)?;
         let name = c_path(path)?;
         let (need, what) = open_need(flags);
+        #[cfg(feature = "unstable-grants")]
+        let dir = self.absolute.as_ref().unwrap_or(&self.path);
+        #[cfg(feature = "unstable-grants")]
+        crate::sandbox::check_beneath(need, what, dir, name.get())?;
+        #[cfg(not(feature = "unstable-grants"))]
         crate::sandbox::check(need, what, name.get())?;
         #[cfg(feature = "unstable-grants")]
         if crate::grant::active() {
-            crate::grant::check(&crate::grant::Effect::Path {
-                path: &self.path.join(path),
-                write: need == crate::sandbox::Need::Write,
+            no_set_id(name.get(), flags, _mode)?;
+            crate::grant::ask(&crate::grant::Asked::Path {
+                path: &dir.join(path),
+                reach: open_reach(flags, need),
                 what,
             })?;
         }
@@ -1034,7 +1629,7 @@ impl Root {
     /// The descriptor of what is at `path` beneath the root, opened with
     /// `flags` and `mode`.
     async fn open_beneath(&self, path: &Path, flags: i32, mode: u32) -> io::Result<RawFd> {
-        let mut name = self.allowed(path, flags)?;
+        let mut name = self.allowed(path, flags, mode)?;
         let mut how = KernelBox::new(sys::open_how(flags, mode));
         let mut attempts = 1;
         loop {
@@ -1102,6 +1697,23 @@ pub struct Metadata {
 }
 
 impl Metadata {
+    #[inline]
+    fn of(stat: &sys::StatBuf) -> Self {
+        let (len, mode, mtime_sec, mtime_nsec) = sys::stat_fields(stat);
+        let since_epoch = Duration::new(mtime_sec.unsigned_abs(), mtime_nsec);
+        let modified = if mtime_sec >= 0 {
+            SystemTime::UNIX_EPOCH + since_epoch
+        } else {
+            SystemTime::UNIX_EPOCH - Duration::from_secs(mtime_sec.unsigned_abs())
+                + Duration::from_nanos(mtime_nsec.into())
+        };
+        Self {
+            len,
+            mode,
+            modified,
+        }
+    }
+
     /// Size in bytes.
     pub fn len(&self) -> u64 {
         self.len
@@ -1160,19 +1772,7 @@ async fn statx(dir: RawFd, path: KernelBox<CString>, flags: i32) -> io::Result<M
     if res < 0 {
         return Err(os_err(res));
     }
-    let (len, mode, mtime_sec, mtime_nsec) = sys::stat_fields(out.get());
-    let since_epoch = Duration::new(mtime_sec.unsigned_abs(), mtime_nsec);
-    let modified = if mtime_sec >= 0 {
-        SystemTime::UNIX_EPOCH + since_epoch
-    } else {
-        SystemTime::UNIX_EPOCH - Duration::from_secs(mtime_sec.unsigned_abs())
-            + Duration::from_nanos(mtime_nsec.into())
-    };
-    Ok(Metadata {
-        len,
-        mode,
-        modified,
-    })
+    Ok(Metadata::of(out.get()))
 }
 
 /// Size, type and modification time of the file at `path`, following
@@ -1180,6 +1780,10 @@ async fn statx(dir: RawFd, path: KernelBox<CString>, flags: i32) -> io::Result<M
 ///
 /// Cancel safe: it changes nothing.
 pub async fn metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
+    #[cfg(feature = "unstable-grants")]
+    if crate::grant::active() {
+        return Box::pin(grant_metadata(c_path(path.as_ref())?, true)).await;
+    }
     statx(libc::AT_FDCWD, c_path(path.as_ref())?, 0).await
 }
 
@@ -1188,6 +1792,10 @@ pub async fn metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
 ///
 /// Cancel safe: it changes nothing.
 pub async fn symlink_metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
+    #[cfg(feature = "unstable-grants")]
+    if crate::grant::active() {
+        return Box::pin(grant_metadata(c_path(path.as_ref())?, false)).await;
+    }
     statx(
         libc::AT_FDCWD,
         c_path(path.as_ref())?,
@@ -1302,6 +1910,7 @@ pub async fn write<P: AsRef<Path>, B: IoBuf>(path: P, data: B) -> io::Result<()>
 pub async fn remove_file<P: AsRef<Path>>(path: P) -> io::Result<()> {
     let path = c_path(path.as_ref())?;
     let io = Io::UnlinkAt {
+        dir: libc::AT_FDCWD,
         path: path.c_ptr(),
         flags: 0,
     };
@@ -1314,6 +1923,7 @@ pub async fn remove_file<P: AsRef<Path>>(path: P) -> io::Result<()> {
 pub async fn remove_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
     let path = c_path(path.as_ref())?;
     let io = Io::UnlinkAt {
+        dir: libc::AT_FDCWD,
         path: path.c_ptr(),
         flags: libc::AT_REMOVEDIR,
     };
@@ -1327,6 +1937,7 @@ pub async fn remove_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
 pub async fn create_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
     let path = c_path(path.as_ref())?;
     let io = Io::MkDirAt {
+        dir: libc::AT_FDCWD,
         path: path.c_ptr(),
         mode: 0o777,
     };
@@ -1340,13 +1951,20 @@ pub async fn create_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
 pub async fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<()> {
     let paths = (c_path(from.as_ref())?, c_path(to.as_ref())?);
     let io = Io::RenameAt {
+        from_dir: libc::AT_FDCWD,
         from: paths.0.c_ptr(),
+        to_dir: libc::AT_FDCWD,
         to: paths.1.c_ptr(),
     };
     sandbox_check(&io, paths.0.get())?;
+    // An effect manifest may allow the one end and not the other. Without
+    // one a sandbox says the same of both.
     #[cfg(feature = "unstable-grants")]
-    if crate::grant::active() {
-        grant_check(crate::sandbox::Need::Write, "rename to", paths.1.get())?;
+    {
+        crate::sandbox::check(crate::sandbox::Need::Write, "rename to", paths.1.get())?;
+        if crate::grant::active() {
+            return Box::pin(grant_rename(paths.0, paths.1)).await;
+        }
     }
     // SAFETY: both paths are in `KernelBox`es.
     let (res, _, _paths) = unsafe { Op::new(io, paths) }.await;
@@ -1585,22 +2203,14 @@ impl ReadDir {
     /// Reads the next record of the batch and moves past it. `None` at the
     /// end of the batch; `Some(None)` for `.` and `..`.
     fn parse(&mut self) -> Option<Option<DirEntry>> {
-        // struct linux_dirent64 { u64 d_ino; i64 d_off; u16 d_reclen;
-        //                         u8 d_type; char d_name[]; }
-        let record = self.buf.get(self.pos..)?;
-        let field = |at: usize, len: usize| record.get(at..at + len);
-        let ino = u64::from_ne_bytes(field(0, 8)?.try_into().ok()?);
-        let reclen = u16::from_ne_bytes(field(16, 2)?.try_into().ok()?) as usize;
-        let d_type = *record.get(18)?;
-        let name = record.get(19..reclen)?;
-        let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
-        let entry = (name != b"." && name != b"..").then(|| DirEntry {
+        let (record, next) = DirRecord::read(&self.buf, self.pos)?;
+        let entry = (record.name != b"." && record.name != b"..").then(|| DirEntry {
             dir: self.path.clone(),
-            name: OsString::from_vec(name.to_vec()),
-            ino,
-            file_type: FileType::from_dirent(d_type),
+            name: OsString::from_vec(record.name.to_vec()),
+            ino: record.ino,
+            file_type: FileType::from_dirent(record.d_type),
         });
-        self.pos += reclen;
+        self.pos = next;
         Some(entry)
     }
 
@@ -1619,6 +2229,29 @@ impl ReadDir {
             self.off_worker = OffWorker::new(self.dir.fd).ok();
         }
         Ok(())
+    }
+}
+
+/// One record of a batch that [`sys::read_dir_batch`] read.
+struct DirRecord<'a> {
+    ino: u64,
+    d_type: u8,
+    name: &'a [u8],
+}
+
+impl<'a> DirRecord<'a> {
+    /// The record at `pos`, and where the next one is. `None` at the end.
+    fn read(batch: &'a [u8], pos: usize) -> Option<(Self, usize)> {
+        // struct linux_dirent64 { u64 d_ino; i64 d_off; u16 d_reclen;
+        //                         u8 d_type; char d_name[]; }
+        let record = batch.get(pos..)?;
+        let field = |at: usize, len: usize| record.get(at..at + len);
+        let ino = u64::from_ne_bytes(field(0, 8)?.try_into().ok()?);
+        let reclen = u16::from_ne_bytes(field(16, 2)?.try_into().ok()?) as usize;
+        let d_type = *record.get(18)?;
+        let name = record.get(19..reclen)?;
+        let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
+        Some((Self { ino, d_type, name }, pos + reclen))
     }
 }
 

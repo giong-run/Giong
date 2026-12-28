@@ -29,7 +29,11 @@ impl Dir {
     fn new() -> Self {
         static N: AtomicUsize = AtomicUsize::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("giong-acme-{}-{n}", std::process::id()));
+        let tmp = std::env::temp_dir();
+        // A rule names no link, and the directory is behind one on macOS.
+        #[cfg(unix)]
+        let tmp = tmp.canonicalize().unwrap();
+        let dir = tmp.join(format!("giong-acme-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         Self(dir)
     }
@@ -82,9 +86,13 @@ impl Site {
     /// The server runs on `worker` of three; the main futures of the others
     /// return at once.
     fn start_on(acme: Acme, serves: usize) -> Self {
+        Self::start_by(serves, |handle| acme.start(handle).unwrap())
+    }
+
+    fn start_by(serves: usize, start: impl FnOnce(&giong::Handle) -> Renewer) -> Self {
         let runtime = giong::Builder::new().workers(3).build().unwrap();
         let handle = runtime.handle();
-        let renewer = acme.start(&handle).unwrap();
+        let renewer = start(&handle);
         let acceptor = TlsAcceptor::with_certificates(renewer.certificates()).unwrap();
         let (tell, told) = mpsc::channel();
         let thread = std::thread::spawn(move || {
@@ -682,4 +690,90 @@ fn killed_at(step: usize) {
     let pem = std::fs::read(dir.certificate().unwrap()).unwrap();
     Certificates::from_pem(&pem, &pem).unwrap();
     assert_eq!(ca.issued(), 1, "killed at {step}, {before} issued then");
+}
+
+/// The state directory is made, read and written by the grants of the code
+/// that started the client: whoever's connection asks for a certificate, and
+/// on whatever thread the files are.
+#[cfg(feature = "unstable-grants")]
+mod grants {
+    use super::*;
+    // On Windows no rule for files builds yet.
+    #[cfg(unix)]
+    use giong::grant::Access;
+    use giong::grant::{Grant, GrantBuilder};
+
+    fn start(acme: Acme, grant: GrantBuilder, handle: &giong::Handle) -> std::io::Result<Renewer> {
+        let grant = grant.build().unwrap();
+        giong::block_on(grant.scope(|| async { acme.start(handle) }))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn certificates_come_and_last_where_the_grant_allows_writing() {
+        let ca = Ca::start(Behaviour::default());
+        let around = Dir::new();
+        std::fs::create_dir(&around.0).unwrap();
+        // Not there yet, nor is the directory it is in.
+        let dir = Dir(around.0.join("made/by it"));
+        let grant = || {
+            Grant::builder("renews")
+                .connect("localhost:*")
+                .files(&around.0, Access::ReadWrite)
+        };
+        let started = |acme| Site::start_by(0, |handle| start(acme, grant(), handle).unwrap());
+        let site = started(acme(&ca, &dir));
+        ca.change(|b| b.ports = vec![site.port]);
+        site.ready();
+        let shown = site.shown();
+        wait_until("the end of the order", || dir.files("order-").is_empty());
+        assert!(dir.files("challenge-").is_empty());
+        for path in dir.files("").into_iter().chain([dir.0.clone()]) {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = path.metadata().unwrap().permissions().mode() & 0o777;
+            let own = if path.is_dir() { 0o700 } else { 0o600 };
+            assert_eq!(mode, own, "{}", path.display());
+        }
+        drop(site);
+
+        // The next start has it at once, from the file.
+        ca.change(|b| b.instead = vec![("/", 503, String::new())]);
+        let site = started(acme(&ca, &dir));
+        assert_eq!(site.shown(), shown);
+        assert_eq!(ca.issued(), 1);
+    }
+
+    #[test]
+    fn a_state_directory_that_is_not_granted_is_neither_made_nor_read() {
+        let dir = Dir::new();
+        std::fs::create_dir(&dir.0).unwrap();
+        // What another service keeps there.
+        let kept = dir.0.join("kept");
+        std::fs::create_dir(&kept).unwrap();
+        let cert = rcgen::generate_simple_self_signed([NAMES[0].to_owned()]).unwrap();
+        let pem = cert.key_pair.serialize_pem() + &cert.cert.pem();
+        let name = format!("cert-{:032}.pem", 7);
+        std::fs::write(kept.join(&name), pem).unwrap();
+
+        let runtime = giong::Builder::new().workers(1).build().unwrap();
+        let refused = |at: &std::path::Path, grant: GrantBuilder| {
+            let acme = Acme::new("https://localhost:1/", at)
+                .certificate(NAMES)
+                .agree_to_terms();
+            let e = start(acme, grant, &runtime.handle()).unwrap_err();
+            assert_eq!(giong::error::code(&e), Some(Code::GrantDenied), "{e}");
+        };
+        let nothing = || Grant::builder("nothing");
+        refused(&dir.0.join("made/by/it"), nothing());
+        refused(&kept, nothing());
+        #[cfg(unix)]
+        refused(&kept, nothing().files(&dir.0, Access::ReadOnly));
+        let there: Vec<_> = std::fs::read_dir(&kept).unwrap().collect();
+        assert_eq!(there.len(), 1, "{there:?}");
+        assert_eq!(
+            there[0].as_ref().unwrap().file_name().to_str(),
+            Some(&*name)
+        );
+        assert_eq!(dir.files(""), [kept]);
+    }
 }

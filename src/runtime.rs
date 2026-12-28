@@ -17,6 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::buf::BufPool;
+use crate::companion::{kept_waker, wakes_same};
 #[cfg(unix)]
 use crate::driver::Io;
 use crate::driver::{ChosenBy, Driver, DriverChoice, DriverKind, Park};
@@ -865,6 +866,11 @@ pub(crate) struct Worker {
     draining: Cell<bool>,
     /// Where the main future was started (see [`crate::observe`]).
     main_location: Cell<Location>,
+    /// The thread is under a capability grant, since work under one started
+    /// this runtime on it: a task that is to run under none, such as one that
+    /// connects for a pool made outside, has to say so.
+    #[cfg(feature = "unstable-grants")]
+    pub(crate) under_grant: Cell<bool>,
     /// Registered sources and the profile being gathered.
     pub(crate) observe: observe::Local,
     /// The budget of the task being polled, or null (see [`crate::budget`]).
@@ -1201,6 +1207,8 @@ impl Worker {
             shutdown_grace: cfg.shutdown_grace,
             draining: Cell::new(false),
             main_location: Cell::new(panic::Location::caller()),
+            #[cfg(feature = "unstable-grants")]
+            under_grant: Cell::new(false),
             observe: observe::Local::default(),
             budget: Cell::new(std::ptr::null()),
             io_charges: RefCell::new(Vec::new()),
@@ -1265,12 +1273,16 @@ impl Worker {
         let _teardown = Teardown(self.clone());
 
         // In a learning run (`GIONG_EFFECTS_LEARN`) every task runs under the
-        // learning grant: tasks spawned from this one inherit it.
+        // learning grant: tasks spawned from this one inherit it. A runtime
+        // started by work that already has a chain (which then ends in the
+        // learning grant) keeps that one.
         #[cfg(feature = "unstable-grants")]
-        let fut = crate::grant::InForce {
-            node: crate::sandbox::effects::learning_node(),
+        self.under_grant.set(crate::grant::active());
+        #[cfg(feature = "unstable-grants")]
+        let fut = crate::grant::Under::new(
+            crate::grant::current_node().or_else(crate::sandbox::effects::learning_node),
             fut,
-        };
+        );
         // Declared after the guard, so the main future is dropped *before* the
         // teardown runs and its in-flight I/O is cancelled through the driver.
         let mut fut = pin!(fut);
@@ -3171,13 +3183,13 @@ impl Builder {
     /// `execve`.
     ///
     /// When every connect rule is an address or a range (`connect
-    /// "10.0.0.7:5432"`, `connect_net`, no host names), Linux 7.2.11 also
-    /// keeps the rings' connects to those addresses from start-up (a classic
-    /// BPF filter on io_uring's `connect`), and the seal refuses
-    /// `connect(2)` on an io_uring runtime, so the rings are the only way
-    /// to connect: a library that connects with `std::net` after the seal
-    /// gets `EPERM`. UDP datagrams sent to an address (`send_to`) are not
-    /// filtered.
+    /// 10.0.0.7:5432`, `connect 10.0.0.0/8:5432`, no host names), Linux
+    /// 7.2.11 also keeps the rings' connects to those addresses from
+    /// start-up (a classic BPF filter on io_uring's `connect`), and the
+    /// seal refuses `connect(2)` on an io_uring runtime, so the rings are
+    /// the only way to connect: a library that connects with `std::net`
+    /// after the seal gets `EPERM`. UDP datagrams sent to an address
+    /// (`send_to`) are not filtered.
     ///
     /// Until the seal, a manifest that grants a directory more than the
     /// sandbox's `FileAccess` widens the start-up layers (the rings'
@@ -3187,14 +3199,23 @@ impl Builder {
     /// Seal as soon as start-up is done; a runtime that ends unsealed says so
     /// on stderr.
     ///
+    /// The kernel's rules are the same for the whole process. Outside the
+    /// manifest's directories the seal leaves open what the sandbox of the
+    /// runtime that seals allows, and no more than that of the first runtime
+    /// with the manifest; the other runtimes lose the rest too. For one whose
+    /// sandbox allows less than what the kernel leaves open, before the seal or
+    /// after it, only giong's own check makes the difference: a symbolic link
+    /// in a granted directory gets past it. Do not give the manifest to a
+    /// runtime that must not reach what the first one may.
+    ///
     /// To write the manifest, run the service (or its tests) with
     /// `GIONG_EFFECTS_LEARN=<file>`: the run refuses nothing (the sandbox
     /// is in audit mode) and adds each effect giong checks to `<file>` as a
-    /// manifest line when the runtime ends, for [`Grant::parse`] and for
+    /// manifest line when the runtime ends, for [`GrantBuilder::rules`] and for
     /// `giong sandbox check <manifest> <file>`, which fails a CI run when
     /// the service's effects drift from its manifest.
     ///
-    /// [`Grant::parse`]: crate::grant::Grant::parse
+    /// [`GrantBuilder::rules`]: crate::grant::GrantBuilder::rules
     ///
     /// ```no_run
     /// use giong::grant::{Access, Grant};
@@ -3204,7 +3225,7 @@ impl Builder {
     /// let manifest = Grant::builder("service")
     ///     .files("/srv/data", Access::ReadWrite)
     ///     .listen("0.0.0.0:8080")
-    ///     .connect("db.internal:5432")
+    ///     .connect_private("db.internal:5432")
     ///     .build()?;
     /// giong::Builder::new()
     ///     .sandbox(Sandbox::require().files(FileAccess::ReadOnly))
@@ -3592,6 +3613,11 @@ impl Runtime {
             None
         };
 
+        // Started on a lane thread by work under a capability grant: every
+        // worker is under it, as the one of `block_on` is.
+        #[cfg(feature = "unstable-grants")]
+        let grant = crate::grant::current_node();
+
         let (tx, rx) = mpsc::channel::<io::Result<()>>();
         let mut threads = Vec::with_capacity(n);
         let mut spawn_err = None;
@@ -3609,9 +3635,13 @@ impl Runtime {
             let (f, gate, tx, cfg) = (f.clone(), gate.clone(), tx.clone(), cfg.clone());
             let rt = self.shared.clone();
             let cpu = (pin && !cpus.is_empty()).then(|| cpus[index % cpus.len()]);
+            #[cfg(feature = "unstable-grants")]
+            let grant = grant.clone();
             let spawned = thread::Builder::new()
                 .name(format!("giong-{index}"))
                 .spawn(move || {
+                    #[cfg(feature = "unstable-grants")]
+                    let _grant = grant.as_ref().map(crate::grant::enter);
                     #[cfg(test)]
                     if panic_on_start == Some(index) {
                         panic!("worker {index} failed to start (test)");
@@ -4297,7 +4327,13 @@ impl Handle {
     /// tens of nanoseconds) and adds the time to the place the task was
     /// spawned; [`observe::take_profile`] collects the result on a worker.
     /// Workers notice the change at their next batch of tasks.
+    ///
+    /// Under a capability grant (`giong::grant`, feature `unstable-grants`)
+    /// it changes nothing: what is gathered is not that work's own.
     pub fn set_profiling(&self, on: bool) {
+        if observe::by_granted_work() {
+            return;
+        }
         self.rt.set_measuring(PROFILING, on);
     }
 
@@ -4317,6 +4353,9 @@ impl Handle {
     /// batch of tasks; requests already in flight then are not traced, and
     /// requests still in flight when it is turned off are not counted.
     ///
+    /// Under a capability grant (`giong::grant`, feature `unstable-grants`)
+    /// it changes nothing, as [`set_profiling`](Self::set_profiling).
+    ///
     /// ```
     /// let rt = giong::Builder::new().workers(1).build()?;
     /// let handle = rt.handle();
@@ -4325,6 +4364,9 @@ impl Handle {
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn set_request_tracing(&self, on: bool) {
+        if observe::by_granted_work() {
+            return;
+        }
         if on && !self.is_request_tracing() {
             self.rt.trace_window.fetch_add(1, Ordering::Relaxed);
         }
@@ -4479,14 +4521,14 @@ impl Future for ShutdownSignal {
             if let Some((key, owner)) = registered {
                 if owner == uid {
                     if let Some(waker) = waiters.get_mut(key) {
-                        if !waker.will_wake(cx.waker()) {
-                            _old = mem::replace(waker, cx.waker().clone());
+                        if !wakes_same(waker, cx.waker()) {
+                            _old = mem::replace(waker, kept_waker(cx.waker()));
                         }
                         return Some((key, uid));
                     }
                 }
             }
-            Some((waiters.insert(cx.waker().clone()), uid))
+            Some((waiters.insert(kept_waker(cx.waker())), uid))
         });
         self.key = key;
         match key {

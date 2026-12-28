@@ -46,14 +46,15 @@ use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::panic::AssertUnwindSafe;
 use std::pin::{pin, Pin};
 use std::rc::Rc;
-use std::slice;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use super::fds::Peer;
 use super::UnixDatagram;
+use crate::companion::kept_waker;
 use crate::driver::Io;
 use crate::op::{writable, Op};
-use crate::sys::socket::{SockAddr, SockRef};
+use crate::sys::socket::SockRef;
 
 /// The first pause between two tries of a message that finds no room.
 const FIRST_PAUSE: Duration = Duration::from_millis(1);
@@ -71,7 +72,7 @@ enum Goal<'a> {
     /// while that is used up, nothing gets through to anybody.
     Buffer,
     /// Room at the receiver with this address.
-    Receiver(&'a SockAddr),
+    Receiver(&'a Peer),
 }
 
 /// Says when there is room, to the messages of one socket that wait for it.
@@ -88,7 +89,7 @@ enum Watched {
     Peer,
     Buffer,
     /// The address of a receiver, and a socket that is connected to it.
-    Receiver(SockAddr, UnixDatagram),
+    Receiver(Peer, UnixDatagram),
 }
 
 /// The lookouts of a socket that sends: one for each receiver that messages
@@ -104,7 +105,7 @@ struct Room<'a> {
     fd: RawFd,
     lookouts: &'a Lookouts,
     /// Where to, if not to the peer that it is connected to.
-    to: Option<&'a SockAddr>,
+    to: Option<&'a Peer>,
     /// The lookout, and the message's place in its line.
     lookout: Option<(Rc<Lookout>, u64)>,
     /// The receiver has had its turn (see `wait`).
@@ -131,7 +132,7 @@ struct Room<'a> {
 pub(super) unsafe fn send<'a, T: 'static>(
     fd: RawFd,
     lookouts: &'a Lookouts,
-    to: Option<&'a SockAddr>,
+    to: Option<&'a Peer>,
     io: Io,
     mut data: T,
 ) -> Pin<Box<dyn Future<Output = (i32, T)> + 'a>> {
@@ -156,7 +157,7 @@ pub(super) unsafe fn send<'a, T: 'static>(
 }
 
 impl<'a> Room<'a> {
-    fn new(fd: RawFd, lookouts: &'a Lookouts, to: Option<&'a SockAddr>) -> Self {
+    fn new(fd: RawFd, lookouts: &'a Lookouts, to: Option<&'a Peer>) -> Self {
         Self {
             fd,
             lookouts,
@@ -432,7 +433,7 @@ impl Lookout {
     /// fails.
     fn connect(&self) -> bool {
         match &self.watches {
-            Watched::Receiver(to, socket) => can_watch(socket.sock().connect(to).is_ok()),
+            Watched::Receiver(to, socket) => can_watch(socket.sock().connect(to.addr()).is_ok()),
             Watched::Peer | Watched::Buffer => true,
         }
     }
@@ -442,16 +443,16 @@ impl Watched {
     fn is(&self, goal: Goal<'_>) -> bool {
         match (self, goal) {
             (Self::Peer, Goal::Peer) | (Self::Buffer, Goal::Buffer) => true,
-            (Self::Receiver(at, _), Goal::Receiver(to)) => same(at, to),
+            (Self::Receiver(at, _), Goal::Receiver(to)) => at.is(to),
             _ => false,
         }
     }
 }
 
 /// A new socket that is connected to `to`. `None` if that is not possible.
-fn connected_to(to: &SockAddr) -> Option<UnixDatagram> {
+fn connected_to(to: &Peer) -> Option<UnixDatagram> {
     let socket = UnixDatagram::unbound().ok();
-    let connected = |socket: &UnixDatagram| socket.sock().connect(to).is_ok();
+    let connected = |socket: &UnixDatagram| socket.sock().connect(to.addr()).is_ok();
     // One answer for both steps, also when there was no socket to connect: a
     // replay takes the same way.
     let can = can_watch(socket.as_ref().is_some_and(connected));
@@ -493,7 +494,7 @@ impl Line {
         if self.is_first(place) {
             return Poll::Ready(());
         }
-        let waker = Some(cx.waker().clone());
+        let waker = Some(kept_waker(cx.waker()));
         let mut places = self.places.borrow_mut();
         let at = places.partition_point(|p| p.0 < place);
         let old = std::mem::replace(&mut places[at].1, waker);
@@ -517,14 +518,6 @@ impl Line {
         if let Some(next) = next {
             next.wake();
         }
-    }
-}
-
-fn same(a: &SockAddr, b: &SockAddr) -> bool {
-    // SAFETY: a `SockAddr` holds `len()` bytes from `as_ptr()` on.
-    unsafe {
-        slice::from_raw_parts(a.as_ptr().cast::<u8>(), a.len() as usize)
-            == slice::from_raw_parts(b.as_ptr().cast::<u8>(), b.len() as usize)
     }
 }
 
@@ -563,6 +556,7 @@ fn is_used_up(fd: RawFd) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::socket::SockAddr;
     use std::net::Shutdown;
     use std::os::fd::{AsFd, FromRawFd, OwnedFd};
     use std::path::Path;
@@ -597,7 +591,7 @@ mod tests {
                 .sock()
                 .bind(&SockAddr::unix(&path).unwrap())
                 .unwrap();
-            let to = SockAddr::unix(&path).unwrap();
+            let to = Peer::from(SockAddr::unix(&path).unwrap());
             let sender = UnixDatagram::unbound().unwrap();
             let lookouts = Lookouts::default();
             assert!(lookouts.add(Goal::Receiver(&to)).is_none());
@@ -625,7 +619,7 @@ mod tests {
             let _ = std::fs::remove_file(&path);
             let _receiver = UnixDatagram::bind(&path).unwrap();
             fill(&path);
-            let to = SockAddr::unix(&path).unwrap();
+            let to = Peer::from(SockAddr::unix(&path).unwrap());
             for connected in [false, true] {
                 let sender = UnixDatagram::unbound().unwrap();
                 if connected {
@@ -684,7 +678,7 @@ mod tests {
             let receiver = UnixDatagram::bind(&path).unwrap();
             let sender = UnixDatagram::bind(&own).unwrap();
             let _peer = UnixDatagram::bind(&full).unwrap();
-            let to = SockAddr::unix(&path).unwrap();
+            let to = Peer::from(SockAddr::unix(&path).unwrap());
             let queued = match what {
                 "buffer" | "buffer beside a full peer" => {
                     // The queue of a socket that is connected to the sender
@@ -815,7 +809,7 @@ mod tests {
             }
             let receiver = UnixDatagram::bind(&path).unwrap();
             let sender = UnixDatagram::bind(&own).unwrap();
-            let to = SockAddr::unix(&path).unwrap();
+            let to = Peer::from(SockAddr::unix(&path).unwrap());
             let ours = sender.as_fd().try_clone_to_owned().unwrap();
             let ours = std::os::unix::net::UnixDatagram::from(ours);
             ours.set_nonblocking(true).unwrap();
@@ -912,7 +906,7 @@ mod tests {
                 let done = Rc::new(crate::sync::Semaphore::new(0));
                 for message in 0..3 {
                     let (sender, told, done) = (sender.clone(), told.clone(), done.clone());
-                    let to = SockAddr::unix(&path).unwrap();
+                    let to = Peer::from(SockAddr::unix(&path).unwrap());
                     crate::spawn(async move {
                         let to = (!connected).then_some(&to);
                         let mut room = Room::new(sender.as_raw_fd(), &sender.lookouts, to);
@@ -973,7 +967,7 @@ mod tests {
             let _ = std::fs::remove_file(&path);
             let receiver = UnixDatagram::bind(&path).unwrap();
             let queued = fill(&path);
-            let to = SockAddr::unix(&path).unwrap();
+            let to = Peer::from(SockAddr::unix(&path).unwrap());
             let sender = UnixDatagram::unbound().unwrap();
             let watches = Watched::Receiver(to.clone(), UnixDatagram::from_std(deep));
             let line = Line::default();
@@ -1069,6 +1063,42 @@ mod tests {
             assert_eq!(sent.unwrap(), 9);
             assert_eq!(open(), 0);
             for (_, _, path) in &receivers {
+                let _ = std::fs::remove_file(path);
+            }
+        });
+    }
+
+    /// Under a grant each message has a descriptor of its own for the file of
+    /// the receiver. One lookout does for all of them, and keeps that file
+    /// open: the number may not become another receiver's meanwhile.
+    #[test]
+    #[cfg(feature = "unstable-grants")]
+    #[cfg_attr(miri, ignore = "Miri has no datagram sockets")]
+    fn a_lookout_knows_its_receiver_by_any_descriptor() {
+        crate::block_on(async {
+            let receivers = ["one", "other"].map(|name| {
+                let name = format!("giong-{}-granted-{name}.sock", std::process::id());
+                let path = std::env::temp_dir().canonicalize().unwrap().join(name);
+                let _ = std::fs::remove_file(&path);
+                (UnixDatagram::bind(&path).unwrap(), path)
+            });
+            let [one, other] = receivers.each_ref().map(|(_, path)| path);
+            let granted = |path: &Path| Peer::beneath(path, path).unwrap();
+            let lookouts = Lookouts::default();
+            drop(lookouts.add(Goal::Receiver(&granted(one))).unwrap());
+            for _ in 0..3 {
+                assert!(lookouts.find(Goal::Receiver(&granted(one))).is_some());
+                assert!(lookouts.find(Goal::Receiver(&granted(other))).is_none());
+            }
+            let ungranted = Peer::from(SockAddr::unix(one).unwrap());
+            assert!(lookouts.find(Goal::Receiver(&ungranted)).is_none());
+            drop(lookouts.add(Goal::Receiver(&ungranted)).unwrap());
+            assert!(lookouts.find(Goal::Receiver(&ungranted)).is_some());
+            // Another socket has the path now.
+            std::fs::remove_file(one).unwrap();
+            let _next = UnixDatagram::bind(one).unwrap();
+            assert!(lookouts.find(Goal::Receiver(&granted(one))).is_none());
+            for (_, path) in &receivers {
                 let _ = std::fs::remove_file(path);
             }
         });

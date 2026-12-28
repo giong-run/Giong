@@ -1,0 +1,26 @@
+files / read-only
+files "/" read-write
+run /a
+run "/a"
+run "/a b"	# b
+run "/a#b"
+run "/a # b" # c "d
+run "/a\"b"
+run "/a\\b"
+run "/a\\\"b"
+run "/a\\"
+run "/a\x09b\x0ac\x0d\x7f"
+run "/\xff\xfe"
+run "/srv/caf\xc3\xa9/ti\xe1\xba\xbfng"
+run "/\xe2\x80\xae"
+run "/a\\x41"
+run /...
+run /.a/..b/c.
+run /~/$HOME/%41/*/{a,b}/'c'/`d`/!e;f|g>h&i
+run "/ "
+run "/  a  "
+files "/srv/read-only" read-write
+files /srv/read-only read-only
+files "/srv/a read-only" read-write
+connect_unix "/run/my app.sock"
+connect_unix /run/@app

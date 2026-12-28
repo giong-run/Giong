@@ -1,0 +1,121 @@
+mode	operations	instructions
+connect-addr	2000	16256676
+connect-addr	4000	26064679
+connect-addr	2000	16254169
+connect-addr	4000	26081599
+connect-addr	2000	16248613
+connect-addr	4000	26075691
+connect-addr-scoped	2000	16425455
+connect-addr-scoped	4000	26442861
+connect-addr-scoped	2000	16431392
+connect-addr-scoped	4000	26444121
+connect-addr-scoped	2000	16424201
+connect-addr-scoped	4000	26424998
+connect-addr-granted	2000	16621785
+connect-addr-granted	4000	26846741
+connect-addr-granted	2000	16623570
+connect-addr-granted	4000	26845193
+connect-addr-granted	2000	16629894
+connect-addr-granted	4000	26849789
+connect-addr (feature off)	2000	16040397
+connect-addr (feature off)	4000	25753296
+connect-addr (feature off)	2000	16032187
+connect-addr (feature off)	4000	25742303
+connect-addr (feature off)	2000	16039797
+connect-addr (feature off)	4000	25756717
+connect-name	2000	19699039
+connect-name	4000	32937914
+connect-name	2000	19683602
+connect-name	4000	32918198
+connect-name	2000	19681703
+connect-name	4000	32932643
+connect-name-scoped	2000	19859192
+connect-name-scoped	4000	33290504
+connect-name-scoped	2000	19859682
+connect-name-scoped	4000	33302009
+connect-name-scoped	2000	19864259
+connect-name-scoped	4000	33307825
+connect-name-granted	2000	20337006
+connect-name-granted	4000	34254312
+connect-name-granted	2000	20337700
+connect-name-granted	4000	34245364
+connect-name-granted	2000	20324551
+connect-name-granted	4000	34253565
+connect-name (feature off)	2000	19421359
+connect-name (feature off)	4000	32518462
+connect-name (feature off)	2000	19419059
+connect-name (feature off)	4000	32524774
+connect-name (feature off)	2000	19410089
+connect-name (feature off)	4000	32522336
+open	2000	10339695
+open	4000	14256270
+open	2000	10352688
+open	4000	14283215
+open	2000	10354246
+open	4000	14281359
+open-scoped	2000	10565510
+open-scoped	4000	14701428
+open-scoped	2000	10565720
+open-scoped	4000	14703408
+open-scoped	2000	10565435
+open-scoped	4000	14700168
+open-granted	2000	11137499
+open-granted	4000	15841009
+open-granted	2000	11136087
+open-granted	4000	15839434
+open-granted	2000	11138634
+open-granted	4000	15841608
+open (feature off)	2000	10155022
+open (feature off)	4000	13983488
+open (feature off)	2000	10155296
+open (feature off)	4000	13984223
+open (feature off)	2000	10155401
+open (feature off)	4000	13984118
+metadata	2000	10816062
+metadata	4000	15204213
+metadata	2000	10815852
+metadata	4000	15204108
+metadata	2000	10815432
+metadata	4000	15203624
+metadata-scoped	2000	11026526
+metadata-scoped	4000	15624572
+metadata-scoped	2000	11027897
+metadata-scoped	4000	15624718
+metadata-scoped	2000	11026485
+metadata-scoped	4000	15623773
+metadata-granted	2000	11886617
+metadata-granted	4000	17344115
+metadata-granted	2000	11884202
+metadata-granted	4000	17345439
+metadata-granted	2000	11884663
+metadata-granted	4000	17344599
+metadata (feature off)	2000	10627411
+metadata (feature off)	4000	14931708
+metadata (feature off)	2000	10626991
+metadata (feature off)	4000	14932128
+metadata (feature off)	2000	10626507
+metadata (feature off)	4000	14932128
+spawn	2000	8217818
+spawn	4000	10015351
+spawn	2000	8217896
+spawn	4000	10015816
+spawn	2000	8219092
+spawn	4000	10014211
+spawn-scoped	2000	8430291
+spawn-scoped	4000	10436801
+spawn-scoped	2000	8429620
+spawn-scoped	4000	10432849
+spawn-scoped	2000	8432736
+spawn-scoped	4000	10440567
+spawn-granted	2000	8898538
+spawn-granted	4000	11368098
+spawn-granted	2000	8902914
+spawn-granted	4000	11368958
+spawn-granted	2000	8904180
+spawn-granted	4000	11371542
+spawn (feature off)	2000	8062333
+spawn (feature off)	4000	9794822
+spawn (feature off)	2000	8061464
+spawn (feature off)	4000	9793183
+spawn (feature off)	2000	8060653
+spawn (feature off)	4000	9795943

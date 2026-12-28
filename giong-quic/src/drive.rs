@@ -20,7 +20,8 @@ use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use giong::net::{SendOptions, UdpSocket};
+use giong::companion::kept_waker;
+use giong::net::{Heard, HeardFrom, SendOptions, UdpSocket};
 
 use crate::common::{
     add_waker, datagrams, made, room_to_receive, sent, wake_all, IfPanics, Line, Past, Refused,
@@ -30,7 +31,7 @@ use crate::config::{ClientConfig, ServerConfig, TransportConfig};
 use crate::depth::Depth;
 use crate::engine::{quietly, wake, Bound, Dir, Driven, Engine, Sid};
 use crate::error::{self, Why};
-use crate::native::conn::{Closed, Event, Next};
+use crate::native::conn::{Closed, Connection, Event, Next};
 use crate::native::endpoint::{Endpoint, EndpointConfig, Received};
 use crate::native::frame::code;
 use crate::native::recovery::EcnCodepoint;
@@ -132,6 +133,8 @@ struct Conn {
     /// to another address of the server (RFC 9000, 9), so a datagram that
     /// comes to one is a copy, or its answers are for nobody.
     local: Option<IpAddr>,
+    /// Server: where its datagrams came from.
+    heard: HeardFrom,
     /// Client: where the tokens the server gives for later connections
     /// (NEW_TOKEN) are kept, and the server's name there.
     tokens: Option<(Arc<Tokens>, Box<str>)>,
@@ -166,6 +169,7 @@ impl Conn {
             incoming_bi: VecDeque::new(),
             incoming_uni: VecDeque::new(),
             local: None,
+            heard: HeardFrom::default(),
             tokens: None,
             away: false,
             away_waker: None,
@@ -306,7 +310,7 @@ fn transport_code(code: u64) -> String {
 
 struct Send {
     data: Vec<u8>,
-    to: SocketAddr,
+    to: Heard,
     /// The size of each datagram in `data` but the last; 0 for one.
     segment: usize,
     ecn: u8,
@@ -379,6 +383,11 @@ struct State {
     timers: BinaryHeap<Reverse<(Instant, usize)>>,
 }
 
+/// Where the peer of `conn` is, and where it last answered from.
+fn peer(conn: &Connection) -> (Option<SocketAddr>, Option<SocketAddr>) {
+    (conn.remote_addr(), conn.validated_addr())
+}
+
 impl State {
     fn conn(&mut self, h: usize) -> &mut Conn {
         self.conns[h]
@@ -427,7 +436,7 @@ impl State {
         if !self.wake {
             self.wake = true;
             if let Some(w) = self.driver_waker.take() {
-                w.wake();
+                wake(w);
             }
         }
     }
@@ -450,7 +459,7 @@ impl State {
     fn handle(
         &mut self,
         now: Instant,
-        from: SocketAddr,
+        from: Heard,
         local: Option<IpAddr>,
         ecn: u8,
         data: &mut [u8],
@@ -470,13 +479,20 @@ impl State {
                 self.mark(usize::MAX);
                 continue;
             }
-            match self.ep.handle(now, from, one, ecn, &mut self.answer) {
+            let answer = &mut self.answer;
+            match self.ep.handle(now, from.addr(), one, ecn, answer) {
                 Received::Conn(i) => {
+                    if let Some(Some(c)) = self.conns.get_mut(i) {
+                        if c.incoming {
+                            c.heard.add(from, || peer(self.ep.conn(i)));
+                        }
+                    }
                     self.mark(i);
                 }
                 Received::New(i) => {
                     let mut c = Conn::new(true, self.early_data);
                     c.local = local;
+                    c.heard.add(from, || peer(self.ep.conn(i)));
                     self.put(i, c);
                     self.mark(i);
                     if let Some(i) = self.ep.evicted() {
@@ -561,7 +577,7 @@ impl State {
             }
             match due {
                 Some(t) if t <= now => {
-                    self.ep.conn(i).on_timeout(now);
+                    self.ep.on_timeout(i, now);
                     self.mark(i);
                 }
                 Some(t) => self.arm(i, t, now),
@@ -874,7 +890,7 @@ impl State {
             return false;
         };
         let waiting = self.waiting.iter().chain(&self.sends);
-        let waiting = waiting.filter(|s| !s.past).map(|s| s.to);
+        let waiting = waiting.filter(|s| !s.past).map(|s| s.to.addr());
         self.past.opens(sent, to, waiting)
     }
 
@@ -932,7 +948,7 @@ impl State {
                 self.goes(batch.len(), past);
                 self.sends.push(Send {
                     data: std::mem::replace(&mut batch, next),
-                    to: hto,
+                    to: self.answer_to(i, hto),
                     segment: if count > 1 { size } else { 0 },
                     ecn: hecn,
                     src,
@@ -950,7 +966,7 @@ impl State {
                 self.goes(used, past);
                 self.sends.push(Send {
                     data: batch,
-                    to,
+                    to: self.answer_to(i, to),
                     segment: if count > 1 { size } else { 0 },
                     ecn,
                     src,
@@ -958,6 +974,13 @@ impl State {
                 });
             }
             None => self.spare.push(batch),
+        }
+    }
+
+    fn answer_to(&self, i: usize, to: SocketAddr) -> Heard {
+        match &self.conns[i] {
+            Some(c) => c.heard.answer(to),
+            None => to.into(),
         }
     }
 
@@ -971,7 +994,7 @@ impl State {
 
 /// What woke the driver.
 enum Woke {
-    Datagram(io::Result<(giong::net::Datagram, SocketAddr)>),
+    Datagram(io::Result<(giong::net::Datagram, Heard)>),
     Forwarded(Forwarded),
     Other,
 }
@@ -1034,7 +1057,7 @@ async fn drive((sh, sock, route): Bound<Shared>) {
             continue;
         }
         let first = {
-            let mut recv = pin!(sock.recv_from());
+            let mut recv = pin!(sock.recv_heard());
             let passed = async {
                 match inbox.as_mut() {
                     Some(inbox) => inbox.recv().await,
@@ -1058,7 +1081,7 @@ async fn drive((sh, sock, route): Bound<Shared>) {
                 if st.wake || !st.opened.is_empty() {
                     return Poll::Ready(Woke::Other);
                 }
-                st.driver_waker = Some(cx.waker().clone());
+                st.driver_waker = Some(kept_waker(cx.waker()));
                 Poll::Pending
             })
             .await
@@ -1101,7 +1124,7 @@ async fn drive((sh, sock, route): Bound<Shared>) {
             }
             n += 1;
             next = if n < RECV_BATCH {
-                let mut f = pin!(sock.recv_from());
+                let mut f = pin!(sock.recv_heard());
                 poll_fn(|cx| match f.as_mut().poll(cx) {
                     Poll::Ready(r) => Poll::Ready(Some(r)),
                     Poll::Pending => Poll::Ready(None),
@@ -1127,7 +1150,7 @@ async fn drive((sh, sock, route): Bound<Shared>) {
 fn here(
     sh: &Shared,
     now: Instant,
-    (from, local): (SocketAddr, Option<IpAddr>),
+    (from, local): (Heard, Option<IpAddr>),
     ecn: u8,
     data: &[u8],
     seg: Option<usize>,
@@ -1163,7 +1186,7 @@ fn send_past(sh: &Rc<Shared>, sock: &Rc<UdpSocket>, s: Send) {
 
 /// Sends one batch, or has it wait in a task of its own.
 fn send_now(sh: &Rc<Shared>, sock: &Rc<UdpSocket>, s: Send) {
-    sh.st.borrow_mut().past.waits_next(Some(s.to));
+    sh.st.borrow_mut().past.waits_next(Some(s.to.addr()));
     let mut send = Box::pin(send(sh.clone(), sock.clone(), s));
     let mut cx = std::task::Context::from_waker(Waker::noop());
     if send.as_mut().poll(&mut cx).is_pending() {
@@ -1198,7 +1221,7 @@ async fn send_waiting(sh: Rc<Shared>, sock: Rc<UdpSocket>, first: impl Future<Ou
     loop {
         let next = sh.st.borrow_mut().waiting.pop_front();
         if let Some(next) = next {
-            sh.st.borrow_mut().past.waits_next(Some(next.to));
+            sh.st.borrow_mut().past.waits_next(Some(next.to.addr()));
             sent(send(sh.clone(), sock.clone(), next), full).await;
             continue;
         }
@@ -1226,20 +1249,21 @@ async fn send_waiting(sh: Rc<Shared>, sock: Rc<UdpSocket>, first: impl Future<Ou
 
 /// Sends one batch, then gives its buffer back to the spare ones.
 async fn send(sh: Rc<Shared>, sock: Rc<UdpSocket>, s: Send) {
-    let mut options = SendOptions::new().segment_size(s.segment).ecn(s.ecn);
+    let to = s.to.addr();
+    let mut options = SendOptions::new()
+        .segment_size(s.segment)
+        .ecn(s.ecn)
+        .answers(s.to);
     if let Some(src) = s.src {
         options = options.source(src);
     }
     #[cfg(test)]
     crate::common::slow::room(&sock, s.data.len()).await;
-    let (sent, v) = sock.send_to_with(s.data, s.to, &options).await;
+    let (sent, v) = sock.send_to_with(s.data, to, &options).await;
     if s.segment > 0 && s.segment < v.len() {
         if let Some(refused) = Refused::of(&sent) {
             let options = options.segment_size(0);
-            if refused
-                .one_by_one(&sock, &v, s.segment, s.to, &options)
-                .await
-            {
+            if refused.one_by_one(&sock, &v, s.segment, to, &options).await {
                 sh.st.borrow_mut().segments = 1;
             }
         }
@@ -1308,12 +1332,12 @@ fn on(sock: Rc<UdpSocket>, at: SocketAddr, server: Option<Rc<ServerConfig>>) -> 
     let of = server.as_deref();
     let transport = of.map_or_else(TransportConfig::default, |c| c.transport.clone());
     let route = of.map(|c| Member::join(at, worker, &c.token_key));
-    let tls = of.map(|c| c.endpoint_tls());
-    let mut config = EndpointConfig::new(transport.to_native(), tls, worker);
+    let mut config = EndpointConfig::new(transport.to_native(), None, worker);
     if let Some((member, _)) = &route {
         config.home = member.home();
     }
     if let Some(c) = of {
+        config.server = Some(c.endpoint_tls());
         let key = c.reset_key.at(at);
         config.reset_key = Arc::new(ResetKey::new(&key));
         let mut key = [0; 32];
@@ -1744,7 +1768,7 @@ impl Shared {
             if let Some(e) = c.lost_error() {
                 return Poll::Ready(Err(e));
             }
-            c.streams.entry(id).or_default().read = Some(cx.waker().clone());
+            c.streams.entry(id).or_default().read = Some(kept_waker(cx.waker()));
             Poll::Pending
         })
         .await
@@ -1805,7 +1829,7 @@ impl Shared {
                 let credit = usize::try_from(credit).unwrap_or(usize::MAX);
                 if credit == 0 {
                     conn.wants_credit(id);
-                    c.streams.entry(id).or_default().write = Some(cx.waker().clone());
+                    c.streams.entry(id).or_default().write = Some(kept_waker(cx.waker()));
                     break Poll::Pending;
                 }
                 let room = usize::try_from(conn.write_room()).unwrap_or(usize::MAX);
@@ -1825,8 +1849,9 @@ impl Shared {
                     };
                     turn = Some(at);
                     w.turn = turn;
-                    w.write = Some(cx.waker().clone());
-                    c.room.insert(at, cx.waker().clone());
+                    let waker = kept_waker(cx.waker());
+                    w.write = Some(waker.clone());
+                    c.room.insert(at, waker);
                     break Poll::Pending;
                 }
                 let room = room.min(credit);
@@ -1864,7 +1889,7 @@ impl Shared {
             if conn.send_done(id) {
                 return Poll::Ready(Err(error::stream_closed()));
             }
-            c.streams.entry(id).or_default().write = Some(cx.waker().clone());
+            c.streams.entry(id).or_default().write = Some(kept_waker(cx.waker()));
             Poll::Pending
         })
         .await
@@ -1897,7 +1922,7 @@ impl Shared {
             if let Some(e) = c.lost_error() {
                 return Poll::Ready(Err(e));
             }
-            c.streams.entry(id).or_default().write = Some(cx.waker().clone());
+            c.streams.entry(id).or_default().write = Some(kept_waker(cx.waker()));
             Poll::Pending
         })
         .await
@@ -2008,7 +2033,7 @@ impl Shared {
         let mut st = self.st.borrow_mut();
         let c = st.conn(h);
         c.away = true;
-        c.away_waker = Some(waker.clone());
+        c.away_waker = Some(kept_waker(waker));
         c.streams = StreamMap::default();
         c.waiters = Waiters::default();
         c.uni_waiters = Waiters::default();
@@ -2236,14 +2261,14 @@ mod tests {
                 (st.full, st.slow, st.past) = (true, true, Past::of(50_000));
                 st.waiting.push_back(Send {
                     data: Vec::new(),
-                    to: all[2].1,
+                    to: all[2].1.into(),
                     segment: 0,
                     ecn: 0,
                     src: None,
                     past: false,
                 });
             }
-            let sends: Vec<_> = turn().iter().map(|s| (s.to, s.past)).collect();
+            let sends: Vec<_> = turn().iter().map(|s| (s.to.addr(), s.past)).collect();
             assert_eq!(sends, [(all[1].1, true)]);
             {
                 let mut st = listener.st.borrow_mut();
@@ -2267,7 +2292,7 @@ mod tests {
                 listener.write(*s, id, &[7; 100_000]).await.unwrap();
             }
             let sends = turn();
-            let mut served: Vec<_> = sends.iter().map(|s| s.to).collect();
+            let mut served: Vec<_> = sends.iter().map(|s| s.to.addr()).collect();
             served.dedup();
             // The first in line has sent more than the second.
             assert_eq!(served[..2], [all[0].1, all[1].1]);
@@ -2277,7 +2302,7 @@ mod tests {
             assert!(served.len() < N && listener.st.borrow().wake, "{served:?}");
             // The rest in turns that follow at once.
             for _ in 0..N {
-                served.extend(turn().iter().map(|s| s.to));
+                served.extend(turn().iter().map(|s| s.to.addr()));
             }
             all.iter()
                 .for_each(|(_, a, ..)| assert!(served.contains(a), "{a}"));
@@ -2285,7 +2310,7 @@ mod tests {
 
             listener.st.borrow_mut().full = true;
             listener.close_conn(all[0].0, 0, b"");
-            let sends: Vec<_> = turn().iter().map(|s| s.to).collect();
+            let sends: Vec<_> = turn().iter().map(|s| s.to.addr()).collect();
             assert_eq!(sends, [all[0].1]);
             let mut st = listener.st.borrow_mut();
             // Timers that are over are not looked at every millisecond.
@@ -2297,7 +2322,7 @@ mod tests {
                 let mut d = [0x8a; 1200];
                 d[5] = 8;
                 d[14] = 8;
-                st.handle(Instant::now(), to, None, 0, &mut d, None);
+                st.handle(Instant::now(), to.into(), None, 0, &mut d, None);
                 let answers = std::mem::take(&mut st.sends);
                 st.waiting.extend(answers);
             }
@@ -2316,7 +2341,7 @@ mod tests {
         for mut s in sends {
             let segment = (s.segment > 0).then_some(s.segment);
             let mut st = to.st.borrow_mut();
-            st.handle(now, at, home, 0, &mut s.data, segment);
+            st.handle(now, at.into(), home, 0, &mut s.data, segment);
         }
     }
 
@@ -2380,7 +2405,7 @@ mod tests {
             let to: SocketAddr = "127.0.0.1:9".parse().unwrap();
             let batch = |past| Send {
                 data: vec![7; 100],
-                to,
+                to: to.into(),
                 segment: 0,
                 ecn: 0,
                 src: None,
@@ -2478,7 +2503,7 @@ mod tests {
             ] {
                 let again = Send {
                     data: batch.data.clone(),
-                    to: sh.local_addr().unwrap(),
+                    to: sh.local_addr().unwrap().into(),
                     ..batch
                 };
                 let ms = Duration::from_millis(1);
@@ -2794,7 +2819,7 @@ mod tests {
             let opened = st.ep.conn(s).stats().received_datagrams;
             st.handle(
                 Instant::now(),
-                "203.0.113.66:9999".parse().unwrap(),
+                "203.0.113.66:9999".parse::<SocketAddr>().unwrap().into(),
                 Some([192, 0, 2, 1].into()),
                 0,
                 &mut garbage,
@@ -2824,11 +2849,11 @@ mod tests {
                 let now = Instant::now();
                 st.ep.poll_transmit(c, now, &mut buf).unwrap().len
             };
-            let forged = "203.0.113.66:9999".parse().unwrap();
+            let forged = "203.0.113.66:9999".parse::<SocketAddr>().unwrap();
             let now = Instant::now();
             {
                 let mut st = listener.st.borrow_mut();
-                st.handle(now, forged, None, 0, &mut buf[..n], None);
+                st.handle(now, forged.into(), None, 0, &mut buf[..n], None);
                 st.process(now);
             }
             // What giong-http's server does with a request.
@@ -2866,7 +2891,14 @@ mod tests {
                         let id = StreamId(out.id);
                         assert!(st.ep.conn(s).write(id, Bytes::from_static(b"second")));
                         let n = st.ep.poll_transmit(s, now, &mut buf).unwrap().len;
-                        cl.handle(now, listener_at(&listener), None, 0, &mut buf[..n], None);
+                        cl.handle(
+                            now,
+                            listener_at(&listener).into(),
+                            None,
+                            0,
+                            &mut buf[..n],
+                            None,
+                        );
                     }
                     let n = cl.ep.poll_transmit(c, now, &mut buf).unwrap().len;
                     let mut copy = buf[..n].to_vec();
@@ -2876,8 +2908,8 @@ mod tests {
                         "127.0.0.1:9".parse().unwrap()
                     };
                     let other = Some([127, 0, 0, 2].into());
-                    st.handle(now, from, other, 0, &mut copy, None);
-                    st.handle(now, client, home, 0, &mut buf[..n], None);
+                    st.handle(now, from.into(), other, 0, &mut copy, None);
+                    st.handle(now, client.into(), home, 0, &mut buf[..n], None);
                 }
                 assert!(ep.read(c, in_).await.unwrap().is_some());
                 // The rest of the download.
@@ -2914,7 +2946,7 @@ mod tests {
             datagram[1..9].copy_from_slice(st.ep.conn(s).local_cid());
             for ms in 1..=20_000 {
                 let now = start + Duration::from_millis(ms);
-                st.handle(now, client, None, 0, &mut datagram, None);
+                st.handle(now, client.into(), None, 0, &mut datagram, None);
                 st.process(now);
                 if st.conns[s].is_none() {
                     return;
@@ -3054,14 +3086,14 @@ mod tests {
             let mut half = Endpoint::new(config);
             let now = Instant::now();
             let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-            let elsewhere = "203.0.113.66:6666".parse().unwrap();
+            let elsewhere: SocketAddr = "203.0.113.66:6666".parse().unwrap();
             let mut buf = vec![0; MAX_UDP];
             for name in [&name, &name] {
-                let c = half.connect(now, client.tls.clone(), name.clone(), to);
+                let c = half.connect(now, Arc::clone(&client.tls), name.clone(), to);
                 let c = c.unwrap();
                 while let Some(t) = half.poll_transmit(c, now, &mut buf) {
                     let mut st = listener.st.borrow_mut();
-                    st.handle(now, elsewhere, None, 0, &mut buf[..t.len], None);
+                    st.handle(now, elsewhere.into(), None, 0, &mut buf[..t.len], None);
                 }
             }
             assert_eq!(listener.st.borrow().ep.unaccepted(), 2);
@@ -3096,7 +3128,7 @@ mod tests {
                 taken.push(listener.accept().await.unwrap());
                 let c = loop {
                     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-                    let c = half.connect(Instant::now(), cc.tls.clone(), name, to);
+                    let c = half.connect(Instant::now(), Arc::clone(&cc.tls), name, to);
                     let c = c.unwrap();
                     if half.conn(c).has_0rtt() {
                         break c;
@@ -3108,7 +3140,7 @@ mod tests {
                 let now = Instant::now();
                 while let Some(t) = half.poll_transmit(c, now, &mut buf) {
                     let mut st = listener.st.borrow_mut();
-                    st.handle(now, from, None, 0, &mut buf[..t.len], None);
+                    st.handle(now, from.into(), None, 0, &mut buf[..t.len], None);
                 }
                 taken.push(listener.accept().await.unwrap());
                 assert_eq!(listener.st.borrow().ep.unaccepted(), usize::from(port));
@@ -3136,14 +3168,14 @@ mod tests {
             let mut new = Endpoint::new(config);
             let now = Instant::now();
             let name = "localhost".try_into().unwrap();
-            let c = new.connect(now, client.tls.clone(), name, to).unwrap();
+            let c = new.connect(now, Arc::clone(&client.tls), name, to).unwrap();
             let mut buf = vec![0; MAX_UDP];
             let n = new.poll_transmit(c, now, &mut buf).unwrap().len;
-            let from = "203.0.113.66:6666".parse().unwrap();
+            let from: SocketAddr = "203.0.113.66:6666".parse().unwrap();
             let mut st = listener.st.borrow_mut();
             st.closed = true;
             for ecn in 0..4 {
-                st.handle(now, from, None, ecn, &mut buf[..n], None);
+                st.handle(now, from.into(), None, ecn, &mut buf[..n], None);
             }
             let passed: Vec<_> = st.late.iter().map(|d| d.ecn).collect();
             assert_eq!(passed, [0b00, 0b01, 0b10, 0b11]);
@@ -3223,7 +3255,7 @@ mod tests {
         } else {
             start(crate::proto::bind(at, server)?)
         };
-        Ok(crate::Endpoint { sh })
+        Ok(crate::Endpoint::around(sh))
     }
 
     fn engine(native: bool) -> &'static str {
@@ -3693,7 +3725,7 @@ mod tests {
     impl strangers::Server for Rc<Shared> {
         fn hears(&self, now: Instant, from: SocketAddr, data: &[u8]) -> strangers::Sent {
             let mut st = self.st.borrow_mut();
-            st.handle(now, from, None, 0, &mut data.to_vec(), None);
+            st.handle(now, from.into(), None, 0, &mut data.to_vec(), None);
             goes_out(&mut st)
         }
 
@@ -3754,7 +3786,7 @@ mod tests {
         let mut out = Vec::new();
         for s in std::mem::take(&mut st.sends) {
             let size = if s.segment > 0 { s.segment } else { MAX_UDP };
-            out.extend(s.data.chunks(size).map(|d| (s.to, d.to_vec())));
+            out.extend(s.data.chunks(size).map(|d| (s.to.addr(), d.to_vec())));
         }
         out
     }

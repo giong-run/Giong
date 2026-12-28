@@ -24,13 +24,15 @@
 
 #[cfg(target_os = "linux")]
 mod activation;
-mod addr;
+pub(crate) mod addr;
 mod balance;
 pub(crate) mod dns;
 #[cfg(target_os = "linux")]
-mod fds;
+pub(crate) mod fds;
 #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
 mod handoff;
+#[cfg(feature = "unstable-udp-offload")]
+mod heard;
 // giong dev's socket hand-off: in debug builds, or with the `dev` feature.
 // Elsewhere a stub that refuses to run under giong dev.
 #[cfg(all(unix, any(debug_assertions, feature = "dev")))]
@@ -59,6 +61,9 @@ pub use dns::{Resolver, ResolverConfig};
 pub use fds::{PeerCred, MAX_FDS};
 #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
 pub use handoff::Detached;
+#[cfg(feature = "unstable-udp-offload")]
+#[doc(hidden)]
+pub use heard::{Heard, HeardFrom};
 pub(crate) use sendq::SendQueue;
 pub use splice::SpliceStream;
 pub use udp::{Datagram, UdpSocket};
@@ -818,6 +823,16 @@ impl Drop for ListenSocket {
 /// is sent with a copy.
 const ZERO_COPY_SCRATCH_MAX: usize = 4096;
 
+/// What a stream socket connects to: on Linux an address with what has to
+/// stay as it is until the kernel is done with that. One type for every
+/// socket: with a connect that is generic over it, every TCP connect cost 65
+/// instructions more, also without `unstable-grants` (its future was copied
+/// into its box as a whole; `bench/grants.sh`, feature off).
+#[cfg(target_os = "linux")]
+use fds::Peer as ConnectTo;
+#[cfg(not(target_os = "linux"))]
+use SockAddr as ConnectTo;
+
 /// A connected stream socket: what [`TcpStream`] and [`UnixStream`] share.
 pub(crate) struct StreamSocket {
     sock: ManuallyDrop<Socket>,
@@ -1060,7 +1075,7 @@ impl StreamSocket {
     /// [`nonblocking_sockets`]; [`new_socket`] does as it says).
     pub(crate) async fn connect_new(
         make: impl Fn(bool) -> io::Result<Socket>,
-        addr: SockAddr,
+        addr: ConnectTo,
     ) -> io::Result<Self> {
         let nonblocking = nonblocking_sockets();
         #[cfg(any(target_os = "macos", giong_inject_enobufs))]
@@ -1101,15 +1116,18 @@ impl StreamSocket {
     pub(crate) async fn connect(
         sock: Socket,
         nonblocking: bool,
-        addr: SockAddr,
+        addr: ConnectTo,
     ) -> io::Result<Self> {
         // On the heap so the address the operation points at does not move
         // with the future.
         let addr = KernelBox::new(addr);
+        let to = addr.get();
+        #[cfg(target_os = "linux")]
+        let to = to.addr();
         let io = Io::Connect {
             fd: sock.as_raw_fd(),
-            addr: addr.get().as_ptr() as *const crate::sys::SockAddr,
-            len: addr.get().len(),
+            addr: to.as_ptr() as *const crate::sys::SockAddr,
+            len: to.len(),
             // The driver takes it from here, at the connect's first step.
             nonblocking,
         };
@@ -1123,7 +1141,10 @@ impl StreamSocket {
         // `KernelBox`.
         let (res, _, _addr) = unsafe { Op::new(io, addr) }.await;
         if res < 0 {
-            return Err(send_err(res));
+            let err = send_err(res);
+            #[cfg(target_os = "linux")]
+            let err = _addr.get().explain(err);
+            return Err(err);
         }
         Ok(stream)
     }
@@ -2161,7 +2182,7 @@ impl TcpListener {
         let mut last_err = None;
         for addr in addr::resolved(&addr, "TcpListener::bind")? {
             #[cfg(feature = "unstable-grants")]
-            crate::grant::check(&crate::grant::Effect::Listen(addr))?;
+            crate::grant::check(crate::grant::Effect::listen(addr))?;
             match Self::bind_addr(addr) {
                 Ok(listener) => return Ok(listener),
                 Err(e) => last_err = Some(e),
@@ -2528,6 +2549,54 @@ impl Keepalive {
     }
 }
 
+/// The one of a host's addresses that [`TcpStream::reach`] connected to: the
+/// name may lead to another server next time.
+///
+/// Hidden from the documentation and outside the semver promise: it exists
+/// for `giong-mysql`.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct Reached {
+    /// The name that led there. Only giong makes one of these, after a
+    /// lookup, so that a grant for the name is one for the address.
+    #[cfg(feature = "unstable-grants")]
+    host: Box<str>,
+    addr: SocketAddr,
+}
+
+impl Reached {
+    /// Connects there again. A grant in force is asked about the name, as
+    /// for the first time.
+    ///
+    /// Cancel safe, like [`TcpStream::connect`]: if the future is dropped, the
+    /// socket it opened is closed.
+    pub async fn connect(&self) -> io::Result<TcpStream> {
+        #[cfg(feature = "unstable-grants")]
+        if crate::grant::active() {
+            return self.connect_granted().await;
+        }
+        self.open().await
+    }
+
+    /// Like every other connect through the one `connect_first`, though there
+    /// is one address: called from here too, `connect_addr` would no longer be
+    /// inlined there, and each connect would take some 60 instructions more.
+    async fn open(&self) -> io::Result<TcpStream> {
+        addr::connect_first(vec![self.addr], TcpStream::connect_addr).await
+    }
+
+    #[cfg(feature = "unstable-grants")]
+    async fn connect_granted(&self) -> io::Result<TcpStream> {
+        let (host, port) = (&*self.host, self.addr.port());
+        crate::grant::check_name(host, port)?;
+        crate::grant::check_open(host, port, || Ok(self.addr))?;
+        let mut stream = self.open().await?;
+        let named = crate::grant::has_secrets();
+        stream.peer = named.then(|| Box::new(crate::grant::Peer::new(host, port)));
+        Ok(stream)
+    }
+}
+
 /// A TCP connection.
 ///
 /// All methods take `&self`, so a stream can be shared (e.g. in an `Rc`)
@@ -2577,9 +2646,9 @@ impl TcpStream {
             use addr::sealed::Target;
             match addr.target()? {
                 Target::Host(host, port) => {
-                    let (addrs, secrets) = addr::lookup_granted_for_connect(host, port).await?;
-                    let peer = secrets.then(|| Box::new(crate::grant::Peer::new(host, port)));
-                    (addrs, peer)
+                    let found = addr::lookup_granted_for_connect(host, port).await?;
+                    let named = || Box::new(crate::grant::Peer::new(host, port));
+                    (found.addrs, found.secrets.then(named))
                 }
                 Target::Resolved(addrs) => {
                     for a in &addrs {
@@ -2600,6 +2669,60 @@ impl TcpStream {
             stream.peer = peer;
         }
         Ok(stream)
+    }
+
+    /// [`connect`](Self::connect) to `port` of `host`, and where that went,
+    /// for connecting to the same server once more (`None` if the connection
+    /// is lost already).
+    ///
+    /// Hidden from the documentation and outside the semver promise: it
+    /// exists for `giong-mysql`.
+    #[doc(hidden)]
+    pub async fn reach(host: &str, port: u16) -> io::Result<(Self, Option<Reached>)> {
+        let stream = Self::connect((host, port)).await?;
+        let reached = stream.peer_addr().ok().map(|addr| Reached {
+            #[cfg(feature = "unstable-grants")]
+            host: host.into(),
+            addr,
+        });
+        Ok((stream, reached))
+    }
+
+    /// [`connect`](Self::connect) to `port` of `host`. Calls `left_out` before
+    /// it connects, if `host` leads to addresses that the capability grants in
+    /// force keep the work from: whoever waits for this connection too, and may
+    /// go there, can do better.
+    ///
+    /// Hidden from the documentation and outside the semver promise: it
+    /// exists for `giong-http`.
+    #[doc(hidden)]
+    pub async fn connect_telling(
+        host: &str,
+        port: u16,
+        left_out: impl FnOnce(),
+    ) -> io::Result<Self> {
+        #[cfg(feature = "unstable-grants")]
+        if crate::grant::active() {
+            use addr::sealed::{Sealed, Target};
+            let to = (host, port);
+            if let Target::Host(host, port) = to.target()? {
+                // Boxed, so that this future stays the size it is without the
+                // feature.
+                let connect = async move {
+                    let found = addr::lookup_granted_for_connect(host, port).await?;
+                    if found.left_out {
+                        left_out();
+                    }
+                    let mut stream = addr::connect_first(found.addrs, Self::connect_addr).await?;
+                    let named = || Box::new(crate::grant::Peer::new(host, port));
+                    stream.peer = found.secrets.then(named);
+                    Ok(stream)
+                };
+                return Box::pin(connect).await;
+            }
+        }
+        let _ = left_out;
+        Self::connect((host, port)).await
     }
 
     /// Connects to exactly this address, without name resolution.

@@ -95,7 +95,7 @@ use std::io;
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(unix)]
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -103,7 +103,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use giong::companion::{EntryAt, MadeUnder};
 use giong::error::{Code, Error};
+use giong::grant::{check, Effect};
 use giong::net::{TcpListener, UnixListener};
 use giong::Handle;
 
@@ -234,6 +236,12 @@ impl Config {
     /// `runtime` belongs to. Returns once it is listening; dropping the
     /// returned [`McpServer`] stops it.
     ///
+    /// Started by work under a capability grant (`giong::grant`), it answers
+    /// under that grant, which must let it listen. Of what concerns the whole
+    /// service it then shows less: no grants and refusals of other work, and
+    /// the tools `profile` and `slow_requests` answer with an error. So start
+    /// it where the service starts, outside every grant.
+    ///
     /// # Errors
     ///
     /// [`Code::McpBadAddress`] and [`Code::McpNotLocal`] for the address,
@@ -243,8 +251,15 @@ impl Config {
         let target = runtime.clone();
         let listen = match &self.addr {
             Addr::Tcp(addr) => Listen::Tcp(parse_local(addr)?),
-            Addr::Unix(path) => Listen::Unix(path.clone()),
+            // Found here, where an error can still say what the caller did.
+            Addr::Unix(path) => Listen::Unix(
+                EntryAt::new(path, "create")
+                    .map_err(|e| bind_error(e, &format!("unix:{}", path.display())))?,
+            ),
         };
+        if let Listen::Tcp(addr) = &listen {
+            check(Effect::listen(*addr))?;
+        }
         if let Some(token) = &self.token {
             check_token(token)?;
         } else if (matches!(listen, Listen::Tcp(_)) || cfg!(windows)) && !self.unauthenticated {
@@ -283,6 +298,10 @@ impl Config {
             check_host: matches!(listen, Listen::Tcp(_)),
             snapshot_timeout: self.snapshot_timeout,
         };
+        // The thread has no grants, as it binds an address that they were asked
+        // for above. The server answers for whoever started it: what such work
+        // may not see itself, it does not show.
+        let grants = MadeUnder::new();
         let thread = thread::Builder::new()
             .name("giong-mcp".into())
             .spawn(move || {
@@ -301,7 +320,7 @@ impl Config {
                         let (listener, info) = bound;
                         let _ = tx.send(Ok((giong::handle(), info)));
                         drop(tx);
-                        http::serve(listener, target, settings).await;
+                        grants.run(http::serve(listener, target, settings)).await;
                     });
                 if let Err(e) = ran {
                     let _ = fail.send(Err(e));
@@ -444,8 +463,8 @@ pub struct McpServer {
 #[derive(Clone, Debug)]
 enum Bound {
     Tcp(SocketAddr),
-    /// The path, and the socket file this server created there.
-    Unix(PathBuf, FileId),
+    /// Its place, and the socket file this server created there.
+    Unix(EntryAt, FileId),
 }
 
 /// Tells one file from another at the same path.
@@ -527,7 +546,7 @@ impl McpServer {
     fn place(&self) -> String {
         match &self.bound {
             Bound::Tcp(addr) => format!("http://{addr}/mcp"),
-            Bound::Unix(path, _) => format!("the Unix socket {}", path.display()),
+            Bound::Unix(entry, _) => format!("the Unix socket {}", entry.path().display()),
         }
     }
 
@@ -543,7 +562,7 @@ impl McpServer {
     pub fn unix_path(&self) -> Option<&Path> {
         match &self.bound {
             Bound::Tcp(_) => None,
-            Bound::Unix(path, _) => Some(path),
+            Bound::Unix(entry, _) => Some(entry.path()),
         }
     }
 
@@ -557,10 +576,13 @@ impl McpServer {
         if let Some(thread) = self.thread.take() {
             self.handle.shutdown();
             let _ = thread.join();
-            if let Bound::Unix(path, ours) = &self.bound {
+            if let Bound::Unix(entry, ours) = &self.bound {
                 // Only the socket this server created: a later process may
                 // have replaced it since.
-                remove_if(path, *ours);
+                let _ = entry.with(|path| {
+                    remove_if(path, *ours);
+                    Ok(())
+                });
             }
         }
     }
@@ -582,7 +604,7 @@ impl fmt::Debug for McpServer {
 
 enum Listen {
     Tcp(SocketAddr),
-    Unix(PathBuf),
+    Unix(EntryAt),
 }
 
 pub(crate) enum Listener {
@@ -600,10 +622,12 @@ impl Listen {
                 bound_where_asked(addr, bound).map_err(|e| bind_error(e, &addr.to_string()))?;
                 Ok((Listener::Tcp(listener), Bound::Tcp(bound)))
             }
-            Listen::Unix(path) => {
-                let (listener, id) = bind_unix(&path)
-                    .map_err(|e| bind_error(e, &format!("unix:{}", path.display())))?;
-                Ok((Listener::Unix(listener), Bound::Unix(path, id)))
+            Listen::Unix(entry) => {
+                let given = entry.path();
+                let (listener, id) = entry
+                    .with(|path| bind_unix(path, given))
+                    .map_err(|e| bind_error(e, &format!("unix:{}", given.display())))?;
+                Ok((Listener::Unix(listener), Bound::Unix(entry, id)))
             }
         }
     }
@@ -661,18 +685,18 @@ fn in_use(path: &Path) -> io::Error {
 }
 
 /// Binds a Unix socket at `path`, replacing a stale socket file but no
-/// other file. Windows cannot restrict the file here (see [`Config::unix`]).
+/// other file. An error calls it `given`. Windows cannot restrict the file here (see [`Config::unix`]).
 #[cfg(windows)]
-fn bind_unix(path: &Path) -> io::Result<(UnixListener, FileId)> {
+fn bind_unix(path: &Path, given: &Path) -> io::Result<(UnixListener, FileId)> {
     if std::fs::symlink_metadata(path).is_ok() {
         if !is_socket_file(path) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                format!("{} exists and is not a socket", path.display()),
+                format!("{} exists and is not a socket", given.display()),
             ));
         }
         if !is_stale(path) {
-            return Err(in_use(path));
+            return Err(in_use(given));
         }
         let _ = std::fs::remove_file(path);
     }
@@ -711,9 +735,9 @@ fn is_socket_file(path: &Path) -> bool {
 /// and then linked to `path`, so it is never reachable with looser
 /// permissions, and a live socket at `path` is never replaced: linking
 /// fails if anything is there. A stale socket (nobody listening) is
-/// removed first.
+/// removed first. An error calls it `given`.
 #[cfg(unix)]
-fn bind_unix(path: &Path) -> io::Result<(UnixListener, FileId)> {
+fn bind_unix(path: &Path, given: &Path) -> io::Result<(UnixListener, FileId)> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
@@ -726,20 +750,54 @@ fn bind_unix(path: &Path) -> io::Result<(UnixListener, FileId)> {
     ));
     // A Unix socket path holds at most 107 bytes.
     if tmp.as_os_str().len() > 107 {
-        return bind_in_place(path);
+        return bind_in_place(path, given);
     }
     // Left by an earlier process with the same pid that died right here.
     let _ = std::fs::remove_file(&tmp);
     let listener = UnixListener::bind(&tmp)?;
-    let linked = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-        .and_then(|()| link_over_stale(&tmp, path));
+    let linked = only_ours(&tmp).and_then(|()| link_over_stale(&tmp, path, given));
     let _ = std::fs::remove_file(&tmp);
     let id = linked?;
     Ok((listener, id))
 }
 
+/// Mode `0600` for the socket file `path`, and for nothing else: work that may
+/// write in its directory can put a link in its place at any moment.
+#[cfg(target_os = "linux")]
+fn only_ours(path: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut how = std::fs::File::options();
+    let how = how.read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW);
+    let file = how.open(path)?;
+    if !file.metadata()?.file_type().is_socket() {
+        return Err(io::Error::other("something took the socket file's place"));
+    }
+    // `fchmod` takes no such descriptor.
+    let open = format!("/proc/thread-self/fd/{}", file.as_raw_fd());
+    let mode = std::fs::Permissions::from_mode(0o600);
+    match std::fs::set_permissions(open, mode.clone()) {
+        // No `/proc`: then no work is under a grant that lets it write.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::set_permissions(path, mode),
+        done => done,
+    }
+}
+
+/// As on Linux, where the system has a call for it.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn only_ours(path: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let flags = libc::AT_SYMLINK_NOFOLLOW;
+    // SAFETY: the path ends in a NUL.
+    match unsafe { libc::fchmodat(libc::AT_FDCWD, path.as_ptr(), 0o600, flags) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 #[cfg(unix)]
-fn link_over_stale(tmp: &Path, path: &Path) -> io::Result<FileId> {
+fn link_over_stale(tmp: &Path, path: &Path, given: &Path) -> io::Result<FileId> {
     let id = FileId::at(tmp).ok_or_else(|| io::Error::other("the socket file vanished"))?;
     for _ in 0..2 {
         match std::fs::hard_link(tmp, path) {
@@ -749,11 +807,11 @@ fn link_over_stale(tmp: &Path, path: &Path) -> io::Result<FileId> {
                 if !meta.file_type().is_socket() {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
-                        format!("{} exists and is not a socket", path.display()),
+                        format!("{} exists and is not a socket", given.display()),
                     ));
                 }
                 if !is_stale(path) {
-                    return Err(in_use(path));
+                    return Err(in_use(given));
                 }
                 remove_if(path, FileId::of(&meta));
             }
@@ -761,21 +819,21 @@ fn link_over_stale(tmp: &Path, path: &Path) -> io::Result<FileId> {
         }
     }
     // Replaced again since: someone else is starting on the same path.
-    Err(in_use(path))
+    Err(in_use(given))
 }
 
 /// Where the temporary name would be too long for a socket address: bind
 /// at `path` itself and restrict it right after.
 #[cfg(unix)]
-fn bind_in_place(path: &Path) -> io::Result<(UnixListener, FileId)> {
+fn bind_in_place(path: &Path, given: &Path) -> io::Result<(UnixListener, FileId)> {
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
         if !is_stale(path) {
-            return Err(in_use(path));
+            return Err(in_use(given));
         }
         let _ = std::fs::remove_file(path);
     }
     let listener = UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    only_ours(path)?;
     let id = FileId::at(path).ok_or_else(|| io::Error::other("the socket file vanished"))?;
     Ok((listener, id))
 }
@@ -959,6 +1017,33 @@ mod tests {
                 "{addr}"
             );
         }
+    }
+
+    /// Work that may write in the socket's directory can put a link there
+    /// between the bind and the change of the mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_the_place_of_the_socket_changes_no_other_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("giong-mcp-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |name: &str| std::fs::metadata(dir.join(name)).unwrap().mode() & 0o777;
+        std::fs::write(dir.join("page"), "").unwrap();
+        std::fs::set_permissions(dir.join("page"), PermissionsExt::from_mode(0o644)).unwrap();
+        let other = std::os::unix::net::UnixListener::bind(dir.join("other")).unwrap();
+        std::fs::set_permissions(dir.join("other"), PermissionsExt::from_mode(0o666)).unwrap();
+        for (name, before) in [("page", 0o644), ("other", 0o666)] {
+            let link = dir.join(format!("to-{name}"));
+            std::os::unix::fs::symlink(dir.join(name), &link).unwrap();
+            // macOS changes the mode of the link itself.
+            assert_eq!(only_ours(&link).is_ok(), cfg!(not(target_os = "linux")));
+            assert_eq!(mode(name), before);
+        }
+        let socket = std::os::unix::net::UnixListener::bind(dir.join("s")).unwrap();
+        only_ours(&dir.join("s")).unwrap();
+        assert_eq!(mode("s"), 0o600);
+        drop((other, socket));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

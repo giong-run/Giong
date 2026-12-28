@@ -54,6 +54,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 
+use crate::companion::{kept_waker, wakes_same};
 use crate::sys::socket::{SockRef, Socket, Type};
 
 use super::Accepted;
@@ -312,8 +313,8 @@ pub(crate) fn poll_accept(
 
 fn wait_for_stop(waker: &Waker) {
     if let Ok(mut w) = WAITING.lock() {
-        if !w.iter().any(|x| x.will_wake(waker)) {
-            w.push(waker.clone());
+        if !w.iter().any(|x| wakes_same(x, waker)) {
+            w.push(kept_waker(waker));
         }
     }
     // The stop may have come between this poll's first look and the line

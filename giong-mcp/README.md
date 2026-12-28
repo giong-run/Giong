@@ -51,7 +51,7 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-In code, `giong_mcp::Config::tcp("127.0.0.1:7777").token(secret).start(&handle)` does the same as the environment variables, and `Config::unix(path)` listens on a Unix socket.
+In code, `giong_mcp::Config::tcp("127.0.0.1:7777").token(secret).start(&handle)` does the same as the environment variables, and `Config::unix(path)` listens on a Unix socket. Start the server where the service starts, outside every capability grant (`giong::grant`): started by work under one, it answers under that grant, shows less, and `profile` and `slow_requests` answer with an error.
 
 ## What an agent can ask
 
@@ -61,7 +61,7 @@ In code, `giong_mcp::Config::tcp("127.0.0.1:7777").token(secret).start(&handle)`
 | `workers` | Each worker in detail: counters since start (event-loop turns, polls, sleeps, idle time, spawned tasks), rates over the last second, timers, I/O operations in flight, receive buffers, draining, and the task a blocked worker is stuck in. |
 | `tasks` | Live tasks grouped by the line that spawned them, across workers or for one (`worker`, `limit`). A count that keeps growing at one line is a leak. |
 | `sources` | What registered sources report, summed over workers and per worker: giong-postgres, giong-mysql and giong-redis pools (open, taken, connecting, in flight, waiting, opened, connect errors, timeouts), giong-gateway's models (`waiting`, `broken_streams`) and engines (`in_flight`, `slots`, `healthy`, `failures`, `loading`, and `running` for one it starts), and anything registered with `giong::observe::register`. |
-| `grants` (feature `unstable-grants`) | The capability grants alive in the process (`giong::grant`): label, rules, allowed, refused and audited counts, then the latest decisions, refusals first. For an effect that failed with `GIONG-E0053` or `GIONG-E0054`. Reads only. |
+| `grants` (feature `unstable-grants`) | The capability grants alive in the process (`giong::grant`): label, rules, the names of its secrets, allowed, refused and audited counts, then the latest decisions, refusals first, each with the rule that would have allowed it. For an effect that failed with `GIONG-E0053` or `GIONG-E0054`. Reads only. |
 | `routes` (feature `web`) | The HTTP routes of every giong-web app alive on each worker (method, pattern, parameters, streamed body limit, middleware count, the line that added it), workers serving the same routes grouped. The feature does not pull giong-web in: giong-web hands its routes over through giong, so the two compile side by side. |
 | `profile` | Times every task poll for `duration_ms` (100 to 10,000, default 1,000), then lists the spawn locations the workers spent their time in: polls, total, share of the window, mean and longest poll. |
 | `slow_requests` | Why requests are slow. Traces every request for `duration_ms` (100 to 30,000, default 5,000), then answers per route (`route` narrows it, `limit` caps it): requests, p50, p90, p99 and max, where the time of the requests past `quantile` (default 0.99) went compared with the faster half, a verdict with its evidence, confidence and suggested fix, and the slowest requests in full. |

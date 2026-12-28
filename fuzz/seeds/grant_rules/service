@@ -1,0 +1,12 @@
+# A service, as one is written by hand.
+
+connect api.example.com:443
+connect *.example.org:443     # every name beneath it
+connect_private db.internal:5432
+connect 10.20.0.0/16:8443
+listen 0.0.0.0:8080
+	listen	[::1]:9000   # for the probe
+files /srv/data read-write
+files "/srv/shared docs" read-only
+run /usr/bin/convert
+connect_unix /run/app.sock

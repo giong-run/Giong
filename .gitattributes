@@ -29,3 +29,7 @@ giong-mysql/fuzz/seeds/** binary
 giong-mcp/fuzz/seeds/** binary
 giong-mcp-server/fuzz/seeds/** binary
 giong-gateway/fuzz/seeds/** binary
+fuzz/seeds/grant_rules/** binary
+
+# Manifests are read byte for byte (CRLF included).
+tests/manifests/** -text

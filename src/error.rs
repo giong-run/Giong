@@ -301,6 +301,12 @@ codes! {
     /// cut short, of another version, or describes a connection that cannot
     /// go on. The connection was closed.
     HandoffState = 58, InvalidData, "a connection's hand-over state is not usable";
+    /// A rule of a capability grant is not taken where the grant is built
+    /// (`giong::grant`, `unstable-grants`): it is malformed, would never
+    /// match, or would give something else than it says. The message names
+    /// the grant, the rule and its line, and what to write.
+    #[cfg_attr(not(feature = "unstable-grants"), doc(hidden))]
+    GrantInvalid = 59, InvalidInput, "a rule of the grant is not valid";
 
     // ------------------------------------------------------------ Windows
     /// `UnixListener::bind` on Windows found a file already at the path. A
@@ -1150,7 +1156,13 @@ pub(crate) fn raise(
     message: impl Into<Cow<'static, str>>,
     fix: impl Into<Cow<'static, str>>,
 ) -> io::Error {
-    Error::new(code, message, fix).into()
+    let e = Error::new(code, message, fix);
+    // What `grant::is_refusal` looks for.
+    #[cfg(feature = "unstable-grants")]
+    if matches!(code, Code::GrantDenied | Code::SecretDenied) {
+        return e.with_source(crate::grant::Refusal(code)).into();
+    }
+    e.into()
 }
 
 /// Writes a line to stderr, if somebody still reads that. `eprintln!` panics

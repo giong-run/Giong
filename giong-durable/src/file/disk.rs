@@ -7,6 +7,7 @@ use std::io;
 use std::path::Path;
 use std::rc::Rc;
 
+use giong::companion::{Create, EntryAt, Opening};
 use giong::fs::File;
 use giong::IoBuf;
 
@@ -43,12 +44,20 @@ pub(super) struct Disk {
 /// that time would be told that the file is open in another.
 pub(super) struct Lock(std::fs::File);
 
+/// How the lock's file is opened.
+const HOW: Opening = Opening {
+    create: Create::IfMissing,
+    mode: 0o666,
+    alone: true,
+    ..Opening::WRITE
+};
+
 impl Lock {
     /// Opens `name` and locks it; `None` if another journal holds the lock.
     #[cfg(unix)]
-    pub(super) fn take(options: &std::fs::OpenOptions, name: &Path) -> io::Result<Option<Lock>> {
+    pub(super) fn take(name: &EntryAt) -> io::Result<Option<Lock>> {
         use std::os::fd::AsRawFd;
-        let file = options.open(name)?;
+        let file = name.open(HOW)?;
         // SAFETY: `flock` on a descriptor this function owns.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             let e = io::Error::last_os_error();
@@ -63,11 +72,10 @@ impl Lock {
     /// Opens `name` so that nobody else can while it is open; `None` if
     /// another journal has it open.
     #[cfg(windows)]
-    pub(super) fn take(options: &std::fs::OpenOptions, name: &Path) -> io::Result<Option<Lock>> {
-        use std::os::windows::fs::OpenOptionsExt;
+    pub(super) fn take(name: &EntryAt) -> io::Result<Option<Lock>> {
         /// `ERROR_SHARING_VIOLATION`: open elsewhere, without sharing.
         const SHARING_VIOLATION: i32 = 32;
-        match options.clone().share_mode(0).open(name) {
+        match name.open(HOW) {
             Ok(file) => Ok(Some(Lock(file))),
             Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) => Ok(None),
             Err(e) => Err(e),
@@ -296,14 +304,11 @@ impl Disk {
     }
 
     /// Makes the file and its name durable, for `open`, which is not async.
-    pub(super) fn sync_now(&self, f: &std::fs::File, key: Key, path: &Path) -> io::Result<()> {
+    pub(super) fn sync_now(&self, f: &std::fs::File, key: Key, name: &EntryAt) -> io::Result<()> {
         #[cfg(not(test))]
         let _ = key;
         f.sync_all()?;
-        #[cfg(unix)]
-        std::fs::File::open(directory(path))?.sync_all()?;
-        #[cfg(not(unix))]
-        let _ = path;
+        name.sync_dir()?;
         #[cfg(test)]
         {
             self.event(Event::Sync(key));

@@ -628,6 +628,7 @@ struct Own {
 
 impl Own {
     /// Makes sure a hand-back wakes the task that is waiting.
+    #[allow(clippy::disallowed_methods)] // the server's own tasks
     fn listen(&self, waker: &Waker) {
         let mut mine = self.waker.borrow_mut();
         if mine.as_ref().is_some_and(|mine| mine.will_wake(waker)) {

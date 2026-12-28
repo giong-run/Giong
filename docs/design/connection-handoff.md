@@ -102,10 +102,14 @@ zeroed by ring (as for every connection that closes today).
 
 Grants and the sandbox: binding the path at start uses direct system calls (`bind`,
 `rename`), which the 1.6 sandbox does not restrict (it restricts io_uring); the connect at
-shutdown goes through the ring and is an operation the sandbox allows. Inside a capability
-grant scope the connect to the path needs to be granted; a refused connect makes the
-hand-over fail safe (the old process shuts down as without it). Not yet tested with either
-on. A future seccomp layer ("the ring is the only door") would need the bind done before it
+shutdown goes through the ring and is an operation the sandbox allows (not yet tested).
+Under a capability grant binding the path needs its directory read-write, and a connection
+is served under the grants of the accept loop that takes it up, whichever received it. So
+two servers under different grants need a path each: on one path, a deploy gives each of
+them part of the other's clients. A server under a grant hands none on: the connect needs
+`connect_unix` with the path, and no grant builds with that beneath a directory it may write
+to. The refused connect makes the hand-over fail safe (the old process shuts down as without
+it). A future seccomp layer ("the ring is the only door") would need the bind done before it
 applies.
 
 ## What does not move

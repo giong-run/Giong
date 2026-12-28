@@ -64,6 +64,13 @@ class Which(unittest.TestCase):
     def test_an_import_or_a_blank_line_picks_none(self):
         self.assertEqual(burn.pick(SOURCE, {1, 2}, True), ([], []))
 
+    def test_a_target_gets_the_features_of_a_dependency_that_it_requires(self):
+        # --all-features does not turn them on, and cargo refuses to build the target.
+        needs = {t[:3]: t[5] for t in burn.targets()}
+        cmd = burn.cargo_test("giong-grpc", {("lib", "giong_grpc"), ("test", "grants")}, needs, False)
+        self.assertEqual(cmd[-2:], ["--features", "giong/unstable-grants"])
+        self.assertNotIn("--features", burn.cargo_test("giong-grpc", {("lib", "giong_grpc")}, needs, False))
+
     def test_what_fails_the_burn_in(self):
         self.assertTrue(burn.counts(burn.NEW, "ports"))
         self.assertTrue(burn.counts(burn.EDITED, "paused"))

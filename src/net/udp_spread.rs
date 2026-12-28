@@ -36,6 +36,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread::JoinHandle;
 
+use crate::companion::{kept_waker, wakes_same};
 use crate::sys::socket::Socket;
 
 use super::{INBOX_CONTROL, NAME_LEN, OUT_HEADER, OVERHEAD};
@@ -251,8 +252,8 @@ impl Member {
             slot.bytes -= datagram.len();
             return Poll::Ready(datagram);
         }
-        if !slot.waiters.iter().any(|w| w.will_wake(cx.waker())) {
-            slot.waiters.push(cx.waker().clone());
+        if !slot.waiters.iter().any(|w| wakes_same(w, cx.waker())) {
+            slot.waiters.push(kept_waker(cx.waker()));
         }
         Poll::Pending
     }
@@ -277,13 +278,19 @@ impl Takeover<'_> {
     /// is remembered before the look, and the thread's start is set before
     /// the wakers are taken, so a `false` here is followed by a wake-up.
     pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> bool {
-        if !self.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+        if !self
+            .waker
+            .as_ref()
+            .is_some_and(|w| wakes_same(w, cx.waker()))
+        {
             let old = self.waker.take();
+            // One waker, and a clone: `forget` finds it by what it wakes.
+            let waker = kept_waker(cx.waker());
             let mut slot = lock(&self.member.inbox.slot);
             let other = old.as_ref().map(|old| forget(&mut slot.takeover, old));
-            slot.takeover.push(cx.waker().clone());
+            slot.takeover.push(waker.clone());
             drop(slot);
-            self.waker = Some(cx.waker().clone());
+            self.waker = Some(waker);
             // Without the lock.
             drop((old, other));
         }
@@ -302,6 +309,7 @@ impl Drop for Takeover<'_> {
 }
 
 /// Takes one entry for `waker` out of `wakers`, if the thread left one.
+#[allow(clippy::disallowed_methods)] // a clone of the one to find
 fn forget(wakers: &mut Vec<Waker>, waker: &Waker) -> Option<Waker> {
     let at = wakers.iter().position(|w| w.will_wake(waker))?;
     Some(wakers.swap_remove(at))

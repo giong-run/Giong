@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Wake, Waker};
 use std::time::Instant;
 
+use crate::companion::{kept_waker, wakes_same, Untaken};
 use crate::notify::RunFlag;
 use crate::observe::Location;
 use crate::runtime::{self, lock, Inject, Worker, WorkerShared};
@@ -124,7 +125,7 @@ impl Drop for TaskRef {
 
 /// The waker of a spawned task: a pointer to its block's [`Head`], which
 /// counts the wakers (see [`crate::taskbox`]).
-static TASK_WAKER: RawWakerVTable =
+pub(crate) static TASK_WAKER: RawWakerVTable =
     RawWakerVTable::new(waker_clone, waker_wake, waker_wake_by_ref, waker_drop);
 
 /// # Safety (all four)
@@ -531,6 +532,23 @@ pub struct JoinHandle<T> {
     join_at: u32,
     uid: u64,
     worker_uid: usize,
+    /// The capability grants the task runs under: see `Drop`.
+    #[cfg(feature = "unstable-grants")]
+    grants: Option<std::sync::Arc<crate::grant::Node>>,
+}
+
+// A result nobody took is the task's own to drop: under its grants,
+// wherever the handle is. (Without a handle, or before the task is done,
+// `Granted` drops it.)
+#[cfg(feature = "unstable-grants")]
+impl<T> Drop for JoinHandle<T> {
+    fn drop(&mut self) {
+        if self.grants.is_some() {
+            if let Some(result) = self.state().take() {
+                crate::grant::drop_under(self.grants.as_ref(), || drop(result));
+            }
+        }
+    }
 }
 
 impl<T> JoinHandle<T> {
@@ -596,12 +614,15 @@ impl<T> Future for JoinHandle<T> {
         let state = self.state();
         if state.is_finished() {
             let result = state.take();
-            return Poll::Ready(result.expect("JoinHandle polled after completion"));
+            let result = result.expect("JoinHandle polled after completion");
+            #[cfg(feature = "unstable-grants")]
+            let result = crate::grant::handed_out(result, self.grants.as_ref());
+            return Poll::Ready(result);
         }
         let old = state.waker.take();
         let new = match old {
-            Some(w) if w.will_wake(cx.waker()) => w,
-            _ => cx.waker().clone(),
+            Some(w) if wakes_same(&w, cx.waker()) => w,
+            _ => kept_waker(cx.waker()),
         };
         state.waker.set(Some(new));
         Poll::Pending
@@ -627,7 +648,9 @@ struct RemoteState<T> {
 }
 
 struct RemoteInner<T> {
-    result: Option<Result<T, JoinError>>,
+    /// Until the handle takes it. Of the task: when nobody does, it is
+    /// dropped as that would have dropped it.
+    result: Option<Untaken<Result<T, JoinError>>>,
     finished: bool,
     /// Wakes whoever awaits the handle.
     join_waker: Option<Waker>,
@@ -644,7 +667,7 @@ impl<T> RemoteState<T> {
                 return;
             }
             inner.finished = true;
-            inner.result = Some(result);
+            inner.result = Some(Untaken::new(result));
             _own = inner.task_waker.take();
             inner.join_waker.take()
         };
@@ -706,16 +729,21 @@ impl<T: Send + 'static> RemoteJoinHandle<T> {
         });
         let guard = RemoteGuard(state.clone());
         // The task runs under the capability grant of the work that started
-        // it, on whichever worker it lands.
+        // it, on whichever worker it lands; so does the closure's
+        // destructor, if it never runs.
         #[cfg(feature = "unstable-grants")]
-        let grant = crate::grant::current_node();
+        let f = crate::grant::Untaken::new(f);
         let job = Box::new(move || {
             let guard = guard;
             if guard.0.aborted.load(Ordering::Acquire) {
                 return;
             }
             #[cfg(feature = "unstable-grants")]
-            let _grant = grant.as_ref().map(crate::grant::enter);
+            let (f, grant) = f.take();
+            // Under that grant alone: the worker's thread may be under one of
+            // its own, when granted work runs the runtime.
+            #[cfg(feature = "unstable-grants")]
+            let _grant = crate::grant::enter_only(grant.as_ref());
             if crate::observe::waits::on() {
                 crate::observe::waits::no_task();
             }
@@ -761,7 +789,8 @@ impl<T> Future for RemoteJoinHandle<T> {
         let _old;
         let mut inner = lock(&self.state.inner);
         if let Some(result) = inner.result.take() {
-            return Poll::Ready(result);
+            drop(inner);
+            return Poll::Ready(result.into_result());
         }
         assert!(!inner.finished, "RemoteJoinHandle polled after completion");
         _old = store_waker(&mut inner.join_waker, cx.waker());
@@ -911,9 +940,9 @@ impl<Fut: Future> Future for RemoteTask<Fut> {
             return Poll::Ready(());
         };
         let aborted = match &this.registered {
-            Some(w) if w.will_wake(cx.waker()) => guard.0.aborted.load(Ordering::Acquire),
+            Some(w) if wakes_same(w, cx.waker()) => guard.0.aborted.load(Ordering::Acquire),
             _ => {
-                this.registered = Some(cx.waker().clone());
+                this.registered = Some(kept_waker(cx.waker()));
                 guard.0.register(cx.waker())
             }
         };
@@ -995,10 +1024,9 @@ pub(crate) fn quietly<T>(f: impl FnOnce() -> T) -> Option<T> {
 /// Drops what a panic carried. It is the application's as well, so it may
 /// panic when it is dropped. What that second panic carries is leaked, for
 /// this has to end somewhere.
-#[cfg(not(kani))]
 #[cold]
 #[inline(never)]
-fn drop_payload(payload: Box<dyn Any + Send>) {
+pub(crate) fn drop_payload(payload: Box<dyn Any + Send>) {
     if let Err(last) = panic::catch_unwind(AssertUnwindSafe(move || drop(payload))) {
         std::mem::forget(last);
     }
@@ -1032,7 +1060,8 @@ pub(crate) fn wake_by_ref(waker: &Waker) {
     quietly(|| waker.wake_by_ref());
 }
 
-/// Puts `waker` in `slot`, cloned only when it changed, and returns the one it
+/// Puts `waker` in `slot`, with the capability grants in force (see
+/// [`kept_waker`]), cloned only when it changed, and returns the one it
 /// replaces. Whoever calls this with a lock held or a borrow under way drops
 /// that one after: it may be the last to own what it wakes, and with it the
 /// other end of the very channel whose lock is held.
@@ -1040,8 +1069,8 @@ pub(crate) fn wake_by_ref(waker: &Waker) {
 #[must_use]
 pub(crate) fn store_waker(slot: &mut Option<Waker>, waker: &Waker) -> Option<Waker> {
     match slot {
-        Some(old) if old.will_wake(waker) => None,
-        _ => slot.replace(waker.clone()),
+        Some(old) if wakes_same(old, waker) => None,
+        _ => slot.replace(kept_waker(waker)),
     }
 }
 
@@ -1050,19 +1079,21 @@ pub(crate) fn store_waker(slot: &mut Option<Waker>, waker: &Waker) -> Option<Wak
 /// panic there would come out of the event loop, or leave half done whatever
 /// the driver was at (an operation that is never cancelled, whose buffer the
 /// kernel then writes to when it is long freed). So a kept waker has no
-/// destructor that panics, wherever it is dropped.
+/// destructor that panics, wherever it is dropped. And it is called and
+/// dropped under the capability grants it was kept under (see [`kept_waker`]).
 pub(crate) struct KeptWaker(ManuallyDrop<Waker>);
 
 impl KeptWaker {
-    /// Keeps a clone of `waker`.
+    /// Keeps a clone of `waker`, with the grants in force.
     #[inline(always)]
     pub(crate) fn new(waker: &Waker) -> Self {
-        Self(ManuallyDrop::new(waker.clone()))
+        Self(ManuallyDrop::new(kept_waker(waker)))
     }
 
+    /// Whether this is what [`new`](Self::new) would keep for `waker` now.
     #[inline(always)]
-    pub(crate) fn will_wake(&self, waker: &Waker) -> bool {
-        self.0.will_wake(waker)
+    pub(crate) fn wakes_same(&self, waker: &Waker) -> bool {
+        wakes_same(&self.0, waker)
     }
 
     /// The waker itself, for whoever keeps it from now on.
@@ -1140,39 +1171,66 @@ fn charged(
 }
 
 /// A task spawned under a capability grant: polled with the grant chain of
-/// the task that spawned it in force (see [`crate::grant`]).
+/// the task that spawned it in force (see [`crate::grant`]). Or one spawned
+/// under none by a worker that is under a grant itself
+/// ([`Worker::under_grant`]).
 #[cfg(feature = "unstable-grants")]
 struct Granted {
-    task: TaskBox<dyn Runnable>,
-    node: std::sync::Arc<crate::grant::Node>,
+    /// Dropped by `Drop`, under the grants: with it goes the result, when
+    /// there is no handle any more.
+    task: ManuallyDrop<TaskBox<dyn Runnable>>,
+    node: Option<std::sync::Arc<crate::grant::Node>>,
+}
+
+#[cfg(feature = "unstable-grants")]
+impl Granted {
+    /// `f`, which drops something of the task, under its grants.
+    fn drop_under(&self, f: impl FnOnce()) {
+        if self.node.is_some() {
+            crate::grant::drop_under(self.node.as_ref(), f);
+        } else {
+            let _none = crate::grant::suspend();
+            f();
+        }
+    }
+}
+
+#[cfg(feature = "unstable-grants")]
+impl Drop for Granted {
+    fn drop(&mut self) {
+        // SAFETY: taken here only, and not used after.
+        let task = unsafe { ManuallyDrop::take(&mut self.task) };
+        self.drop_under(|| drop(task));
+    }
 }
 
 #[cfg(feature = "unstable-grants")]
 impl Runnable for Granted {
     fn run(&self, cx: &mut Context<'_>) -> Poll<()> {
-        let _in = crate::grant::enter(&self.node);
+        let _in = crate::grant::enter_only(self.node.as_ref());
         self.task.run(cx)
     }
 
     fn cancel(&self) {
-        self.task.cancel();
+        // The future's destructors are the task's code too.
+        self.drop_under(|| self.task.cancel());
     }
 }
 
-/// `task` wrapped so that its polls run under the grant chain in force.
+/// `task` wrapped so that its polls run under the grant chain in force, or
+/// under none if there is none.
 #[cfg(feature = "unstable-grants")]
 #[cold]
 #[inline(never)]
 fn granted(task: TaskBox<dyn Runnable>) -> TaskBox<dyn Runnable> {
-    match crate::grant::current_node() {
-        // SAFETY: the cast only unsizes.
-        Some(node) => unsafe {
-            let head = task.head();
-            let (id, shared, location) = (head.id(), head.shared, head.location);
-            TaskBox::task(id, shared, location, || Granted { task, node })
-                .unsize(|p| p as *mut Block<dyn Runnable>)
-        },
-        None => task,
+    let node = crate::grant::current_node();
+    // SAFETY: the cast only unsizes.
+    unsafe {
+        let head = task.head();
+        let (id, shared, location) = (head.id(), head.shared, head.location);
+        let task = ManuallyDrop::new(task);
+        TaskBox::task(id, shared, location, || Granted { task, node })
+            .unsize(|p| p as *mut Block<dyn Runnable>)
     }
 }
 
@@ -1262,7 +1320,11 @@ macro_rules! poll_entry {
             let poll = || unsafe { Head::poll(NonNull::new_unchecked($entry.cast_mut()), &mut cx) };
             match panic::catch_unwind(AssertUnwindSafe(poll)) {
                 Ok(Poll::Pending) => false,
-                Ok(Poll::Ready(())) | Err(_) => true,
+                Ok(Poll::Ready(())) => true,
+                Err(payload) => {
+                    drop_payload(payload);
+                    true
+                }
             }
         };
         if let Some(start) = start {
@@ -1307,7 +1369,7 @@ impl Worker {
             // grant a plain spawn could leave would hold nothing. Wrapped
             // the same way as a budget's task, without the future's type.
             #[cfg(feature = "unstable-grants")]
-            let task = if crate::grant::active() {
+            let task = if crate::grant::active() || self.under_grant.get() {
                 granted(task)
             } else {
                 task
@@ -1395,7 +1457,17 @@ impl Worker {
     where
         F: Future + 'static,
     {
-        self.spawn_wrapped(fut, location, move |task| charged(task, charge))
+        self.spawn_wrapped(fut, location, move |task| {
+            // Under the grant of the code that spawns it, as in
+            // `spawn_local`: a budget is not a way out of one.
+            #[cfg(feature = "unstable-grants")]
+            let task = if crate::grant::active() || self.under_grant.get() {
+                granted(task)
+            } else {
+                task
+            };
+            charged(task, charge)
+        })
     }
 
     #[inline(always)]
@@ -1452,6 +1524,8 @@ impl Worker {
             join_at: LocalTask::<F>::JOIN_AT,
             uid,
             worker_uid: self.shared.uid,
+            #[cfg(feature = "unstable-grants")]
+            grants: crate::grant::current_node(),
         }
     }
 

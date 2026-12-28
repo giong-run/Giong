@@ -1,0 +1,26 @@
+1 files read-only /
+2 files read-write /
+3 run /a
+4 run /a
+5 run /a<20>b
+6 run /a<23>b
+7 run /a<20><23><20>b
+8 run /a<22>b
+9 run /a<5c>b
+10 run /a<5c><22>b
+11 run /a<5c>
+12 run /a<09>b<0a>c<0d><7f>
+13 run /<ff><fe>
+14 run /srv/caf<c3><a9>/ti<e1><ba><bf>ng
+15 run /<e2><80><ae>
+16 run /a<5c>x41
+17 run /...
+18 run /.a/..b/c.
+19 run /<7e>/<24>HOME/<25>41/<2a>/<7b>a<2c>b<7d>/<27>c<27>/<60>d<60>/<21>e<3b>f<7c>g<3e>h<26>i
+20 run /<20>
+21 run /<20><20>a<20><20>
+22 files read-write /srv/read-only
+23 files read-only /srv/read-only
+24 files read-write /srv/a<20>read-only
+25 connect_unix /run/my<20>app.sock
+26 connect_unix /run/<40>app

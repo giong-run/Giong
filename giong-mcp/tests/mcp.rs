@@ -14,6 +14,8 @@ use giong::error::Code;
 use giong::observe::{self, Source};
 use giong_json::{json, Value};
 use giong_mcp::Config;
+#[cfg(feature = "unstable-grants")]
+use giong_mcp::McpServer;
 
 /// A listener on the Unix socket `path` made outside giong-mcp, as another
 /// process would make it. Windows' standard library has no Unix sockets.
@@ -1354,28 +1356,28 @@ fn a_panicking_source_is_not_a_stopped_worker() {
 #[cfg(feature = "unstable-grants")]
 #[test]
 fn grants_lists_live_grants_and_their_refusals() {
-    use giong::grant::Grant;
+    use giong::grant::{Grant, Secret};
     with_service(open(), |addr, _| {
         let g = Grant::builder("mcp-test-tool")
             .connect("api.example.com:443")
+            .secret(
+                &Secret::new("API_KEY", "never shown"),
+                "api.example.com:443",
+            )
             .build()
             .unwrap();
         let kept = g.clone();
         giong::block_on(async move {
-            giong::task::Scope::new()
-                .grant(g)
-                .run(async {
-                    let e = giong::net::TcpStream::connect("blocked.example.net:80")
-                        .await
-                        .unwrap_err();
-                    assert_eq!(
-                        giong::error::code(&e),
-                        Some(giong::error::Code::GrantDenied)
-                    );
-                    Ok::<_, std::io::Error>(())
-                })
-                .await
-                .unwrap();
+            g.scope(|| async {
+                let e = giong::net::TcpStream::connect("blocked.example.net:80")
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    giong::error::code(&e),
+                    Some(giong::error::Code::GrantDenied)
+                );
+            })
+            .await;
         });
         for _ in 0..2 {
             let r = tool(addr, "grants", json!({ "limit": 10 }));
@@ -1386,11 +1388,17 @@ fn grants_lists_live_grants_and_their_refusals() {
                 .find(|g| g["label"] == "mcp-test-tool")
                 .unwrap_or_else(|| panic!("the live grant: {r}"));
             assert_eq!(grant["rules"], json!(["connect api.example.com:443"]));
+            let secrets = json!(["API_KEY to api.example.com:443"]);
+            assert_eq!(grant["secrets"], secrets);
+            assert!(!r.to_string().contains("never shown"), "{r}");
             assert_eq!(grant["refused"], 1, "{r}");
             assert_eq!(grant["audit"], false);
-            let refusal = &r["decisions"][0];
+            // Another test of this process may have had one refused since.
+            let decisions = r["decisions"].as_array().unwrap();
+            let refusal = decisions.iter().find(|d| d["grant"] == "mcp-test-tool");
+            let refusal = refusal.unwrap_or_else(|| panic!("its refusal: {r}"));
             assert_eq!(refusal["verdict"], "refused", "{r}");
-            assert_eq!(refusal["grant"], "mcp-test-tool");
+            assert_eq!(refusal["rule"], "connect blocked.example.net:80", "{r}");
             assert!(
                 refusal["target"]
                     .as_str()
@@ -2055,4 +2063,167 @@ fn slow_requests_name_the_route_that_blocks_the_worker() {
             println!("{}", giong_json::to_string_pretty(&answer));
         }
     });
+}
+
+/// Work under a grant sees itself through a server that it started, and not
+/// what that keeps from it: other grants with their refusals, and what is
+/// gathered for whoever watches the service.
+#[cfg(feature = "unstable-grants")]
+#[test]
+fn a_server_shows_what_the_work_that_started_it_may_see() {
+    use giong::grant::Grant;
+    let rt = giong::Builder::new().workers(1).build().unwrap();
+    let service = rt.handle();
+    let (tell, told) = mpsc::channel();
+    /// Ends the service, also when the test fails.
+    struct Stop(giong::Handle);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.shutdown();
+        }
+    }
+    let stop = Stop(service.clone());
+    let test = thread::spawn(move || {
+        let Stop(handle) = &stop;
+        let ((plain, granted), _kept): ((McpServer, McpServer), Grant) = told.recv().unwrap();
+        let look = |server: &McpServer| {
+            let at = server.local_addr().unwrap();
+            let seen = tool(at, "grants", json!({}));
+            let of = |list: &str, key: &str| -> Vec<String> {
+                let all = seen[list].as_array().unwrap().iter();
+                let names = all.map(|one| one[key].as_str().unwrap().to_owned());
+                names.collect()
+            };
+            let overview = tool(at, "overview", json!({}));
+            assert_eq!(overview["workers"].as_array().unwrap().len(), 1);
+            // Says so, rather than that there was nothing.
+            let refused = ["profile", "slow_requests"].map(|name| {
+                let call = json!({ "name": name, "arguments": { "duration_ms": 300 } });
+                let answer = &rpc(at, "tools/call", call)["result"];
+                let text = answer["content"][0]["text"].as_str().unwrap();
+                let refused = text.contains("under a capability grant started this server");
+                assert_eq!(answer["isError"], refused, "{text}");
+                refused
+            });
+            (of("grants", "label"), of("decisions", "grant"), refused)
+        };
+        let all = look(&plain);
+        assert!(all.0.iter().any(|l| l == "tenant"), "{all:?}");
+        assert!(all.1.iter().any(|l| l == "tenant"), "{all:?}");
+        assert_eq!(all.2, [false; 2]);
+        assert!(!handle.is_profiling() && !handle.is_request_tracing());
+        let own = vec!["plugin".to_owned()];
+        assert_eq!(look(&granted), (own.clone(), vec![], [true; 2]));
+        assert!(!handle.is_profiling() && !handle.is_request_tracing());
+        // Also while others gather both: that is not for this work to see.
+        handle.set_profiling(true);
+        handle.set_request_tracing(true);
+        assert_eq!(look(&granted), (own, vec![], [true; 2]));
+        assert!(handle.is_profiling() && handle.is_request_tracing());
+    });
+    rt.run(move |_| {
+        let (service, tell) = (service.clone(), tell.clone());
+        async move {
+            let tenant = Grant::builder("tenant").build().unwrap();
+            let refused = tenant.scope(|| giong::net::TcpStream::connect("192.0.2.1:9"));
+            refused.await.unwrap_err();
+            let plugin = Grant::builder("plugin")
+                .listen("127.0.0.1:0")
+                .build()
+                .unwrap();
+            let start = || open().start(&service).unwrap();
+            let servers = (start(), plugin.scope(|| async { start() }).await);
+            tell.send((servers, tenant)).unwrap();
+            // Something for a profile to show.
+            let _busy = giong::spawn(async {
+                loop {
+                    giong::time::sleep(Duration::from_millis(1)).await;
+                }
+            });
+            giong::shutdown_signal().await;
+        }
+    })
+    .unwrap();
+    test.join().unwrap();
+}
+
+/// The server works under the grants of the work that starts it: that work
+/// needs the grant to listen.
+#[cfg(feature = "unstable-grants")]
+#[test]
+fn starting_a_server_needs_a_grant() {
+    use giong::grant::Grant;
+    let denied = |config: Config| {
+        let e = config.start(&giong::handle()).expect_err("it started");
+        assert_eq!(giong::error::code(&e), Some(Code::GrantDenied), "{e}");
+        assert!(giong::grant::is_refusal(&e), "{e}");
+    };
+    giong::block_on(async {
+        let nothing = Grant::builder("nothing").build().unwrap();
+        let work = async { denied(Config::tcp("127.0.0.1:0").allow_unauthenticated()) };
+        nothing.scope(|| work).await;
+        let listen = Grant::builder("listen").listen("127.0.0.1:0").build();
+        let work = async {
+            let config = Config::tcp("127.0.0.1:0").allow_unauthenticated();
+            drop(config.start(&giong::handle()).unwrap());
+        };
+        listen.unwrap().scope(|| work).await;
+        #[cfg(unix)]
+        {
+            use giong::grant::Access;
+            // A rule names no link, and the directory is behind one on macOS.
+            let tmp = std::env::temp_dir().canonicalize().unwrap();
+            let base = tmp.join(format!("giong-mcp-g-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(base.join("in")).unwrap();
+            std::fs::create_dir_all(base.join("out")).unwrap();
+            let (dir, out) = (base.join("in"), base.join("out"));
+            std::os::unix::fs::symlink(&out, dir.join("link")).unwrap();
+            let grant = Grant::builder("one directory")
+                .files(&dir, Access::ReadWrite)
+                .build()
+                .unwrap();
+            let work = async {
+                denied(Config::unix(out.join("mcp.sock")));
+                denied(Config::unix(dir.join("link/mcp.sock")));
+                assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+                let granted = Config::unix(dir.join("mcp.sock"));
+                drop(granted.start(&giong::handle()).unwrap());
+            };
+            grant.scope(|| work).await;
+            std::fs::remove_dir_all(&base).unwrap();
+        }
+    });
+}
+
+/// The socket file is made, and removed, in the directory the grant was built
+/// for, also when another directory has taken its name.
+#[cfg(all(feature = "unstable-grants", target_os = "linux"))]
+#[test]
+fn a_unix_socket_is_bound_where_it_was_granted() {
+    use giong::grant::{Access, Grant};
+    // A rule names no link, and the directory is behind one on macOS.
+    let tmp = std::env::temp_dir().canonicalize().unwrap();
+    let base = tmp.join(format!("giong-mcp-dir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("run")).unwrap();
+    let (dir, moved) = (base.join("run"), base.join("moved"));
+    let grant = Grant::builder("one directory")
+        .files(&dir, Access::ReadWrite)
+        .build()
+        .unwrap();
+    std::fs::rename(&dir, &moved).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    let count = |dir: &std::path::Path| std::fs::read_dir(dir).unwrap().count();
+    let path = dir.join("mcp.sock");
+    let work = async {
+        let server = Config::unix(&path).start(&giong::handle()).unwrap();
+        assert_eq!(server.unix_path(), Some(&*path));
+        assert_eq!((count(&dir), count(&moved)), (0, 1));
+        drop(unix_connect(&moved.join("mcp.sock")));
+        drop(server);
+        assert_eq!((count(&dir), count(&moved)), (0, 0));
+    };
+    giong::block_on(grant.scope(|| work));
+    std::fs::remove_dir_all(&base).unwrap();
 }

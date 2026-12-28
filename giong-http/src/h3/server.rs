@@ -198,6 +198,7 @@ impl Conn {
     /// may, and the client has not taken them yet. A waiting handler is
     /// not polled (so not started either) until the bytes are taken.
     /// `waiting` is the handler's own note that its task is in `parked`.
+    #[allow(clippy::disallowed_methods)] // the server's own tasks
     fn handlers_wait(&self, cx: &Context<'_>, waiting: &mut bool) -> bool {
         if self.unsent.get() < self.unsent_budget {
             if *waiting {
@@ -223,6 +224,7 @@ impl Conn {
     /// A waiting handler got through, or was dropped: its task leaves the
     /// queue, and, while the bytes are below the budget, the next waiting
     /// handler is woken to check for itself.
+    #[allow(clippy::disallowed_methods)] // the server's own tasks
     fn leave(&self, waker: &Waker) {
         let next = {
             let mut parked = self.parked.borrow_mut();
@@ -1524,6 +1526,7 @@ impl<'c, F: Future<Output = Response>> Call<'c, F> {
     /// Polls the handler, unless handlers of the connection wait (see
     /// [`Conn::handlers_wait`]): its answer is counted against the
     /// connection's budget (by `respond`) before another handler is polled.
+    #[allow(clippy::disallowed_methods)] // the server's own tasks
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Response> {
         let mut waiting = self.waiting.is_some();
         let wait = self.conn.handlers_wait(cx, &mut waiting);

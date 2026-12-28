@@ -626,21 +626,60 @@ Another runtime of this process already started with a sandbox that allows a dif
 "#),
     (53, r#"# GIONG-E0053: the grant refused the effect
 
-Raised by giong's networking (`TcpStream::connect`, `lookup_host`, `Resolver::lookup_ip`, `UdpSocket::connect`, `send_to`, `TcpListener::bind`, `UdpSocket::bind`, `UnixStream::connect`), files (`giong::fs`) and processes (`Command::spawn`), and by `giong::grant::check`, when the work runs under a capability grant (`Scope::grant`, feature `unstable-grants`). In code: `giong::error::Code::GrantDenied`. The error's kind is `PermissionDenied`.
+Raised when work that runs under a capability grant (`Grant::scope`, feature `unstable-grants`) asks giong for an effect the grant does not allow: networking (resolving a name; connecting, binding and sending with TCP, UDP and Unix sockets; taking inherited sockets), files and directories, starting a process, and the sandbox of the process (`sandbox::seal`, `Builder::effects`). The companion crates raise it for effects of their own (giong-http's client for every request, giong-quic for a connection, a certificate file named in a database URL), and `giong::grant::check` for any effect it is asked about. In code: `giong::error::Code::GrantDenied`. The error's kind is `PermissionDenied`.
 
 ## What happened
 
-The work that asked for the effect runs in a scope with a `Grant`, or in a task started from such work, and the grant does not allow it. giong refused it before anything happened: no name was resolved, no socket connected, no file opened, no process started. The message names the grant (its label), the effect, the target, and what the grant allows.
+The work that asked for the effect runs under a `Grant`, or in a task started from such work, and the grant does not allow it. giong refused it before anything happened: no name was resolved, no socket connected, no file opened, no process started. The message names the grant (its label), the effect and the target, and what the grant allows or why giong refused the effect anyway. A target is in double quotes if it has a space, a double quote, a backtick or anything but visible ASCII in it: whatever stands there somebody may have sent, and it is no part of the message.
 
-Every grant in force must allow an effect: a scope inside a granted scope can only narrow what the outer one allows.
+Every grant in force must allow an effect: a grant inside another can only narrow what the outer one allows.
 
-A host name that resolves to a loopback, link-local (such as `169.254.169.254`, the cloud metadata service), unspecified, broadcast or multicast address is refused with this code even when the name is granted, unless a rule names that address (`connect_net`) or the host is `localhost`. That is how DNS rebinding and server-side request forgery are stopped.
+A granted host name does not lead everywhere, since whoever answers for it in DNS chooses where:
+
+- To an address of a private network (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`, `fec0::/10`) it leads only if it was granted with `connect_private`, or if a rule names that address or a range around it.
+- To a special address it does not lead at all: loopback, link-local (such as `169.254.169.254`, the cloud metadata service), multicast and reserved addresses, and clouds' metadata services that giong knows at other addresses. Only a rule that names the one address, with that port, gives it, or for loopback the host `localhost`. A range does not.
+
+Of several answers those that are allowed are used, and the name is refused when there is none. That is how DNS rebinding and server-side request forgery are stopped. An IPv6 address that stands for an IPv4 one (NAT64, 6to4) is judged by that.
+
+A request that giong-http sends through a proxy needs a rule for the host it asks for as well as the one for the proxy.
+
+Some things are refused whatever the rules say, or although a rule names the target:
+
+- **A path through a symbolic link** (in this version also one that stays inside the granted directory), and one that leaves the directory with `..`.
+- **Removing or renaming the granted directory itself**, which changes the directory it is in.
+- **Creating a file with the set-user-ID or set-group-ID bit** in its mode.
+- **A command that sets a variable to a new value**, `PATH` and `LD_PRELOAD` like any other: it could make the granted program run something else. It may leave variables out.
+- **A program without a path**, which would be looked up in `PATH`.
+- **An abstract address of a Unix socket.**
+- **On Windows every path**, as no rule for files or Unix sockets is taken there yet ([GIONG-E0059](E0059.md)).
+
+A grant holds the directory of a rule open, and covers no other that takes its place: in this version giong's functions go on in the old one, wherever that is now. Two grants in force that hold different directories for one path, since it was replaced after the first was built, give nothing there.
+
+`giong::grant::check` asks more of a path than giong's own functions do, since it does not open it: it is absolute, has no `..` in it, and the directory that a rule names is still the one that was there when the grant was built.
+
+A grant that is built under another one cannot name a directory or a program that the outer one does not allow: `build` fails with this code, and does not say whether it exists.
+
+The error of a companion crate carries this code where a grant is behind it (`giong::error::code`, `giong_code()`), and is not transient: trying again gives the same. `giong::grant::is_refusal` says so of any error, however it was wrapped, as long as it passes on its source.
+
+- giong-web answers it with `500`.
+- A gRPC call of giong-grpc fails with the status `INTERNAL`, and `Status::error_code()` is this code. It is not `UNAVAILABLE`, which asks for another try, nor `PERMISSION_DENIED`, which is about the rights of the caller.
+- A step of a giong-durable workflow that fails with it is not tried again. What a step or a workflow failed with is kept in the journal as text, so `is_refusal` does not find a grant in it: ask inside the step.
+
+A process has one sandbox, and the first to ask for it chooses it. So sealing it, and giving a runtime the first effect manifest of the process, are refused with this code whatever the grant allows.
 
 ## How to fix it
 
-- If the work needs this effect, add the rule the message suggests where the grant is built (`.connect("host:port")`, `.files(dir, Access::ReadOnly)`, `.listen(..)`, `.unix(..)`, `.run(..)`), and to every grant around it.
-- To find every rule a piece of work needs, build its grant with `.audit()` and run it once: nothing is refused, and each effect that would be is logged in `giong::grant::decisions()` and once on stderr as a JSON line.
+- If the work needs this effect, add the rule the message suggests where the grant is built, and to every grant around it. It is written as a line of the text that `GrantBuilder::rules` reads: `connect host:port`, `connect_private host:port`, `connect_unix /run/app.sock`, `listen 127.0.0.1:8080`, `files /srv/docs read-only` (or `read-write`), `run /usr/bin/convert`. In code it is the method of that name: `.connect("host:port")`, `.files("/srv/docs", Access::ReadOnly)`.
+- If the message says that a name leads into a private network, and the name is one of yours, write `connect_private` in the place of `connect` for it. If the name is not yours, somebody has pointed it at a host inside.
+- Give the rule as the program writes the target: `localhost:5432` is no rule for `127.0.0.1:5432`, nor the other way round, and `listen("0.0.0.0:8080")` does not allow listening on `127.0.0.1:8080`. (An address that a granted name led to is allowed for a while after the lookup, to all work under that grant. Do not count on it: whether it was looked up depends on what ran before.)
+- For a path through a link, use the path it leads to (`std::fs::canonicalize`, outside the grant), and grant that directory if it is another one. Where the files themselves are links (a ConfigMap volume of Kubernetes, `/etc/ssl/certs`), open them outside the grant and hand them in.
+- For a program, grant and start it by its absolute path, and set its variables for the whole service, or start it from code outside the grant.
+- Seal the process outside every grant, and start the first runtime with `Builder::effects` there (feature `unstable-grants`).
+- To find every rule a piece of work needs, build its grant with `.audit()` and run it once: nothing is refused, and each rule that is missing is one JSON line on stderr, `{"giong":"grant-audit","grant":"..","rule":"connect db.internal:5432","for":"resolve db.internal:5432"}`, with what needed it first. Where no rule would do, `rule` is `null` and `why` has the reason. With the feature `unstable-grants`, the same is in `giong::grant::decisions()`.
+- **Read a rule before you add it.** It says what the work tried, which its input may have chosen, and not what the work needs.
 - If the effect should not happen, find what asked for it: this is the grant doing its job (a prompt-injected tool, a request parameter steering a fetch, a dependency calling home).
+
+How grants are put to use in a service: [grants](../guides/grants.md).
 
 [All error codes](README.md)
 "#),
@@ -654,12 +693,13 @@ Secrets reach work only through a capability grant, bound to destinations: `Gran
 
 - the secret was asked for outside any grant, or a grant in force has no secret of that name (a grant inside another can use only the secrets both have);
 - it was to be written to a connection whose destination it is not bound to;
-- the connection was not made by giong by host name inside a grant (a stream made from an address, or from the standard library), so where it goes is not known.
+- the connection was not made by giong by host name inside a grant (a stream made from an address, or from the standard library), so where it goes is not known;
+- giong-http's client was to send it in a header of a request that goes through a proxy, or whose `Host` header names another host than the one it connects to.
 
 ## How to fix it
 
 - If the destination should get the secret, bind it where the grant is built: `.secret(&secret, "host:port")` (several calls bind several destinations).
-- Connect by name inside the granted scope (`TcpStream::connect("host:port")` or a giong client) and pass that connection to `reveal_to`.
+- Connect by name under the grant (`TcpStream::connect("host:port")` or a giong client) and pass that connection to `reveal_to`.
 - If the request should not go there, find what sent it: a request carrying a key to an unexpected host is what this check exists to stop.
 
 [All error codes](README.md)
@@ -754,6 +794,58 @@ The client of that connection sees it close and connects again.
 - Deploy builds of giong-tls that write the same state format: the version is in the message.
 - Build the old and the new process with the same TLS features (a suite one has and the other lacks cannot be rebuilt).
 - A state from a process of the same build that does not rebuild is a bug in giong: report it with the message.
+
+[All error codes](README.md)
+"#),
+    (59, r#"# GIONG-E0059: a rule of the grant is not valid
+
+Raised by `GrantBuilder::build` (`giong::grant`, feature `unstable-grants`), before any work runs under the grant. In code: `giong::error::Code::GrantInvalid`. The error's kind is `InvalidInput`.
+
+## What happened
+
+A rule of the grant, given to a method of the builder or as a line of a text (`GrantBuilder::rules`), is one that giong does not take: it is malformed, it could never match, or it would allow something else than it says. No grant was made. Nothing is skipped and nothing is guessed at, so that a rule never allows less, or more, than whoever reads it thinks.
+
+The message has the label of the grant, the number of the line if the rule was in a text, the rule, one reason, and what to write in its place:
+
+```text
+GIONG-E0059: grant "plugin:docs": line 3, `connect 10.0.0.7/8:5432`: 10.0.0.7/8 says one address and a range. Fix: write `connect 10.0.0.7:5432` for the address, or `connect 10.0.0.0/8:5432` for the range.
+```
+
+One such rule is named. There may be others.
+
+## How to fix it
+
+Write what the message says. The rules, one a line in a text, or as the argument of the method with the same name:
+
+| Rule | What it takes |
+|---|---|
+| `connect api.example.com:443` | a host with a port, or `*` for any port. `*.example.com:443` is every name beneath `example.com`. Also an address, `10.0.0.7:5432` or `[2001:db8::1]:443`, and a range, `10.0.0.0/8:5432` or `[fd00::/8]:443` |
+| `connect_private db.internal:5432` | a name that may lead into a private network. No address |
+| `connect_unix /run/app.sock` | the path of a Unix socket, which need not be there yet |
+| `listen 0.0.0.0:8080` | one IP address with a port, or 0 for any free port. No name, and no `*` |
+| `files /srv/docs read-only` | a directory that exists, and `read-only` or `read-write` |
+| `run /usr/bin/convert` | the path of a program that exists, without arguments |
+
+- **A port** is a number from 1 to 65535, without a sign or a zero before it.
+- **A range** has nothing after its prefix (`10.0.0.0/8`, not `10.0.0.7/8`). It cannot hold loopback, link-local, multicast or reserved addresses: name the one address (`connect 127.0.0.1:5432`), or the host `localhost`. So there is none for every address, and there is no rule for every host: name the hosts.
+- **An IPv6 address** is in brackets. An IPv4 one is written as such, not as `::ffff:10.0.0.7`.
+- **A path** has one spelling: absolute, without an empty name, `.` or `..`, and without a slash at its end. `base.join(name)` with an empty `name` ends with a slash: check the name first, or the rule would be for all of `base`. There is no `~` and no variable.
+- **A link** in the path of `files` or `connect_unix` is refused: write where it leads, which the message says (`/run/app.sock` for `/var/run/app.sock`, `/srv/app/releases/42` for `/srv/app/current`), and use that path in the work too. Under another grant the message does not say it. On the way to a program links are fine.
+- **A file** is no directory: open it outside the grant and give the work the `File`, or grant the directory it is in, with everything in that.
+- **Files of the kernel** are in no grant: `/`, `/proc`, `/sys`, `/dev` (but `/dev/shm`), and a directory on such a file system, or with one mounted in it (proc, sysfs, cgroups, the devices, message queues and others). They give the memory and the environment of this process, the disks, and the settings of the machine. Open the one file outside the grant.
+- **On Windows** no rule for `files` or `connect_unix` is taken yet: the tests that try to get around one have not run there. Open the file, or connect, outside the grant, and give the work the `File` or the `UnixStream`.
+- **Less beneath more** takes nothing away: `files /srv/docs/keys read-only` beside `files /srv/docs read-write`. Leave the line out, or grant the directories of `/srv/docs` one by one. The message names all such lines.
+- **A socket or a program** beneath a read-write directory of the same grant is one that the work can replace with its own. Keep it in a directory that the work cannot write to.
+- **A program** is a path: `run wc` would be looked up in `PATH`, which can change. The message has the path that it leads to now. And the path leads to the same file each time: not through `/proc`, `/sys` or `/dev`, also not by a link, as `/proc/self/fd/7` is what the work has open there. For the program that is running, take what `std::env::current_exe()` gives.
+- **In a text** a path with a space, `#`, a quote or a backslash in it is in double quotes: `files "/srv/my docs" read-only`. In quotes `\\` is a backslash and `\"` a quote. All that is not visible ASCII is written as its bytes, `\xNN`: `"/srv/caf\xc3\xa9"`. `#` at the start of a line or after a space begins a comment, which may be in any language. Control characters, and characters that change the order in which a line is shown, are refused in comments too: someone may have put them there so that you read another rule than giong does.
+- **A word far off to the right** is refused, since who looks at the line may not see it: at most 16 columns before a word, a tab counting 8. The message has the line to write. Before a comment there may be more.
+- **A first word that giong does not know** may be a rule of a newer version: update giong. The label, audit mode and secrets are not in a text: set them where the grant is built.
+- **More than 1024 rules** are refused: name the directory that the others are in, a range of addresses, or `*.` and the end of the names; or give each piece of the work a grant of its own. A rule that is given twice counts twice here.
+- **A label** is not empty, and has no control character in it, nor one that breaks a line or changes the order in which it is shown.
+
+`giong sandbox check` reads the same text, and answers a line that is no rule with [GIONG-E5028](E5028.md).
+
+How grants are put to use in a service: [grants](../guides/grants.md).
 
 [All error codes](README.md)
 "#),
@@ -5688,12 +5780,13 @@ A run of the service (or of its tests) under `GIONG_EFFECTS_LEARN=<learned>` wro
 
 Once the service calls `giong::sandbox::seal()`, the kernel refuses what the manifest does not name (Landlock, for directories and TCP ports), so this effect would fail in production: the code has started to do something new, or the manifest has fallen behind it.
 
-The comparison follows the grant's own matching: a directory beneath a granted one with as much access, a name a `*.suffix` rule matches, any port for a `*` rule, an address inside a `connect_net` range.
+The comparison follows the grant's own matching: a directory beneath a granted one with as much access, a name a `*.suffix` rule matches, any port for a `*` rule, an address in a range. A range gives no metadata service and no address that stands for another (NAT64, 6to4): those need a rule of their own. A `connect_private` line says that the name led into a private network, and is allowed by `connect_private` alone.
 
 ## How to fix it
 
 - If the service needs it, add the line the finding names to the manifest (or widen a rule: `files /srv/data read-write` covers what is beneath it).
 - If it should not happen, find the code that asked for it: the line names the path, address or program.
+- An effect that no line can say (a program started by its name and not by its path, say) is not in the learned file. The run says on stderr that it left one out.
 - A learned file grows with each process that writes to it: remove it before the learning run, so that old effects do not come back.
 
 [All error codes](README.md)
@@ -5719,12 +5812,14 @@ Raised by the `giong` command (giong-cli): `giong sandbox check`. In JSON output
 
 ## What happened
 
-`giong sandbox check <manifest> <learned>` could not read one of its two files, or a line of one is not a rule. Both files hold one rule per line, in the words `Grant::rules` prints and `Grant::parse` reads; `#` starts a comment.
+`giong sandbox check <manifest> <learned>` could not read one of its two files, or a line of one is not a rule. Both files hold one rule per line, as `Grant::rules` writes them and `GrantBuilder::rules` reads them; `#` at the start of a line or after a space begins a comment. The message says the line and what is wrong with it.
 
 ## How to fix it
 
 - Check the paths: the first is the manifest the service gives `Builder::effects`, the second the file a run under `GIONG_EFFECTS_LEARN=<learned>` wrote (a run that had no effect writes no file).
-- Write each rule as one of: `connect host:port` (`*` for any port, `*.example.com` for every name under it), `connect_net 10.0.0.0/8 port 5432` (or `any port`), `unix /run/app.sock`, `listen 0.0.0.0:8080`, `files /srv/data read-only` (or `read-write`), `run /usr/bin/convert`.
+- Write each rule as one of: `connect host:port` (`*` for any port, `*.example.com` for every name under it), `connect 10.0.0.0/8:5432`, `connect_private host:port` for a name that leads into a private network, `connect_unix /run/app.sock`, `listen 0.0.0.0:8080`, `files /srv/data read-only` (or `read-write`), `run /usr/bin/convert`.
+- Put a path with a space or a `#` in it in quotes: `files "/srv/my docs" read-only`. What else a line may hold is in [GIONG-E0059](E0059.md), with which the service answers the same mistakes.
+- Files of giong before grants had this form have `unix` where it is now `connect_unix`, and `connect_net 10.0.0.0/8 port 5432` where it is `connect 10.0.0.0/8:5432`: make the learned file again.
 - A `secret` rule cannot be in a manifest, which holds no secret bytes: bind secrets with `GrantBuilder::secret` where the grant is built.
 
 [All error codes](README.md)

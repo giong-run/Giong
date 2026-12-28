@@ -63,6 +63,17 @@ pub struct ActivatedSocket {
 /// # Ok::<_, std::io::Error>(())
 /// ```
 pub fn activated_sockets() -> io::Result<Vec<ActivatedSocket>> {
+    // Before they are taken, so that a refusal leaves them for others, and so
+    // does a look at none.
+    #[cfg(feature = "unstable-grants")]
+    if crate::grant::active() && !TAKEN.load(Ordering::SeqCst) {
+        for i in 0..passed() {
+            check_grant(FIRST_FD + i)?;
+        }
+        if passed() == 0 {
+            return Ok(Vec::new());
+        }
+    }
     if TAKEN.swap(true, Ordering::SeqCst) {
         return Err(raise(
             Code::ActivatedSocket,
@@ -72,15 +83,8 @@ pub fn activated_sockets() -> io::Result<Vec<ActivatedSocket>> {
              Arc) with the workers.",
         ));
     }
-    let pid_matches = std::env::var("LISTEN_PID")
-        .ok()
-        .and_then(|p| p.trim().parse::<u32>().ok())
-        .is_some_and(|p| p == std::process::id());
-    let count = std::env::var("LISTEN_FDS")
-        .ok()
-        .and_then(|n| n.trim().parse::<i32>().ok())
-        .unwrap_or(0);
-    if !pid_matches || count <= 0 {
+    let count = passed();
+    if count == 0 {
         return Ok(Vec::new());
     }
     let names: Vec<String> = std::env::var("LISTEN_FDNAMES")
@@ -103,6 +107,70 @@ pub fn activated_sockets() -> io::Result<Vec<ActivatedSocket>> {
         sockets.push(ActivatedSocket { fd, name });
     }
     Ok(sockets)
+}
+
+/// How many descriptors the service manager passed to this process.
+fn passed() -> i32 {
+    let pid_matches = std::env::var("LISTEN_PID")
+        .ok()
+        .and_then(|p| p.trim().parse::<u32>().ok())
+        .is_some_and(|p| p == std::process::id());
+    let count = std::env::var("LISTEN_FDS")
+        .ok()
+        .and_then(|n| n.trim().parse::<i32>().ok())
+        .unwrap_or(0);
+    if pid_matches {
+        count.max(0)
+    } else {
+        0
+    }
+}
+
+/// Checks the inherited descriptor `fd` against the capability grants in
+/// force: as binding a socket to its address would be, which the service
+/// manager did.
+#[cfg(feature = "unstable-grants")]
+fn check_grant(fd: RawFd) -> io::Result<()> {
+    use crate::grant::{self, Asked, Effect};
+    use std::mem::ManuallyDrop;
+    match int_option(fd, libc::SO_DOMAIN) {
+        Ok(libc::AF_INET | libc::AF_INET6) => {
+            // SAFETY: `fd` is an open socket (it has a domain), and is not
+            // closed here.
+            let socket = ManuallyDrop::new(unsafe { std::net::UdpSocket::from_raw_fd(fd) });
+            // The address of any socket of these families, whatever its type.
+            grant::check(Effect::listen(socket.local_addr()?))
+        }
+        Ok(libc::AF_UNIX) => {
+            // SAFETY: as above.
+            let socket = ManuallyDrop::new(unsafe {
+                <std::os::unix::net::UnixDatagram as FromRawFd>::from_raw_fd(fd)
+            });
+            let addr = socket.local_addr()?;
+            match addr.as_pathname() {
+                #[cfg(target_os = "linux")]
+                Some(path) if super::fds::bound_by_descriptor(path) => grant::refuse(
+                    "take",
+                    grant::Target::Words("an inherited Unix socket"),
+                    "it was bound under a grant, in another process, and its address does not \
+                     say where",
+                    "take it where the program starts, outside its grants",
+                ),
+                Some(path) => grant::ask(&Asked::Path {
+                    path,
+                    reach: grant::Reach::Entry,
+                    what: "listen at",
+                }),
+                None => grant::refuse_abstract("listen at"),
+            }
+        }
+        _ => grant::refuse(
+            "take",
+            grant::Target::Words("an inherited descriptor"),
+            "no rule can name a socket of its kind",
+            "take it where the program starts, outside its grants",
+        ),
+    }
 }
 
 /// What a socket is: its address family, type, and whether it listens.

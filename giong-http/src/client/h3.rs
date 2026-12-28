@@ -249,10 +249,21 @@ impl Connection {
         }
     }
 
+    /// The address it goes to.
+    pub(crate) fn peer_addr(&self) -> std::net::SocketAddr {
+        self.shared.quic.remote_addr()
+    }
+
     /// Whether a new request may go on this connection.
     pub(crate) fn is_open(&self) -> bool {
         let state = &self.shared.state;
         state.closed.borrow().is_none() && state.goaway.get().is_none()
+    }
+
+    /// Closes it, as a server or silence would.
+    #[cfg(test)]
+    pub(super) fn close(&self) {
+        self.shared.quic.close(Code::NoError as u32, b"");
     }
 
     /// Sends `req` on a stream of its own, waiting while the server allows
@@ -357,7 +368,9 @@ impl Connection {
                     // the producer's next send fails.
                     return Poll::Ready(());
                 }
-                abandon.waker.set(Some(cx.waker().clone()));
+                abandon
+                    .waker
+                    .set(Some(giong::companion::kept_waker(cx.waker())));
                 upload.as_mut().poll(cx)
             })
             .await;

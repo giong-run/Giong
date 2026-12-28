@@ -126,15 +126,18 @@ impl Decoder {
                     return Poll::Ready(());
                 }
                 let mut list = self.waiting.borrow_mut();
-                if !list.iter().any(|w| w.will_wake(cx.waker())) {
+                if !list
+                    .iter()
+                    .any(|w| giong::companion::wakes_same(w, cx.waker()))
+                {
                     // No more than that wait at once, so one of these has
                     // given up (a request has a time limit), and its waker
                     // keeps the memory of its task. Who still waits comes
                     // back.
                     if list.len() as u64 >= BLOCKED_STREAMS {
-                        list.drain(..).for_each(Waker::wake);
+                        list.drain(..).for_each(crate::wake);
                     }
-                    list.push(cx.waker().clone());
+                    list.push(giong::companion::kept_waker(cx.waker()));
                 }
                 Poll::Pending
             })
@@ -187,7 +190,8 @@ impl Decoder {
                 if self.over.get() || !self.out.borrow().is_empty() {
                     return Poll::Ready(());
                 }
-                self.writer.set(Some(cx.waker().clone()));
+                self.writer
+                    .set(Some(giong::companion::kept_waker(cx.waker())));
                 Poll::Pending
             })
             .await;

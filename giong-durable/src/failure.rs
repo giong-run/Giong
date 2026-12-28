@@ -9,7 +9,8 @@ use std::fmt;
 /// again as its [`Retry`](crate::Retry) says; when the attempts run out, or
 /// at once for a [`permanent`](Failure::permanent) failure, the failure is
 /// recorded and `Run::step` returns it to the workflow. A workflow that
-/// returns one has finished, as failed.
+/// returns one has finished, as failed. What a capability grant refused
+/// (`GIONG-E0053`, `GIONG-E0054`) is permanent by itself.
 ///
 /// Like `giong_web::Error`, it does not implement [`std::error::Error`]:
 /// that is what lets every other error convert into it.
@@ -85,7 +86,7 @@ impl<E: StdError + 'static> From<E> for Failure {
                 Some(own) => format!("{}: {}", own.code(), own.message()),
                 None => e.to_string(),
             },
-            permanent: false,
+            permanent: giong::grant::is_refusal(&e),
             source: Some(Box::new(e)),
         }
     }

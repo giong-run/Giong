@@ -2676,6 +2676,45 @@ fn a_place_in_line_that_is_no_longer_polled_holds_up_nobody() {
     });
 }
 
+/// Whoever was passed over, as nobody polled it, is polled again: it has its
+/// old place in line, before those that came later.
+#[test]
+fn a_place_in_line_is_the_same_after_a_pause() {
+    run(|server| async move {
+        let pool = patient(server.tcp(SCRAM_USER), 1);
+        let taken = pool.get().await.unwrap();
+        let (order, go) = (Rc::new(RefCell::new(Vec::new())), Rc::new(Cell::new(false)));
+        let mut takes = [1, 2, 3].map(|n| -> Call<'static> {
+            let (pool, order, go) = (pool.clone(), order.clone(), go.clone());
+            Box::pin(async move {
+                let _client = pool.get().await?;
+                order.borrow_mut().push(n);
+                while !go.get() {
+                    giong::yield_now().await;
+                }
+                Ok(())
+            })
+        });
+        for take in &mut takes {
+            assert!(waits(take));
+        }
+        let [mut first, second, third] = takes;
+        let later = [second, third].map(|take| giong::spawn(soon(take)));
+        drop(taken);
+        while order.borrow().is_empty() {
+            giong::yield_now().await;
+        }
+        assert_eq!(*order.borrow(), [2], "the first one is passed over");
+        assert!(waits(&mut first), "the second one has the connection");
+        go.set(true);
+        soon(first).await.unwrap();
+        for take in later {
+            take.await.unwrap().unwrap();
+        }
+        assert_eq!(*order.borrow(), [2, 1, 3]);
+    });
+}
+
 /// A connection of the test's own with the advisory lock `key`: a statement of
 /// [`locked`] ends when that closes.
 async fn lock(server: &crate::server::Server, key: i64) -> Client {

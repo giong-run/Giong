@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-giong = { path = ".." }
+giong = { path = "..", features = ["unstable-grants"] }
 
 # Its own workspace, like the benchmark crates: needs nightly and cargo-fuzz.
 [workspace]
@@ -34,6 +34,13 @@ debug = 1
 [[bin]]
 name = "udp_control"
 path = "fuzz_targets/udp_control.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "grant_rules"
+path = "fuzz_targets/grant_rules.rs"
 test = false
 doc = false
 bench = false

@@ -20,6 +20,11 @@
 //! again, and would hold up all the others. For the same reason no single
 //! request is given the turn to open one: whichever in line is polled first,
 //! while nobody opens one and there is room, has it opened.
+//!
+//! Such a task connects under the capability grants of the request that needs
+//! the connection first. If those keep it from some of the addresses of the
+//! host, those who are not under them may do better: they stop waiting for it,
+//! and have another connection opened.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -28,6 +33,7 @@ use std::rc::Rc;
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
+use giong::companion::MadeUnder;
 use giong::JoinHandle;
 
 use super::conn::Conn;
@@ -53,21 +59,79 @@ pub(crate) struct HostPool {
     /// The origin chose HTTP/1.1 the last time a connection was opened,
     /// although HTTP/2 was offered.
     h1_seen: bool,
-    /// The task that opens a connection to an origin expected to speak
-    /// HTTP/2, for all who wait in line.
-    opening: Option<JoinHandle<()>>,
-    /// The last one for all who wait in line could not be opened.
-    failing: bool,
+    /// What opens a connection to an origin expected to speak HTTP/2, for all
+    /// who wait in line.
+    opening: Option<Attempt>,
+    /// The same for those alone who are under these capability grants
+    /// ([`SharedOpening::set_apart`]).
+    apart: Vec<(Attempt, MadeUnder)>,
+    next_attempt: u64,
+    failing: Failing,
+}
+
+/// Whether the last connection that a line waited for could not be opened.
+#[derive(Default)]
+enum Failing {
+    #[default]
+    No,
+    /// One for those alone who are under these capability grants, the last of
+    /// such.
+    Under(MadeUnder),
+    /// One for all in line.
+    All,
+}
+
+impl Failing {
+    /// One could not be opened, `for_all` in line or for those under the
+    /// grants in force.
+    fn note(&mut self, for_all: bool) {
+        match self {
+            _ if for_all => *self = Failing::All,
+            Failing::All => {}
+            Failing::No | Failing::Under(_) => *self = Failing::Under(MadeUnder::new()),
+        }
+    }
+}
+
+/// The task that holds a [`SharedOpening`].
+pub(crate) struct Attempt {
+    id: u64,
+    task: JoinHandle<()>,
+}
+
+impl Attempt {
+    /// `id` is that of the opening ([`SharedOpening::id`]).
+    pub(crate) fn new(id: u64, task: JoinHandle<()>) -> Self {
+        Self { id, task }
+    }
 }
 
 pub(crate) type Shared = Rc<RefCell<HostPool>>;
 
-#[derive(Default)]
 struct Waiter {
     grant: RefCell<Option<Taken>>,
     waker: RefCell<Option<Waker>>,
-    /// It had the connection opened that is being opened now.
-    opener: Cell<bool>,
+    /// The attempt that it had made to open a connection.
+    opener: Cell<Option<u64>>,
+    /// The capability grants that the request was polled under the last time.
+    under: RefCell<MadeUnder>,
+}
+
+impl Waiter {
+    fn is_under(&self, grants: &MadeUnder) -> bool {
+        self.under.borrow().same(grants)
+    }
+}
+
+/// The one in line that had a connection opened, unless it was dropped or got
+/// another.
+pub(crate) struct Opener(Option<Rc<Waiter>>);
+
+impl Opener {
+    /// Nobody in line: the request opened the connection by itself.
+    pub(crate) fn none() -> Self {
+        Self(None)
+    }
 }
 
 /// What [`acquire`] got.
@@ -111,17 +175,71 @@ impl HostPool {
         None
     }
 
-    /// The one in line that had the connection opened that is being opened,
-    /// unless it was dropped or got another. It leaves the line.
-    fn opener(&mut self) -> Option<Rc<Waiter>> {
-        let at = self.waiters.iter().position(|w| w.opener.get())?;
-        self.waiters.remove(at)
+    /// Whether `waiter` waits for a connection that nobody opens.
+    fn lacks_opening(&self, waiter: &Waiter) -> bool {
+        self.opening.is_none()
+            && self.expects_h2()
+            && !self.apart.iter().any(|(_, under)| waiter.is_under(under))
     }
 
-    /// Whether the line waits for a connection that nobody opens.
-    fn needs_opening(&self, max: usize) -> bool {
-        self.opening.is_none() && self.open < max && self.expects_h2()
+    /// The same, where there is a place for one.
+    fn needs_opening(&self, waiter: &Waiter, max: usize) -> bool {
+        self.open < max && self.lacks_opening(waiter)
     }
+
+    /// Whether an opening is only for requests of which none is in line.
+    fn has_unwanted(&self) -> bool {
+        let wanted = |under: &MadeUnder| self.waiters.iter().any(|w| w.is_under(under));
+        self.apart.iter().any(|(_, under)| !wanted(under))
+    }
+
+    /// Takes the openings that nobody in line waits for, to be ended.
+    fn unwanted(&mut self) -> Vec<Attempt> {
+        let mut unwanted = Vec::new();
+        if self.waiters.is_empty() {
+            unwanted.extend(self.opening.take());
+        }
+        for (attempt, under) in std::mem::take(&mut self.apart) {
+            if self.waiters.iter().any(|w| w.is_under(&under)) {
+                self.apart.push((attempt, under));
+            } else {
+                // Nor for the one that had it made, if that is still in line.
+                let made = |w: &&Rc<Waiter>| w.opener.get() == Some(attempt.id);
+                self.waiters
+                    .iter()
+                    .filter(made)
+                    .for_each(|w| w.opener.set(None));
+                unwanted.push(attempt);
+            }
+        }
+        unwanted
+    }
+
+    /// Attempt `id` is over. Whether it was for all in line, and the one there
+    /// that had it made, which leaves the line. One that is under other
+    /// capability grants by now than an attempt that was for some alone has no
+    /// part in it any more.
+    fn over(&mut self, id: u64) -> (bool, Opener) {
+        let for_all = self.opening.as_ref().is_some_and(|a| a.id == id);
+        let mut under = None;
+        if for_all {
+            self.opening = None;
+        } else if let Some(at) = self.apart.iter().position(|(a, _)| a.id == id) {
+            under = Some(self.apart.remove(at).1);
+        }
+        let made = |w: &Rc<Waiter>| {
+            w.opener.get() == Some(id) && under.as_ref().map_or(true, |under| w.is_under(under))
+        };
+        let at = self.waiters.iter().position(made);
+        let opener = Opener(at.and_then(|at| self.waiters.remove(at)));
+        (for_all, opener)
+    }
+}
+
+/// Ends attempts that were taken out of the pool, which is not borrowed: that
+/// drops their [`SharedOpening`]s.
+fn end(attempts: Vec<Attempt>) {
+    attempts.iter().for_each(|attempt| attempt.task.abort());
 }
 
 fn grant(waiter: &Waiter, grant: Taken) {
@@ -137,7 +255,7 @@ fn grant(waiter: &Waiter, grant: Taken) {
 /// knowledge); `h2_offered`, that it is offered HTTP/2 through ALPN, so
 /// that while its first connection is being opened the others wait for it.
 /// `open` starts the task that opens a connection for all in line, which
-/// holds a [`SharedOpening`].
+/// holds a [`SharedOpening`], unless the request is to look in another pool.
 /// Cancel safe: a request dropped while it waits gives its place, or what
 /// it was granted, to the next in line. The last one dropped ends the opening
 /// that it waited for.
@@ -148,7 +266,7 @@ pub(crate) async fn acquire(
     fresh: bool,
     h2: bool,
     h2_offered: bool,
-    open: impl Fn() -> JoinHandle<()>,
+    open: impl Fn() -> Option<Attempt>,
 ) -> Taken {
     let waiter = {
         let mut p = pool.borrow_mut();
@@ -174,7 +292,12 @@ pub(crate) async fn acquire(
                 return Taken::Open;
             }
         }
-        let waiter = Rc::new(Waiter::default());
+        let waiter = Rc::new(Waiter {
+            grant: RefCell::default(),
+            waker: RefCell::default(),
+            opener: Cell::default(),
+            under: RefCell::new(MadeUnder::new()),
+        });
         p.waiters.push_back(waiter.clone());
         waiter
     };
@@ -187,14 +310,27 @@ pub(crate) async fn acquire(
         if let Some(granted) = waiter.grant.borrow_mut().take() {
             return Poll::Ready(granted);
         }
-        *waiter.waker.borrow_mut() = Some(cx.waker().clone());
+        *waiter.waker.borrow_mut() = Some(giong::companion::kept_waker(cx.waker()));
+        // A request may be polled in one grant first and in another later. What
+        // it has opened now is opened under those in force now.
+        *waiter.under.borrow_mut() = MadeUnder::new();
         let mut p = pool.borrow_mut();
-        if p.needs_opening(max) {
+        if p.open >= max && p.lacks_opening(waiter) && p.has_unwanted() {
+            // Its place is for one that somebody waits for.
+            let unwanted = p.unwanted();
+            drop(p);
+            end(unwanted);
+            p = pool.borrow_mut();
+        }
+        if p.needs_opening(waiter, max) {
             p.open += 1;
             drop(p);
-            waiter.opener.set(true);
-            let task = open();
-            pool.borrow_mut().opening = Some(task);
+            let Some(attempt) = open() else {
+                pool.borrow_mut().open -= 1;
+                return Poll::Ready(Taken::Retry);
+            };
+            waiter.opener.set(Some(attempt.id));
+            pool.borrow_mut().opening = Some(attempt);
         }
         Poll::Pending
     })
@@ -264,6 +400,7 @@ fn leave(pool: &Shared) {
 /// A connection that is being opened for all in line, by the task that holds
 /// this. It has a place in `open`. However it ends, the line goes on.
 pub(crate) struct SharedOpening {
+    id: u64,
     pool: Shared,
     route: Route,
     ended: bool,
@@ -271,34 +408,67 @@ pub(crate) struct SharedOpening {
 
 impl SharedOpening {
     pub(crate) fn new(pool: &Shared, route: &Route) -> Self {
+        let mut p = pool.borrow_mut();
+        p.next_attempt += 1;
         Self {
+            id: p.next_attempt,
             pool: pool.clone(),
             route: route.clone(),
             ended: false,
         }
     }
 
+    /// Tells it from the other openings of the pool.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     pub(crate) fn route(&self) -> &Route {
         &self.route
     }
 
+    /// The capability grants in force, those of the request that had it opened,
+    /// keep it from some of the addresses of the host. From now on it is for
+    /// the requests under the same ones alone: the server may answer the others
+    /// at an address where this one does not go.
+    pub(crate) fn set_apart(&self) {
+        let mut p = self.pool.borrow_mut();
+        let Some(attempt) = p.opening.take() else {
+            return;
+        };
+        if attempt.id != self.id {
+            p.opening = Some(attempt);
+            return;
+        }
+        let under = MadeUnder::new();
+        let others = p.waiters.iter().filter(|w| !w.is_under(&under));
+        let wakers: Vec<_> = others.filter_map(|w| w.waker.take()).collect();
+        p.apart.push((attempt, under));
+        drop(p);
+        wakers.into_iter().for_each(crate::wake);
+    }
+
     /// The connection is open, and keeps the place. Returns the pool, to be
     /// told at once what it speaks ([`add_h2`], [`share_h1`]).
-    pub(crate) fn opened(mut self) -> Shared {
+    pub(crate) fn opened(mut self) -> (Shared, Opener) {
         self.ended = true;
         let mut p = self.pool.borrow_mut();
-        p.opening = None;
-        p.failing = false;
+        p.failing = Failing::No;
+        let (_, opener) = p.over(self.id);
         drop(p);
-        self.pool.clone()
+        (self.pool.clone(), opener)
     }
 
     /// The connection could not be opened. The error is for the request that
     /// had it opened, alone: the reason may be what that one may do. The others
     /// try again, `max` connections at most.
     pub(crate) async fn failed(mut self, error: Error, max: usize) {
-        self.pool.borrow_mut().failing = true;
-        self.end(error);
+        // A refusal by a capability grant says nothing about the server.
+        let refused = giong::grant::is_refusal(&error);
+        let for_all = self.end(error);
+        if !refused {
+            self.pool.borrow_mut().failing.note(for_all);
+        }
         leave(&self.pool);
         // They are woken one by one, until one has the next connection opened:
         // all at once, they would do so again after every failure. One that was
@@ -307,10 +477,8 @@ impl SharedOpening {
         loop {
             let next = {
                 let p = self.pool.borrow();
-                if !p.needs_opening(max) {
-                    return;
-                }
-                p.waiters.iter().find_map(|w| w.waker.take())
+                let mut left = p.waiters.iter().filter(|w| p.needs_opening(w, max));
+                left.find_map(|w| w.waker.take())
             };
             let Some(next) = next else { return };
             crate::wake(next);
@@ -318,15 +486,14 @@ impl SharedOpening {
         }
     }
 
-    fn end(&mut self, error: Error) {
+    /// Whether it was for all in line.
+    fn end(&mut self, error: Error) -> bool {
         self.ended = true;
-        let mut p = self.pool.borrow_mut();
-        p.opening = None;
-        let opener = p.opener();
-        drop(p);
-        if let Some(w) = opener {
+        let (for_all, opener) = self.pool.borrow_mut().over(self.id);
+        if let Opener(Some(w)) = opener {
             grant(&w, Taken::Failed(error));
         }
+        for_all
     }
 }
 
@@ -344,19 +511,30 @@ impl Drop for SharedOpening {
     }
 }
 
-/// The HTTP/2 connection with the most room, if one has room.
-pub(crate) fn h2_with_room(pool: &Shared) -> Option<h2::Connection> {
+/// The HTTP/2 connection with the most room of those that have some and are
+/// `given` to the request. [`NotGiven`] if only others have.
+pub(crate) fn h2_with_room(
+    pool: &Shared,
+    given: impl Fn(&h2::Connection) -> bool,
+) -> Result<Option<h2::Connection>, NotGiven> {
     let p = pool.borrow();
-    p.h2.iter()
-        .filter(|(_, c)| c.has_room())
-        .min_by_key(|(_, c)| c.streams())
-        .map(|(_, c)| c.clone())
+    let with_room = || p.h2.iter().map(|(_, c)| c).filter(|c| c.has_room());
+    match with_room().filter(|c| given(c)).min_by_key(|c| c.streams()) {
+        Some(c) => Ok(Some(c.clone())),
+        None if with_room().next().is_some() => Err(NotGiven),
+        None => Ok(None),
+    }
 }
 
-/// Whether the pool holds an HTTP/2 connection that can take requests, now
-/// or once a stream ends.
-pub(crate) fn has_usable_h2(pool: &Shared) -> bool {
-    pool.borrow().h2.iter().any(|(_, c)| c.is_usable())
+/// The connections of a pool are not for this request: its capability grants
+/// do not give the address they go to.
+pub(crate) struct NotGiven;
+
+/// The HTTP/2 connections that can take requests, now or once a stream ends.
+pub(crate) fn usable_h2(pool: &Shared) -> Vec<h2::Connection> {
+    let p = pool.borrow();
+    let usable = p.h2.iter().map(|(_, c)| c).filter(|c| c.is_usable());
+    usable.cloned().collect()
 }
 
 /// The HTTP/2 connections that can take requests and have none in
@@ -370,11 +548,18 @@ pub(crate) fn idle_h2(pool: &Shared) -> Vec<(u64, h2::Connection)> {
         .collect()
 }
 
-/// Whether no connection is open, and the last one that a line waited for
-/// could not be opened.
+/// Whether no connection is open, and the last one that a request with the
+/// capability grants in force waited for could not be opened. It may say no
+/// where requests under several grants wait beside each other: the last failure
+/// of one that was for some alone is all that is known.
 pub(crate) fn is_out_of_reach(pool: &Shared) -> bool {
     let p = pool.borrow();
-    p.failing && p.open == usize::from(p.opening.is_some())
+    let failing = match &p.failing {
+        Failing::No => false,
+        Failing::Under(grants) => grants.same(&MadeUnder::new()),
+        Failing::All => true,
+    };
+    failing && p.open == usize::from(p.opening.is_some()) + p.apart.len()
 }
 
 /// An identifier for the next HTTP/2 connection.
@@ -387,12 +572,12 @@ pub(crate) fn next_h2_id(pool: &Shared) -> u64 {
 /// A connection just opened speaks HTTP/2: it keeps its place in `open`
 /// until it ends ([`h2_closed`]), and everyone in line looks again, the one
 /// that had it opened first.
-pub(crate) fn add_h2(pool: &Shared, id: u64, conn: h2::Connection) {
+pub(crate) fn add_h2(pool: &Shared, id: u64, conn: h2::Connection, opener: Opener) {
     let mut p = pool.borrow_mut();
     p.h2.push((id, conn.clone()));
     p.h2_known = true;
     p.h1_seen = false;
-    if let Some(w) = p.opener() {
+    if let Opener(Some(w)) = opener {
         drop(p);
         grant(&w, Taken::NewH2(conn));
         p = pool.borrow_mut();
@@ -414,11 +599,10 @@ pub(crate) fn opened_h1(pool: &Shared) {
 
 /// As [`opened_h1`], for a connection opened for all in line: it goes to the
 /// one that had it opened, or to the first if that one was dropped.
-pub(crate) fn share_h1(pool: &Shared, conn: Conn, idle_timeout: Duration) {
-    let opener = pool.borrow_mut().opener();
+pub(crate) fn share_h1(pool: &Shared, conn: Conn, opener: Opener, idle_timeout: Duration) {
     match opener {
-        Some(w) => grant(&w, Taken::New(conn)),
-        None => put_back(pool, conn, idle_timeout),
+        Opener(Some(w)) => grant(&w, Taken::New(conn)),
+        Opener(None) => put_back(pool, conn, idle_timeout),
     }
     opened_h1(pool);
 }
@@ -495,14 +679,21 @@ impl Drop for InLine<'_> {
                 let mut p = self.pool.borrow_mut();
                 let before = p.waiters.len();
                 p.waiters.retain(|w| !Rc::ptr_eq(w, &self.waiter));
-                if p.waiters.is_empty() && before > 0 {
-                    let opening = p.opening.take();
+                if p.waiters.len() < before {
+                    let unwanted = p.unwanted();
                     drop(p);
-                    if let Some(opening) = opening {
-                        opening.abort();
-                    }
+                    end(unwanted);
                 }
             }
+        }
+        // It may be the last that an opening was for. If it does not come back
+        // at once, the next that needs the place takes it.
+        let p = self.pool.borrow();
+        if p.has_unwanted() {
+            let mut left = p.waiters.iter().filter(|w| p.lacks_opening(w));
+            let next = left.find_map(|w| w.waker.take());
+            drop(p);
+            next.into_iter().for_each(crate::wake);
         }
     }
 }
@@ -524,11 +715,11 @@ mod tests {
     /// What a request gets whose opening `task` does.
     async fn taken(task: impl Fn(SharedOpening) -> JoinHandle<()>) -> (Shared, Taken) {
         let pool = Shared::default();
-        let route = Route {
-            origin: Url::parse("http://localhost/").unwrap().origin(),
-            proxy: None,
+        let route = Route::new(Url::parse("http://localhost/").unwrap().origin(), None);
+        let open = || {
+            let opening = SharedOpening::new(&pool, &route);
+            Some(Attempt::new(opening.id(), task(opening)))
         };
-        let open = || task(SharedOpening::new(&pool, &route));
         let idle = Duration::from_secs(60);
         let wait = acquire(&pool, 1, idle, false, true, false, open);
         let taken = giong::time::timeout(Duration::from_secs(30), wait).await;
@@ -549,5 +740,177 @@ mod tests {
             assert!(e.to_string().contains("http://localhost"), "{e}");
             assert_eq!(pool.borrow().counts(), (0, 0));
         });
+    }
+
+    /// Requests of one tenant beside others in a line for one connection, where
+    /// the tenant's grant leaves it some of the addresses alone.
+    #[cfg(feature = "unstable-grants")]
+    mod apart {
+        use std::future::Future;
+        use std::pin::Pin;
+
+        use giong::grant::Grant;
+        use giong::sync::Notify;
+
+        use super::*;
+
+        /// One request in line, and whether it was given something.
+        type Request = Pin<Box<dyn Future<Output = Taken>>>;
+
+        struct Line {
+            pool: Shared,
+            tenant: Grant,
+            /// Lets the openings go on, once they are looking for the server.
+            found: Rc<Notify>,
+            /// The openings that were begun and those that ended.
+            begun: Rc<Cell<u32>>,
+            ended: Rc<Cell<u32>>,
+        }
+
+        /// Ends with what holds it.
+        struct Ends(Rc<Cell<u32>>);
+
+        impl Drop for Ends {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        impl Line {
+            fn new() -> Self {
+                Self {
+                    pool: Shared::default(),
+                    tenant: Grant::builder("tenant").build().unwrap(),
+                    found: Rc::default(),
+                    begun: Rc::default(),
+                    ended: Rc::default(),
+                }
+            }
+
+            /// A request. An opening of the tenant's is set apart once the
+            /// server is found, and gets no answer until it is found again:
+            /// that it was the `n`th. Another gets this at once.
+            fn request(&self) -> Request {
+                let (pool, found) = (self.pool.clone(), self.found.clone());
+                let (begun, ended) = (self.begun.clone(), self.ended.clone());
+                let tenant = self.tenant.clone();
+                Box::pin(async move {
+                    let route = Url::parse("http://localhost/").unwrap().origin();
+                    let route = Route::new(route, None);
+                    let own = tenant.scope(|| async { MadeUnder::new() }).await;
+                    let open = || {
+                        begun.set(begun.get() + 1);
+                        let opening = SharedOpening::new(&pool, &route);
+                        let (id, n) = (opening.id(), begun.get());
+                        let apart = own.same(&MadeUnder::new());
+                        let (found, ends) = (found.clone(), Ends(ended.clone()));
+                        let task = giong::spawn(async move {
+                            let _ends = ends;
+                            if apart {
+                                found.notified().await;
+                                opening.set_apart();
+                                found.notified().await;
+                            }
+                            let error = Error::new(ErrorKind::Connect, format!("no. {n}"));
+                            opening.failed(error, 1).await;
+                        });
+                        Some(Attempt::new(id, task))
+                    };
+                    let idle = Duration::from_secs(60);
+                    acquire(&pool, 1, idle, false, true, false, open).await
+                })
+            }
+
+            /// Polls a request of the tenant's, which has to wait.
+            async fn waits(&self, request: &mut Request) {
+                self.tenant.scope(|| waits(request)).await;
+            }
+
+            async fn server_is_found(&self) {
+                self.found.notify_one();
+                giong::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        async fn waits(request: &mut Request) {
+            let pending = poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx).is_pending()));
+            assert!(pending.await);
+        }
+
+        /// The request gets its own opening, the second.
+        async fn goes_on(request: Request) {
+            let taken = giong::time::timeout(Duration::from_secs(30), request).await;
+            let taken = taken.expect("held up by an opening that nobody waits for");
+            let Taken::Failed(e) = taken else {
+                panic!("not an error");
+            };
+            assert!(e.to_string().contains("no. 2"), "{e}");
+        }
+
+        #[test]
+        fn an_opening_set_apart_for_nobody_gives_its_place_up() {
+            giong::block_on(async {
+                let line = Line::new();
+                let (mut first, second) = (line.request(), line.request());
+                line.waits(&mut first).await;
+                let second = giong::spawn(goes_on(second));
+                giong::yield_now().await;
+                drop(first);
+                assert_eq!((line.begun.get(), line.ended.get()), (1, 0));
+                line.server_is_found().await;
+                second.await.unwrap();
+                assert_eq!((line.begun.get(), line.ended.get()), (2, 2));
+            });
+        }
+
+        #[test]
+        fn an_opening_apart_gives_its_place_up_when_its_last_request_left() {
+            giong::block_on(async {
+                let line = Line::new();
+                let (mut first, second) = (line.request(), line.request());
+                line.waits(&mut first).await;
+                let second = giong::spawn(goes_on(second));
+                line.server_is_found().await;
+                assert_eq!((line.begun.get(), line.ended.get()), (1, 0));
+                // As when another connection has room again.
+                let left = line.pool.borrow_mut().next_waiter().unwrap();
+                grant(&left, Taken::Retry);
+                drop(left);
+                assert!(matches!(first.await, Taken::Retry));
+                second.await.unwrap();
+                assert_eq!((line.begun.get(), line.ended.get()), (2, 2));
+            });
+        }
+
+        #[test]
+        fn an_opening_apart_is_not_for_a_request_that_left_its_grant() {
+            giong::block_on(async {
+                let line = Line::new();
+                let (mut first, mut second) = (line.request(), line.request());
+                line.waits(&mut first).await;
+                line.waits(&mut second).await;
+                line.server_is_found().await;
+                // It had the opening made, and is in the grant no more.
+                waits(&mut first).await;
+                drop(second);
+                goes_on(first).await;
+                assert_eq!((line.begun.get(), line.ended.get()), (2, 2));
+            });
+        }
+
+        #[test]
+        fn the_error_of_an_opening_apart_is_not_for_a_request_that_left_its_grant() {
+            giong::block_on(async {
+                let line = Line::new();
+                let (mut first, mut second) = (line.request(), line.request());
+                line.waits(&mut first).await;
+                line.waits(&mut second).await;
+                line.server_is_found().await;
+                waits(&mut first).await;
+                line.server_is_found().await;
+                assert_eq!((line.begun.get(), line.ended.get()), (1, 1));
+                goes_on(first).await;
+            });
+        }
     }
 }

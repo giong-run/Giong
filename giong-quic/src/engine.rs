@@ -17,6 +17,7 @@ use std::task::Waker;
 use std::time::Duration;
 
 use bytes::Bytes;
+use giong::companion::MadeUnder;
 use giong::net::UdpSocket;
 use giong::JoinError;
 
@@ -230,10 +231,16 @@ impl Engine {
         to: SocketAddr,
         name: &str,
         early: bool,
+        made_under: &MadeUnder,
     ) -> io::Result<usize> {
+        // The caller's grants, and then those that the driver sends under:
+        // it would only leave out what they refuse, and the caller wait.
+        let may = || giong::grant::check(giong::grant::Effect::connect(to));
+        may()?;
+        made_under.call(may)?;
         let to = reach(self.local_addr()?, to)?;
         match self {
-            Engine::Quinn(sh) => sh.connect(config.to_proto()?, to, name, early).await,
+            Engine::Quinn(sh) => sh.connect(config, to, name, early).await,
             Engine::Native(sh) => sh.connect(config, to, name, early).await,
         }
     }
@@ -464,9 +471,9 @@ mod tests {
         for bind in engines {
             giong::block_on(async {
                 let sh = bind(any, Some(&server)).unwrap();
-                let server = Rc::new(Endpoint { sh });
+                let server = Rc::new(Endpoint::around(sh));
                 let sh = bind(any, None).unwrap();
-                test(server, Endpoint { sh }, client.clone()).await;
+                test(server, Endpoint::around(sh), client.clone()).await;
             });
         }
     }
@@ -972,9 +979,9 @@ mod tests {
                 let drops = Arc::new(Drops(dropped.clone()));
                 let mut config = config.clone();
                 if what == "tls" {
-                    let mut tls = (*config.tls).clone();
+                    let mut tls = (**config.tls).clone();
                     tls.key_log = drops.clone();
-                    config.tls = Arc::new(tls);
+                    config.tls = config.tls.beside(Arc::new(tls));
                 }
                 let goes = client.connect(to, "localhost", &config).await.unwrap();
                 if what == "waker" {
@@ -1008,7 +1015,7 @@ mod tests {
     fn a_lost_connection_keeps_no_socket() {
         async fn lost<S: Driven>(bound: Bound<S>, to: SocketAddr, config: &ClientConfig) {
             let socket = Rc::downgrade(&bound.1);
-            let client = Endpoint { sh: start(bound) };
+            let client = Endpoint::around(start(bound));
             let conn = soon(client.connect(to, "localhost", config)).await.unwrap();
             each!(&client.engine(), sh => sh.break_driver());
             soon(conn.accept_uni()).await.map(drop).unwrap_err();

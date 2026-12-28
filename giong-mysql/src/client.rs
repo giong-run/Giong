@@ -277,8 +277,8 @@ impl Turn {
                 return Poll::Ready(());
             }
             match queue.iter_mut().find(|(other, _)| *other == id) {
-                Some((_, waker)) => *waker = Some(cx.waker().clone()),
-                None => queue.push_back((id, Some(cx.waker().clone()))),
+                Some((_, waker)) => *waker = Some(giong::companion::kept_waker(cx.waker())),
+                None => queue.push_back((id, Some(giong::companion::kept_waker(cx.waker())))),
             }
             Poll::Pending
         })
@@ -412,11 +412,15 @@ impl Wakers {
     /// Adds `waker` unless it would wake a task already here.
     fn register(&mut self, waker: &Waker) {
         match &self.first {
-            None => self.first = Some(waker.clone()),
-            Some(w) if w.will_wake(waker) => {}
+            None => self.first = Some(giong::companion::kept_waker(waker)),
+            Some(w) if giong::companion::wakes_same(w, waker) => {}
             Some(_) => {
-                if !self.more.iter().any(|w| w.will_wake(waker)) {
-                    self.more.push(waker.clone());
+                if !self
+                    .more
+                    .iter()
+                    .any(|w| giong::companion::wakes_same(w, waker))
+                {
+                    self.more.push(giong::companion::kept_waker(waker));
                 }
             }
         }
@@ -616,7 +620,8 @@ impl Client {
                 status: status::AUTOCOMMIT,
                 session_sql: "SET time_zone = '+00:00'".into(),
                 identity: Identity {
-                    peer: None,
+                    reached: None,
+                    grants: giong::companion::MadeUnder::new(),
                     server_id: "memory".to_owned(),
                 },
                 rollback_on_timeout,
@@ -1086,8 +1091,11 @@ impl Client {
     /// Wakes `waker` once nothing is in flight, or the connection fails.
     pub(crate) fn wake_when_idle(&self, waker: &Waker) {
         let mut wakers = self.conn.idle_wakers.borrow_mut();
-        if !wakers.iter().any(|w| w.will_wake(waker)) {
-            wakers.push(waker.clone());
+        if !wakers
+            .iter()
+            .any(|w| giong::companion::wakes_same(w, waker))
+        {
+            wakers.push(giong::companion::kept_waker(waker));
         }
     }
 
@@ -2167,7 +2175,7 @@ async fn write_loop(conn: Rc<Conn>) {
             if st.closing {
                 return Poll::Ready(None);
             }
-            st.writer = Some(cx.waker().clone());
+            st.writer = Some(giong::companion::kept_waker(cx.waker()));
             Poll::Pending
         })
         .await;

@@ -1,0 +1,10 @@
+3 connect host api.example.com port 443
+4 connect beneath example.org port 443
+5 connect_private host db.internal port 5432
+6 connect net 10.20.0.0 prefix 16 port 8443
+7 listen 0.0.0.0 port 8080
+8 listen ::1 port 9000
+9 files read-write /srv/data
+10 files read-only /srv/shared<20>docs
+11 run /usr/bin/convert
+12 connect_unix /run/app.sock

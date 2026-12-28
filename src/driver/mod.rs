@@ -571,13 +571,30 @@ pub(crate) enum Io {
     Fsync { fd: RawFile, datasync: bool },
     /// `fallocate(2)` with mode 0.
     Fallocate { fd: RawFile, offset: u64, len: u64 },
-    /// `unlinkat(2)` relative to the working directory.
-    UnlinkAt { path: *const PathChar, flags: i32 },
-    /// `mkdirat(2)` relative to the working directory.
-    MkDirAt { path: *const PathChar, mode: u32 },
-    /// `renameat(2)`, both paths relative to the working directory.
+    /// `unlinkat(2)`, relative to the directory `dir` (`AT_FDCWD`: the
+    /// working directory). As for [`Io::OpenBeneath`], the operation's
+    /// resources keep a real descriptor open until it is done.
+    UnlinkAt {
+        #[cfg(unix)]
+        dir: RawFile,
+        path: *const PathChar,
+        flags: i32,
+    },
+    /// `mkdirat(2)`, relative to `dir` as for [`Io::UnlinkAt`].
+    MkDirAt {
+        #[cfg(unix)]
+        dir: RawFile,
+        path: *const PathChar,
+        mode: u32,
+    },
+    /// `renameat(2)`, each path relative to its directory as for
+    /// [`Io::UnlinkAt`].
     RenameAt {
+        #[cfg(unix)]
+        from_dir: RawFile,
         from: *const PathChar,
+        #[cfg(unix)]
+        to_dir: RawFile,
         to: *const PathChar,
     },
     /// An operation the sandbox's self-proof submits on the worker's ring

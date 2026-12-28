@@ -683,6 +683,37 @@ fn lookups_of_one_name_at_the_same_time_share_one_query() {
     });
 }
 
+/// A name with a dot at its end is not looked for in the search list, and may
+/// be another host than the one without: neither gets the other's answer, from
+/// the cache or from a lookup under way.
+#[test]
+fn an_absolute_name_does_not_answer_for_a_relative_one() {
+    let late = |name, ip| Reply::Late(Duration::from_millis(100), vec![a(name, ip, 300)]);
+    let dns = FakeDns::start(vec![
+        (("shop.dev", A), late("shop.dev", [203, 0, 113, 66])),
+        (
+            ("shop.dev.svc.test", A),
+            late("shop.dev.svc.test", [10, 0, 0, 7]),
+        ),
+    ]);
+    giong::block_on(async {
+        let (absolute, relative) = (("shop.dev.", "203.0.113.66"), ("shop.dev", "10.0.0.7"));
+        for order in [[absolute, relative], [relative, absolute]] {
+            let r = dns.resolver("search svc.test\noptions ndots:5\n");
+            // At the same time, and then from the cache.
+            for _ in 0..2 {
+                let lookups = order.map(|(name, ip)| {
+                    let r = r.clone();
+                    (ip, giong::spawn(async move { r.lookup_ip(name).await }))
+                });
+                for (ip, lookup) in lookups {
+                    assert_eq!(lookup.await.unwrap().unwrap(), ips(&[ip]));
+                }
+            }
+        }
+    });
+}
+
 #[test]
 fn a_cancelled_lookup_goes_on_for_those_who_wait() {
     // Late enough that the first lookup is cancelled before its answer

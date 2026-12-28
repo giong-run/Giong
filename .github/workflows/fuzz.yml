@@ -8,7 +8,8 @@ name: Fuzz
 # timeouts, status messages, metadata and descriptors, the PostgreSQL,
 # MySQL and Redis protocol readers, and what giong-tls reads of the peer's
 # records around kernel TLS, giong-quic's packets and giong-proto's decoder
-# against the reference one. Every night each target runs for 10 minutes and
+# against the reference one; and of the rules of a grant, which giong and the
+# giong command each read. Every night each target runs for 10 minutes and
 # its corpus is kept in the Actions cache, so the corpus keeps growing. A pull
 # request gets a one-minute run of the targets of the crates it changes, and
 # of the targets that go through them (every
@@ -120,6 +121,7 @@ jobs:
           { "crate": "giong", "dir": ".", "target": "dns_response", "flags": "-max_len=65538 -timeout=2" }
           { "crate": "giong", "dir": ".", "target": "resolv_conf" }
           { "crate": "giong", "dir": ".", "target": "udp_control" }
+          { "crate": "giong", "dir": ".", "target": "grant_rules" }
           { "crate": "giong-http", "target": "head" }
           { "crate": "giong-http", "target": "head_httparse" }
           { "crate": "giong-http", "target": "chunked" }

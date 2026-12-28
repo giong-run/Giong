@@ -178,7 +178,8 @@ def pick(source, lines, is_test_file):
 
 
 def targets():
-    """Cargo's targets that hold tests: [(package, kind, name, root file, directory)]."""
+    """Cargo's targets that hold tests: [(package, kind, name, root file, directory,
+    required features)]."""
     got = run("cargo", "metadata", "--no-deps", "--format-version", "1")
     if got.returncode:
         sys.exit(f"error: cargo metadata failed:\n{got.stderr}")
@@ -191,7 +192,7 @@ def targets():
             elif kind not in ("test", "bin"):
                 continue
             src = Path(t["src_path"])
-            out.append((p["name"], kind, t["name"], src, src.parent))
+            out.append((p["name"], kind, t["name"], src, src.parent, t.get("required-features", [])))
     return out
 
 
@@ -263,19 +264,31 @@ def counts(kind, weather):
 # ---------------------------------------------------------------- build
 
 
+def cargo_test(package, ts, needs, release):
+    """The command that builds these targets of a package. Its --all-features are those of
+    the package alone, so a target that needs one of a dependency (`giong/unstable-grants`
+    in its required-features) has it named."""
+    cmd = ["cargo", "test", "--no-run", "--all-features", "--message-format=json-render-diagnostics",
+           "-p", package]
+    if release:
+        cmd.append("--release")
+    for kind, target in sorted(ts):
+        cmd += ["--lib"] if kind == "lib" else [f"--{kind}", target]
+    features = {f for kind, target in ts for f in needs.get((package, kind, target), ()) if "/" in f}
+    if features:
+        cmd += ["--features", ",".join(sorted(features))]
+    return cmd
+
+
 def build(wanted, release):
     """{(package, kind, target): (executable, package directory)}"""
     out = {}
     by_package = {}
+    needs = {t[:3]: t[5] for t in targets()}
     for package, kind, target, _ in wanted:
         by_package.setdefault(package, set()).add((kind, target))
     for package, ts in sorted(by_package.items()):
-        cmd = ["cargo", "test", "--no-run", "--all-features", "--message-format=json-render-diagnostics",
-               "-p", package]
-        if release:
-            cmd.append("--release")
-        for kind, target in sorted(ts):
-            cmd += ["--lib"] if kind == "lib" else [f"--{kind}", target]
+        cmd = cargo_test(package, ts, needs, release)
         print("== " + " ".join(cmd), flush=True)
         got = subprocess.run(cmd, cwd=ROOT, text=True, stdout=subprocess.PIPE)
         if got.returncode:

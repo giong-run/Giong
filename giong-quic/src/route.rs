@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use bytes::BytesMut;
+use giong::net::Heard;
 use giong::sync::mpsc::{bounded, Receiver, Sender, TrySendError};
 use quinn_proto::{ConnectionId, ConnectionIdGenerator, InvalidCid};
 
@@ -48,7 +49,7 @@ const QUEUE_BYTES: usize = 4 << 20;
 /// owner hands to QUIC.
 pub(crate) struct Forwarded {
     pub(crate) data: BytesMut,
-    pub(crate) from: SocketAddr,
+    pub(crate) from: Heard,
     pub(crate) ecn: u8,
     pub(crate) segment: Option<usize>,
     /// The local address it was sent to, on a wildcard bind.
@@ -244,7 +245,7 @@ impl Member {
         &mut self,
         data: &[u8],
         segment: Option<usize>,
-        from: (SocketAddr, Option<IpAddr>),
+        from: (Heard, Option<IpAddr>),
         ecn: u8,
         mut here: impl FnMut(&[u8], Option<usize>),
     ) {
@@ -288,7 +289,7 @@ impl Member {
         &mut self,
         home: Home,
         data: &[u8],
-        (from, local): (SocketAddr, Option<IpAddr>),
+        (from, local): (Heard, Option<IpAddr>),
         ecn: u8,
         segment: Option<usize>,
     ) -> bool {
@@ -451,6 +452,9 @@ impl ConnectionIdGenerator for HomeCids {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+    use std::net::Ipv4Addr;
+
+    const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
 
     fn short(home: Home) -> Vec<u8> {
         let mut d = vec![0x40];
@@ -471,14 +475,14 @@ mod tests {
 
     /// Passes a one-byte datagram on to the first endpoint of `worker`.
     fn pass(member: &mut Member, worker: u16) -> bool {
-        let from = "127.0.0.1:1".parse().unwrap();
+        let from = CLIENT.into();
         member.forward(home(worker), &[1], (from, None), 0, None)
     }
 
     /// The datagrams of a receive that stay at `member`.
     fn stay(member: &mut Member, data: &[u8], segment: usize) -> Vec<Vec<u8>> {
         let mut kept = Vec::new();
-        let from = "127.0.0.1:1".parse().unwrap();
+        let from = CLIENT.into();
         member.deliver(data, Some(segment), (from, None), 0, |d, _| {
             kept.push(d.to_vec());
         });
@@ -532,7 +536,7 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:11".parse().unwrap();
         let from = |dcid: &[u8]| Forwarded {
             data: BytesMut::from(&long(dcid)[..]),
-            from: "127.0.0.1:1".parse().unwrap(),
+            from: CLIENT.into(),
             ecn: 1,
             segment: None,
             local: None,
@@ -582,7 +586,7 @@ mod tests {
         let own = short(last.home());
         let first = Forwarded {
             data: BytesMut::from(&long(&[0xff, 1, 2, 3, 4, 5, 6, 7])[..]),
-            from: "127.0.0.1:1".parse().unwrap(),
+            from: CLIENT.into(),
             ecn: 0,
             segment: None,
             local: None,
@@ -755,7 +759,7 @@ mod tests {
         let (mut a, _a_in) = join(addr, 0);
         let (_b, mut b_in) = join(addr, 1);
         let receive = vec![0u8; 64 * 1024];
-        let from = "127.0.0.1:1".parse().unwrap();
+        let from = CLIENT.into();
         for _ in 0..QUEUE {
             assert!(a.forward(home(1), &receive, (from, None), 0, Some(1200)));
         }

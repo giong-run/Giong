@@ -44,6 +44,7 @@ use std::net::SocketAddr;
 
 use bytes::Bytes;
 use engine::{Current, Dir, Engine, Sid};
+use giong::companion::MadeUnder;
 
 mod common;
 mod config;
@@ -84,14 +85,35 @@ pub use rustls;
 /// only waits for an answer learns of it when its idle timeout is over.
 pub struct Endpoint {
     sh: Current,
+    /// The grants that its driver runs under. The one that takes over when it
+    /// panics runs under the same.
+    grants: MadeUnder,
 }
 
 impl Endpoint {
+    /// Around an engine that is bound already, for a test that names it.
+    #[cfg(test)]
+    pub(crate) fn around(sh: Current) -> Self {
+        let grants = MadeUnder::new();
+        Self { sh, grants }
+    }
+
     /// Binds a server endpoint to `addr` on this worker. Bind one on every
     /// worker (for instance in `Runtime::run`) to use every core.
+    ///
+    /// Under a capability grant (giong's `unstable-grants`) it needs the rule
+    /// to listen on `addr`, for port 0 too, as a `TcpListener` does, and no
+    /// other to answer its clients. Without it this fails with `GIONG-E0053`.
     pub fn server(addr: SocketAddr, config: ServerConfig) -> io::Result<Self> {
+        // The bind asks for every other port. One on port 0 is for a socket
+        // that only sends there, so this asks: without the rule each answer
+        // would be refused, and the clients would wait in vain.
+        if addr.port() == 0 {
+            giong::grant::check(giong::grant::Effect::listen(addr))?;
+        }
         Ok(Self {
             sh: Engine::bind(addr, Some(&config))?,
+            grants: MadeUnder::new(),
         })
     }
 
@@ -102,6 +124,7 @@ impl Endpoint {
     pub fn client(addr: SocketAddr) -> io::Result<Self> {
         Ok(Self {
             sh: Engine::bind(addr, None)?,
+            grants: MadeUnder::new(),
         })
     }
 
@@ -133,6 +156,13 @@ impl Endpoint {
     /// Connects to `to`, checking its certificate against `server_name`.
     /// Fails with `GIONG-E3602`.
     ///
+    /// Under a capability grant (giong's `unstable-grants`) the caller needs
+    /// a rule for `to`, whoever made the endpoint. So does the grant that the
+    /// endpoint was made under, if there was one: it sends under that, for
+    /// everybody who uses it. Where one of the two is missing this fails with
+    /// `GIONG-E0053` before anything is sent. Make an endpoint that work under
+    /// several grants shares outside of them.
+    ///
     /// Cancel safe: dropping the future closes the connection it was
     /// making. The peer may have seen the handshake start.
     pub async fn connect(
@@ -142,7 +172,9 @@ impl Endpoint {
         config: &ClientConfig,
     ) -> io::Result<Connection> {
         let sh = self.engine();
-        let h = sh.connect(config, to, server_name, false).await?;
+        let h = sh
+            .connect(config, to, server_name, false, &self.grants)
+            .await?;
         Ok(Connection { sh, h })
     }
 
@@ -167,7 +199,9 @@ impl Endpoint {
         config: &ClientConfig,
     ) -> io::Result<Connection> {
         let sh = self.engine();
-        let h = sh.connect(config, to, server_name, true).await?;
+        let h = sh
+            .connect(config, to, server_name, true, &self.grants)
+            .await?;
         Ok(Connection { sh, h })
     }
 
@@ -535,6 +569,8 @@ impl SendStream {
     /// Not cancel safe: if the future is dropped, a first part of `data`
     /// may have been sent and the rest not; how much is not known.
     pub async fn write_chunk(&mut self, data: Bytes) -> io::Result<()> {
+        // The endpoint's driver drops it, when the peer has acknowledged it.
+        let data = giong::companion::kept_value(data, Bytes::from_owner);
         self.sh.write_chunk(self.h, self.id, data).await
     }
 

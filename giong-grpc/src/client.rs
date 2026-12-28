@@ -447,6 +447,14 @@ impl Deadline {
 
 /// An HTTP failure as the status of the call it carried.
 fn transport(error: giong_http::client::Error) -> Status {
+    // `INTERNAL`, as giong-web answers `500`: trying again changes nothing,
+    // and to the caller of a handler that passes this on, `PERMISSION_DENIED`
+    // would speak of the caller's own rights.
+    if let Some(code) = giong::companion::refusal_code(&error) {
+        let what = format!("a capability grant refused the call: {error}");
+        let fix = "the message of the refusal names the grant and what it lacks.";
+        return Status::raised(Code::Internal, code, what, fix).refused_by(error);
+    }
     match error.kind() {
         ErrorKind::Timeout => Status::raised(
             Code::DeadlineExceeded,

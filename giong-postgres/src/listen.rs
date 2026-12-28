@@ -6,6 +6,8 @@ use std::future::poll_fn;
 use std::task::Waker;
 use std::time::Duration;
 
+use giong::companion::MadeUnder;
+
 use crate::client::{Client, Next};
 use crate::config::Config;
 use crate::error::{Error, ErrorKind};
@@ -194,14 +196,20 @@ pub struct Listener {
     /// Attempts to open a connection that failed in a row.
     failures: u32,
     auto_reconnect: bool,
+    /// The pool's, which connections are opened under (see `Pool`).
+    grants: MadeUnder,
 }
 
 impl Listener {
     /// Opens a connection and listens to `channel` on it.
-    pub(crate) async fn open(config: Config, channel: &str) -> Result<Listener, Error> {
+    pub(crate) async fn open(
+        config: Config,
+        grants: MadeUnder,
+        channel: &str,
+    ) -> Result<Listener, Error> {
         check_channel(channel)?;
         let channels: Vec<Box<str>> = vec![channel.into()];
-        let client = connect(&config, &channels).await?;
+        let client = grants.run(connect(&config, &channels)).await?;
         Ok(Listener {
             config,
             client: Some(client),
@@ -209,6 +217,7 @@ impl Listener {
             closed: None,
             failures: 0,
             auto_reconnect: true,
+            grants,
         })
     }
 
@@ -282,7 +291,8 @@ impl Listener {
         // Counted before trying: a call dropped while connecting still waits
         // before the next attempt.
         self.failures = self.failures.saturating_add(1);
-        let client = connect(&self.config, &self.channels).await.map_err(|e| {
+        let connect = connect(&self.config, &self.channels);
+        let client = self.grants.run(connect).await.map_err(|e| {
             e.context(
                 "the listener's connection closed and opening a new one failed; the next \
                  recv tries again",

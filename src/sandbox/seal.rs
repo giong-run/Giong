@@ -100,9 +100,14 @@ pub(crate) fn apply(sandbox: &Sandbox) -> Vec<LayerReport> {
         Some(calls) => {
             // The start-up layers let the manifest's directories through by
             // open flags (super::effects); seccomp does too only when
-            // Landlock keeps them to those directories.
+            // Landlock keeps them to those directories. Whichever runtime
+            // seals: the manifest is the process's.
+            #[cfg(feature = "unstable-grants")]
+            let manifest = super::effects::widest();
+            #[cfg(not(feature = "unstable-grants"))]
+            let manifest = FileAccess::None;
             let files = if landlock_files {
-                sandbox.files
+                baseline.max(manifest)
             } else {
                 baseline
             };
@@ -389,7 +394,7 @@ pub(crate) fn try_calls(sandbox: &Sandbox) -> Vec<Attempt> {
     pair.into_iter().for_each(close_if_fd);
     #[cfg(feature = "unstable-grants")]
     if let Some(e) = super::effects::get() {
-        out.extend(try_manifest(&e.grant, e.baseline, sandbox.network));
+        out.extend(try_manifest(&e.grant, baseline(sandbox), sandbox.network));
     }
     out
 }

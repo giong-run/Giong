@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use giong::companion::Kept;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
@@ -276,7 +277,11 @@ impl ServerTls {
 /// ALPN protocols) and transport settings.
 #[derive(Clone)]
 pub struct ServerConfig {
-    pub(crate) tls: ServerTls,
+    /// With the grants in force where it was made: whatever chooses the
+    /// certificate, checks a client's, keeps sessions or encrypts in it is
+    /// code of that work, and runs with them in the driver of whichever
+    /// endpoint.
+    pub(crate) tls: Kept<ServerTls>,
     pub(crate) transport: TransportConfig,
     pub(crate) early_data: bool,
     pub(crate) reset_key: ResetSecret,
@@ -389,7 +394,7 @@ impl ServerConfig {
                 )
             })?;
         let cfg = Self {
-            tls,
+            tls: Kept::new(tls),
             transport: TransportConfig::default(),
             early_data: false,
             reset_key: ResetSecret::new(reset_key),
@@ -405,8 +410,7 @@ impl ServerConfig {
     /// [`Endpoint::server`](crate::Endpoint::server) with `GIONG-E3601`.
     pub fn alpn(mut self, protocols: &[&[u8]]) -> Self {
         let protocols = alpn_list(protocols);
-        self.tls
-            .change(|tls| tls.alpn_protocols = protocols.clone());
+        self.change(|tls| tls.alpn_protocols = protocols.clone());
         self
     }
 
@@ -436,7 +440,7 @@ impl ServerConfig {
     pub fn early_data(mut self, on: bool) -> Self {
         // QUIC allows no other values (RFC 9001, section 4.6.1).
         let size = if on { u32::MAX } else { 0 };
-        self.tls.change(|tls| tls.max_early_data_size = size);
+        self.change(|tls| tls.max_early_data_size = size);
         self.early_data = on;
         self
     }
@@ -474,22 +478,31 @@ impl ServerConfig {
 
     /// The TLS configuration of an endpoint. With early data its session
     /// store goes by the transport settings, which are settled only now.
-    pub(crate) fn endpoint_tls(&self) -> ServerTls {
-        let mut tls = self.tls.clone();
-        if self.early_data {
-            let store = tls.all.session_storage.clone();
-            let sessions = Arc::new(Sessions::new(store, &self.transport));
-            tls.change(|tls| tls.session_storage = sessions.clone());
+    pub(crate) fn endpoint_tls(&self) -> Kept<ServerTls> {
+        if !self.early_data {
+            return self.tls.clone();
         }
-        tls
+        let mut tls = ServerTls::clone(&self.tls);
+        let store = tls.all.session_storage.clone();
+        let sessions = Arc::new(Sessions::new(store, &self.transport));
+        tls.change(|tls| tls.session_storage = sessions.clone());
+        self.tls.beside(tls)
     }
 
-    pub(crate) fn to_proto(&self) -> io::Result<quinn_proto::ServerConfig> {
+    /// Applies `change` to the TLS configuration, which keeps its grants.
+    fn change(&mut self, change: impl Fn(&mut rustls::ServerConfig)) {
+        let mut tls = ServerTls::clone(&self.tls);
+        tls.change(change);
+        self.tls = self.tls.beside(tls);
+    }
+
+    /// quinn-proto's, with the same grants.
+    pub(crate) fn to_proto(&self) -> io::Result<Kept<Arc<quinn_proto::ServerConfig>>> {
         use quinn_proto::crypto::rustls::QuicServerConfig;
         self.check()?;
-        let quic = |tls: Arc<rustls::ServerConfig>| {
+        let quic = |tls: &Arc<rustls::ServerConfig>| {
             let suite = initial_suite(tls.crypto_provider(), "server")?;
-            QuicServerConfig::with_initial(tls, suite)
+            QuicServerConfig::with_initial(tls.clone(), suite)
                 .map(Arc::new)
                 .map_err(|_| no_tls13("server"))
         };
@@ -497,14 +510,14 @@ impl ServerConfig {
         // With the check of the ClientHello that rustls leaves open, and
         // sessions that stand a panic in the application's code.
         let crypto = crate::crypto::ServerCrypto {
-            all: quic(tls.all)?,
-            fast_curves: tls.fast_curves.map(quic).transpose()?,
+            all: quic(&tls.all)?,
+            fast_curves: tls.fast_curves.as_ref().map(quic).transpose()?,
         };
         let token_key =
             ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, &[]).extract(&*self.token_key);
         let mut cfg = quinn_proto::ServerConfig::new(Arc::new(crypto), Arc::new(token_key));
         cfg.transport_config(Arc::new(self.transport.to_proto()));
-        Ok(cfg)
+        Ok(tls.beside(Arc::new(cfg)))
     }
 }
 
@@ -512,7 +525,11 @@ impl ServerConfig {
 /// ALPN protocols) and transport settings.
 #[derive(Clone)]
 pub struct ClientConfig {
-    pub(crate) tls: Arc<rustls::ClientConfig>,
+    /// With the grants in force where it was made: a verifier, a client's
+    /// certificate, a ticket store or a crypto provider in it is code of
+    /// that work, and runs with them whoever connects with it, in the driver
+    /// of whichever endpoint.
+    pub(crate) tls: Kept<Arc<rustls::ClientConfig>>,
     pub(crate) transport: TransportConfig,
     /// Address validation tokens servers gave (NEW_TOKEN), kept across the
     /// connections made with this configuration and its clones, so that a
@@ -573,7 +590,7 @@ impl ClientConfig {
         // for one is spent.
         let name = "giong.invalid".try_into().expect("a name");
         rustls::quic::ClientConnection::new(
-            cfg.tls.clone(),
+            Arc::clone(&cfg.tls),
             rustls::quic::Version::V1,
             name,
             Vec::new(),
@@ -584,7 +601,7 @@ impl ClientConfig {
 
     fn build(tls: rustls::ClientConfig) -> Self {
         Self {
-            tls: Arc::new(tls),
+            tls: Kept::new(Arc::new(tls)),
             transport: TransportConfig::default(),
             tokens: Arc::default(),
         }
@@ -594,9 +611,9 @@ impl ClientConfig {
     /// example `&[b"h3"]` for HTTP/3. QUIC needs at least one: a connection
     /// with a configuration without one fails with `GIONG-E3601`.
     pub fn alpn(mut self, protocols: &[&[u8]]) -> Self {
-        let mut tls = (*self.tls).clone();
+        let mut tls = (**self.tls).clone();
         tls.alpn_protocols = alpn_list(protocols);
-        self.tls = Arc::new(tls);
+        self.tls = self.tls.beside(Arc::new(tls));
         self
     }
 
@@ -612,9 +629,9 @@ impl ClientConfig {
     /// configuration's session store, which clones of this configuration
     /// share.
     pub fn early_data(mut self, on: bool) -> Self {
-        let mut tls = (*self.tls).clone();
+        let mut tls = (**self.tls).clone();
         tls.enable_early_data = on;
-        self.tls = Arc::new(tls);
+        self.tls = self.tls.beside(Arc::new(tls));
         self
     }
 
@@ -627,18 +644,19 @@ impl ClientConfig {
         self.transport.check()
     }
 
-    pub(crate) fn to_proto(&self) -> io::Result<quinn_proto::ClientConfig> {
+    /// quinn-proto's, with the same grants.
+    pub(crate) fn to_proto(&self) -> io::Result<Kept<quinn_proto::ClientConfig>> {
         use quinn_proto::crypto::rustls::QuicClientConfig;
         self.check()?;
         let suite = initial_suite(self.tls.crypto_provider(), "client")?;
-        let crypto = QuicClientConfig::with_initial(self.tls.clone(), suite)
+        let crypto = QuicClientConfig::with_initial(Arc::clone(&self.tls), suite)
             .map_err(|_| no_tls13("client"))?;
         // Whose sessions stand a panic in the application's code.
         let crypto = crate::crypto::ClientCrypto(Arc::new(crypto));
         let mut cfg = quinn_proto::ClientConfig::new(Arc::new(crypto));
         cfg.transport_config(Arc::new(self.transport.to_proto()));
         cfg.token_store(self.tokens.clone());
-        Ok(cfg)
+        Ok(self.tls.beside(cfg))
     }
 }
 
@@ -729,7 +747,7 @@ mod tests {
         let config = config.unwrap().alpn(&[b"h3"]);
         for config in [config.clone(), config.early_data(true)] {
             for tls in [config.tls.clone(), config.endpoint_tls()] {
-                let (all, fast) = (tls.all, tls.fast_curves.unwrap());
+                let (all, fast) = (tls.all.clone(), tls.fast_curves.clone().unwrap());
                 assert_eq!(all.alpn_protocols, [b"h3"]);
                 assert_eq!(fast.alpn_protocols, all.alpn_protocols);
                 assert_eq!(fast.max_early_data_size, all.max_early_data_size);

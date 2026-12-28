@@ -957,11 +957,20 @@ impl fmt::Debug for Requests {
 /// began and ended in one stretch of tracing: one still in flight when
 /// tracing is turned off is left out.
 ///
+/// Under a capability grant (`giong::grant`, feature `unstable-grants`) the
+/// report is empty and nothing is taken, as with
+/// [`take_profile`](super::take_profile).
+///
 /// # Panics
 ///
 /// Panics when called outside of a giong runtime.
 pub fn take_requests() -> RequestReport {
-    runtime::with_worker(|w| w.observe.requests.borrow_mut().take(w.index))
+    runtime::with_worker(|w| {
+        if super::by_granted_work() {
+            return Requests::default().take(w.index);
+        }
+        w.observe.requests.borrow_mut().take(w.index)
+    })
 }
 
 #[cfg(test)]

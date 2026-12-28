@@ -118,6 +118,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
+use crate::companion::{kept_waker, wakes_same};
 use crate::error::{raise, Code};
 use crate::executor::{store_waker, JoinHandle};
 use crate::lane::BlockingHandle;
@@ -349,7 +350,7 @@ impl Gate {
             need: n,
             granted: AtomicBool::new(false),
             refused: AtomicBool::new(false),
-            waker: Mutex::new(Some(waker.clone())),
+            waker: Mutex::new(Some(kept_waker(waker))),
         });
         let mut woken = Vec::new();
         {
@@ -966,8 +967,8 @@ pub(crate) fn take_io(ptr: *const Inner, waker: &Waker) -> bool {
     b.io.waited.fetch_add(1, Ordering::Relaxed);
     {
         let mut parked = lock(&b.io_parked);
-        if !parked.iter().any(|w| w.will_wake(waker)) {
-            parked.push(waker.clone());
+        if !parked.iter().any(|w| wakes_same(w, waker)) {
+            parked.push(kept_waker(waker));
         }
         b.io_parked_len.store(parked.len(), Ordering::SeqCst);
     }

@@ -418,7 +418,8 @@ mod tests {
     #[test]
     fn a_manifest_adds_its_directories_and_listed_ports() {
         use crate::grant::{Access, Grant};
-        let base = std::env::temp_dir().join(format!("giong-landlock-plan-{}", std::process::id()));
+        let tmp = std::env::temp_dir().canonicalize().unwrap();
+        let base = tmp.join(format!("giong-landlock-plan-{}", std::process::id()));
         let (ro, rw) = (base.join("ro"), base.join("rw"));
         std::fs::create_dir_all(&ro).unwrap();
         std::fs::create_dir_all(&rw).unwrap();

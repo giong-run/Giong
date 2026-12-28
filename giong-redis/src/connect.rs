@@ -165,11 +165,13 @@ pub(crate) fn connect_error(
     message: impl std::fmt::Display,
     e: io::Error,
 ) -> Error {
-    Error::io(
-        ErrorKind::Connect,
-        format!("cannot connect to {}: {message}", config.target()),
-        e,
-    )
+    let target = config.target();
+    // A capability grant that refused it says what to do.
+    let message = match giong::grant::is_refusal(&e) {
+        true => format!("cannot connect to {target}"),
+        false => format!("cannot connect to {target}: {message}"),
+    };
+    Error::io(ErrorKind::Connect, message, e)
 }
 
 /// Turns off Nagle's algorithm (commands are written whole) and sets up

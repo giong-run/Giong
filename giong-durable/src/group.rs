@@ -20,8 +20,9 @@
 //!
 //! Without it (the journal was opened outside a runtime, or the runtime it
 //! was opened in has ended) an append starts a flusher that ends with its
-//! work. The context the journal was opened in is out of reach then: that
-//! flusher runs outside any budget, and under the grant of the append.
+//! work. That one too is under the grants the journal was opened under, which
+//! the journal keeps; the budget is out of reach then, and it runs outside
+//! any.
 
 use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
@@ -117,6 +118,8 @@ impl Flusher {
 
 pub(crate) struct GroupCommit<B: Backend> {
     backend: B,
+    /// Those the journal was opened under.
+    grants: giong::companion::MadeUnder,
     state: RefCell<State<B::Item>>,
     flusher: Rc<Flusher>,
     /// A batch is being committed.
@@ -138,6 +141,7 @@ impl<B: Backend> GroupCommit<B> {
     pub(crate) fn new(backend: B) -> Rc<Self> {
         let gc = Rc::new(GroupCommit {
             backend,
+            grants: giong::companion::MadeUnder::new(),
             state: RefCell::new(State {
                 pending: Vec::new(),
                 slots: Slots::default(),
@@ -178,7 +182,7 @@ impl<B: Backend> GroupCommit<B> {
             match s.result.take() {
                 Some(r) => Poll::Ready(r),
                 None => {
-                    s.waker = Some(cx.waker().clone());
+                    s.waker = Some(giong::companion::kept_waker(cx.waker()));
                     Poll::Pending
                 }
             }
@@ -189,13 +193,11 @@ impl<B: Backend> GroupCommit<B> {
     /// ends with its work.
     fn start_flusher(self: &Rc<Self>, stays: bool) {
         self.flusher.running.set(true);
-        let flush = flush(
-            Running {
-                gc: Rc::downgrade(self),
-                flusher: self.flusher.clone(),
-            },
-            stays,
-        );
+        let this = Running {
+            gc: Rc::downgrade(self),
+            flusher: self.flusher.clone(),
+        };
+        let flush = self.grants.run(flush(this, stays));
         if stays {
             giong::spawn(flush);
         } else {
@@ -396,7 +398,7 @@ mod tests {
         }
 
         fn refused(n: &u32) -> Error {
-            Error::journal(format_args!("{n} was refused"))
+            Error::journal(format!("{n} was refused"))
         }
 
         async fn tidy(&self) {
@@ -601,6 +603,26 @@ mod tests {
                 append(&gc, n).await.unwrap();
             }
             assert_eq!(*gc.backend().written.borrow(), [1, 2, 3, 4]);
+        });
+    }
+
+    /// The task that writes is started where the journal is opened, so that a
+    /// full budget of whoever appends first holds up no other's records.
+    #[test]
+    fn a_commit_is_not_charged_to_the_task_that_appends() {
+        use giong::budget::{Budget, Limits};
+
+        giong::block_on(async {
+            let gc = GroupCommit::new(Numbers::default());
+            let tenant = Budget::new("tenant", Limits::new());
+            let theirs = gc.clone();
+            let task = tenant.spawn(async move { append(&theirs, 1).await }).await;
+            task.await.unwrap().unwrap();
+            assert_eq!(
+                tenant.stats().tasks.peak,
+                1,
+                "the tenant pays for the writer"
+            );
         });
     }
 

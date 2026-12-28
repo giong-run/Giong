@@ -212,10 +212,13 @@ impl Health {
                 }
             };
             match state.watchers.iter_mut().find(|(n, _)| *n == number) {
-                Some((_, waker)) => waker.clone_from(cx.waker()),
+                Some((_, waker)) if giong::companion::wakes_same(waker, cx.waker()) => {}
+                Some((_, waker)) => *waker = giong::companion::kept_waker(cx.waker()),
                 // New, or taken by a change that this poll does not see
                 // yet.
-                None => state.watchers.push((number, cx.waker().clone())),
+                None => state
+                    .watchers
+                    .push((number, giong::companion::kept_waker(cx.waker()))),
             }
             Poll::Pending
         })

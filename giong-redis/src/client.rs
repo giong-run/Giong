@@ -172,8 +172,8 @@ impl Future for Wait {
             return Poll::Ready(None);
         }
         match &inner.waker {
-            Some(w) if w.will_wake(cx.waker()) => {}
-            _ => inner.waker = Some(cx.waker().clone()),
+            Some(w) if giong::companion::wakes_same(w, cx.waker()) => {}
+            _ => inner.waker = Some(giong::companion::kept_waker(cx.waker())),
         }
         Poll::Pending
     }
@@ -604,7 +604,7 @@ impl Conn {
             if st.out.len() < MAX_UNWRITTEN || st.broken.is_some() {
                 return Poll::Ready(());
             }
-            st.room.push(cx.waker().clone());
+            st.room.push(giong::companion::kept_waker(cx.waker()));
             Poll::Pending
         });
         giong::time::timeout(self.config.response_timeout, room)
@@ -765,7 +765,7 @@ impl Conn {
                 },
                 None => {
                     *timer = None;
-                    self.state.borrow_mut().reader = Some(cx.waker().clone());
+                    self.state.borrow_mut().reader = Some(giong::companion::kept_waker(cx.waker()));
                     return;
                 }
             }
@@ -1008,7 +1008,7 @@ async fn write_loop(conn: Rc<Conn>) {
             if st.closing {
                 return Poll::Ready(None);
             }
-            st.writer = Some(cx.waker().clone());
+            st.writer = Some(giong::companion::kept_waker(cx.waker()));
             Poll::Pending
         })
         .await;
@@ -1038,7 +1038,7 @@ async fn write_loop(conn: Rc<Conn>) {
             if st.broken.is_some() || st.queue.is_empty() {
                 return Poll::Ready(());
             }
-            st.writer = Some(cx.waker().clone());
+            st.writer = Some(giong::companion::kept_waker(cx.waker()));
             Poll::Pending
         });
         let _ = giong::time::timeout(conn.config.response_timeout, drained).await;

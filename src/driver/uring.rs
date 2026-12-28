@@ -1062,7 +1062,7 @@ fn poll_single<S: SingleSlot>(
             Poll::Ready((res, flags))
         }
         Some(Lifecycle::Waiting(w) | Lifecycle::Sent(w, ..)) => {
-            if !w.will_wake(waker) {
+            if !w.wakes_same(waker) {
                 *w = KeptWaker::new(waker);
             }
             Poll::Pending
@@ -1241,9 +1241,14 @@ fn sqe_for(io: &Io, zero_copy: bool) -> Sqe {
         } => Sqe::statx(dir, path, flags, mask, out.cast()),
         Io::Fsync { fd, datasync } => Sqe::fsync(fd, datasync),
         Io::Fallocate { fd, offset, len } => Sqe::fallocate(fd, offset, len),
-        Io::UnlinkAt { path, flags } => Sqe::unlinkat(cwd, path, flags),
-        Io::MkDirAt { path, mode } => Sqe::mkdirat(cwd, path, mode),
-        Io::RenameAt { from, to } => Sqe::renameat(cwd, from, cwd, to),
+        Io::UnlinkAt { dir, path, flags } => Sqe::unlinkat(dir, path, flags),
+        Io::MkDirAt { dir, path, mode } => Sqe::mkdirat(dir, path, mode),
+        Io::RenameAt {
+            from_dir,
+            from,
+            to_dir,
+            to,
+        } => Sqe::renameat(from_dir, from, to_dir, to),
     }
 }
 
@@ -2668,7 +2673,7 @@ impl Uring {
             return MultiPoll::NeedArm;
         }
         match &mut m.waker {
-            Some(w) if w.will_wake(waker) => {}
+            Some(w) if w.wakes_same(waker) => {}
             slot => *slot = Some(KeptWaker::new(waker)),
         }
         MultiPoll::Pending
@@ -5471,15 +5476,19 @@ mod tests {
                 how: p.cast(),
             },
             Io::UnlinkAt {
+                dir: 3,
                 path: p.cast(),
                 flags: 0,
             },
             Io::MkDirAt {
+                dir: 3,
                 path: p.cast(),
                 mode: 0,
             },
             Io::RenameAt {
+                from_dir: 3,
                 from: p.cast(),
+                to_dir: 3,
                 to: p.cast(),
             },
         ];

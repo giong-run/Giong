@@ -456,7 +456,7 @@ impl Registration {
             return 0;
         };
         if self.first_reader == op {
-            if !first.will_wake(waker) {
+            if !first.wakes_same(waker) {
                 self.readers.first = Some(KeptWaker::new(waker));
             }
             return 0;
@@ -476,7 +476,7 @@ impl Registration {
             return;
         };
         if self.first_reader == NO_OP {
-            if !first.will_wake(waker) {
+            if !first.wakes_same(waker) {
                 *first = KeptWaker::new(waker);
             }
             return;
@@ -505,7 +505,7 @@ impl Registration {
     #[inline(always)]
     fn only_reader(&mut self, waker: &Waker) {
         match &mut self.readers.first {
-            Some(first) if first.will_wake(waker) => self.first_reader = NO_OP,
+            Some(first) if first.wakes_same(waker) => self.first_reader = NO_OP,
             Some(first) => {
                 *first = KeptWaker::new(waker);
                 self.first_reader = NO_OP;
@@ -571,7 +571,7 @@ fn add_waiter(list: &mut Vec<Waiter>, op: u32, waker: &Waker, at: u32) -> u32 {
     if at & LISTED != 0 {
         if let Some((o, old)) = list.get_mut((at & AT_INDEX) as usize) {
             if *o == op {
-                if !old.will_wake(waker) {
+                if !old.wakes_same(waker) {
                     *old = KeptWaker::new(waker);
                 }
                 return at & AT_INDEX;
@@ -796,15 +796,16 @@ unsafe fn run_blocking(io: Io) -> i32 {
         } => retry(|| sys::stat_at(dir, path, flags, mask, out)),
         Io::Fsync { fd, datasync } => retry(|| sys::fsync(fd, datasync)),
         Io::Fallocate { fd, offset, len } => retry(|| sys::fallocate(fd, offset, len)),
-        Io::UnlinkAt { path, flags } => {
-            retry(|| libc::unlinkat(libc::AT_FDCWD, path, flags) as isize)
+        Io::UnlinkAt { dir, path, flags } => retry(|| libc::unlinkat(dir, path, flags) as isize),
+        Io::MkDirAt { dir, path, mode } => {
+            retry(|| libc::mkdirat(dir, path, mode as libc::mode_t) as isize)
         }
-        Io::MkDirAt { path, mode } => {
-            retry(|| libc::mkdirat(libc::AT_FDCWD, path, mode as libc::mode_t) as isize)
-        }
-        Io::RenameAt { from, to } => {
-            retry(|| libc::renameat(libc::AT_FDCWD, from, libc::AT_FDCWD, to) as isize)
-        }
+        Io::RenameAt {
+            from_dir,
+            from,
+            to_dir,
+            to,
+        } => retry(|| libc::renameat(from_dir, from, to_dir, to) as isize),
         Io::Connect { .. }
         | Io::Recv { .. }
         | Io::Send { .. }
@@ -1639,7 +1640,7 @@ impl<P: Poller> Readiness<P> {
                 state: Lifecycle::Waiting(w),
                 ..
             }) => {
-                if !w.will_wake(waker) {
+                if !w.wakes_same(waker) {
                     *w = KeptWaker::new(waker);
                 }
                 return Poll::Pending;
@@ -3251,6 +3252,7 @@ mod tests {
     /// and a multishot wait's task once; an operation's entry is found by
     /// the operation, wherever it is.
     #[test]
+    #[allow(clippy::disallowed_methods)] // no grants here
     fn an_operation_is_in_a_descriptors_lists_once_and_leaves_them_alone() {
         let tasks: Vec<Arc<Quiet>> = (0..4).map(|_| Arc::new(Quiet)).collect();
         // Clones, as the ones a list keeps are: `will_wake` takes a waker
@@ -3285,7 +3287,7 @@ mod tests {
             .reg
             .remove_multi_reader()
             .unwrap()
-            .will_wake(&wakers[2]));
+            .wakes_same(&wakers[2]));
         assert!(lists.reg.remove_multi_reader().is_none());
         assert_eq!(held(), [0, 0, 0, 1]);
         assert_eq!(lists.listed(), (vec![8], vec![], false));

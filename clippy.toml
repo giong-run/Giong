@@ -1,0 +1,7 @@
+# A waker that giong or a companion crate keeps goes with the capability
+# grants of the work it belongs to: `giong::companion::kept_waker` wraps
+# it where it is another waker by then, which `will_wake` does not tell from
+# a stranger's, and the same waker under other grants is not the one to keep.
+disallowed-methods = [
+    { path = "std::task::Waker::will_wake", reason = "a waker that is kept may be bound to a grant: compare with `giong::companion::wakes_same`, or allow this where both are the runtime's own" },
+]

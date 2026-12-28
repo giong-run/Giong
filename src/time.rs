@@ -27,6 +27,7 @@ pub use std::time::Instant;
 mod interval;
 pub use interval::{interval, interval_at, Interval, MissedTickBehavior};
 
+use crate::companion::{kept_waker, wakes_same};
 use crate::executor::quietly;
 use crate::observe::clock_ns;
 use crate::runtime;
@@ -252,8 +253,8 @@ impl Timers {
         if entry.uid != key.1 {
             return false;
         }
-        if !entry.waker.will_wake(waker) {
-            *old = Some(std::mem::replace(&mut entry.waker, waker.clone()));
+        if !wakes_same(&entry.waker, waker) {
+            *old = Some(std::mem::replace(&mut entry.waker, kept_waker(waker)));
         }
         if at >= entry.at && entry.level != DUE {
             // Every bound kept on the slot it is in (`earliest`) stays a
@@ -288,12 +289,12 @@ impl Timers {
     ) -> TimerKey {
         match self.entries.get_mut(key.0) {
             Some(entry) if entry.uid == key.1 => {
-                if !entry.waker.will_wake(waker) {
-                    *old = Some(std::mem::replace(&mut entry.waker, waker.clone()));
+                if !wakes_same(&entry.waker, waker) {
+                    *old = Some(std::mem::replace(&mut entry.waker, kept_waker(waker)));
                 }
                 key
             }
-            _ => self.insert(deadline, waker.clone()),
+            _ => self.insert(deadline, kept_waker(waker)),
         }
     }
 
@@ -668,7 +669,10 @@ impl Future for Sleep {
                 Some((key, uid)) if uid == w.shared.uid => {
                     (timers.update(key, deadline, cx.waker(), &mut old), uid)
                 }
-                _ => (timers.insert(deadline, cx.waker().clone()), w.shared.uid),
+                _ => (
+                    timers.insert(deadline, kept_waker(cx.waker())),
+                    w.shared.uid,
+                ),
             }
         });
         self.key = Some(key);
@@ -713,7 +717,7 @@ pub(crate) fn after(start: Instant, duration: Duration) -> Instant {
 /// nothing, once.
 #[cfg(target_os = "linux")]
 pub(crate) fn wake_after(w: &runtime::Worker, pause: Duration, waker: &Waker) {
-    let (at, waker) = (after(w.clock(), pause), waker.clone());
+    let (at, waker) = (after(w.clock(), pause), kept_waker(waker));
     w.timers.borrow_mut().insert(at, waker);
 }
 
@@ -868,7 +872,7 @@ impl Alarm {
             if armed && timers.retarget((self.idx as usize, self.uid), at, cx.waker(), &mut old) {
                 return Poll::Pending;
             }
-            let (idx, uid) = timers.insert_entry(at, cx.waker().clone(), true);
+            let (idx, uid) = timers.insert_entry(at, kept_waker(cx.waker()), true);
             self.idx = u32::try_from(idx).expect("fewer than 2^32 timers");
             self.worker = worker;
             self.uid = uid;
@@ -998,6 +1002,51 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.1.lock().unwrap().push(self.0);
         }
+    }
+
+    /// The waker of a send that pauses is code of the work that sends: it is
+    /// called, and dropped, under that work's grants.
+    #[cfg(all(target_os = "linux", feature = "unstable-grants"))]
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not run a grant's system calls")]
+    fn a_waker_after_a_pause_has_the_grant() {
+        /// Whether a listener was refused, when woken and when dropped.
+        struct Listens(Arc<Mutex<Vec<bool>>>);
+
+        impl Listens {
+            fn listen(&self) {
+                let refused = crate::net::TcpListener::bind("127.0.0.1:0").is_err();
+                self.0.lock().unwrap().push(refused);
+            }
+        }
+
+        impl Wake for Listens {
+            fn wake(self: Arc<Self>) {
+                self.listen();
+            }
+        }
+
+        impl Drop for Listens {
+            fn drop(&mut self) {
+                self.listen();
+            }
+        }
+
+        let refused = Arc::new(Mutex::new(Vec::new()));
+        crate::block_on(async {
+            let grant = crate::grant::Grant::builder("nothing").build().unwrap();
+            let pauses = grant.scope(|| async {
+                let waker = Waker::from(Arc::new(Listens(refused.clone())));
+                let pause = Duration::from_millis(1);
+                runtime::with_worker(|w| wake_after(w, pause, &waker));
+                std::io::Result::Ok(())
+            });
+            pauses.await.unwrap();
+            while refused.lock().unwrap().len() < 2 {
+                sleep(Duration::from_millis(1)).await;
+            }
+        });
+        assert_eq!(*refused.lock().unwrap(), [true, true]);
     }
 
     struct Rng(u64);

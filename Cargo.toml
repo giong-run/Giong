@@ -10,7 +10,7 @@ repository = "https://github.com/giong-run/Giong"
 documentation = "https://docs.rs/giong"
 keywords = ["async", "runtime", "io-uring", "thread-per-core", "network"]
 categories = ["asynchronous", "network-programming"]
-exclude = ["bench/", "giong-durable/", "giong-http/", "giong-tls/", "giong-postgres/", "giong-mysql/", "giong-redis/", "giong-web/", "giong-gateway/", "giong-mcp/", "giong-mcp-server/", "giong-compat/", "giong-quic/", "giong-cli/", ".github/", "scripts/", "assets/", "site/", "docs/", "fuzz/", "sim/"]
+exclude = ["clippy.toml", "bench/", "giong-durable/", "giong-http/", "giong-tls/", "giong-postgres/", "giong-mysql/", "giong-redis/", "giong-web/", "giong-gateway/", "giong-mcp/", "giong-mcp-server/", "giong-compat/", "giong-quic/", "giong-cli/", ".github/", "scripts/", "assets/", "site/", "docs/", "fuzz/", "sim/"]
 
 [workspace]
 members = [".", "giong-proto", "giong-flate", "giong-json", "giong-grpc-build", "giong-grpc", "giong-http", "giong-tls", "giong-postgres", "giong-mysql", "giong-redis", "giong-web", "giong-gateway", "giong-mcp", "giong-mcp-server", "giong-compat", "giong-quic", "giong-cli", "giong-durable", "examples/rest-api", "examples/proto-hello", "examples/grpc-hello"]
@@ -57,10 +57,12 @@ dev = []
 # clients that use it. Needs Rust 1.100 (the stable `Allocator` API); the rest
 # of giong keeps its minimum Rust (1.80).
 allocator-api = []
-# Capability grants on task scopes (`giong::grant`, `Scope::grant`): the
-# effects a piece of work may have, checked where giong resolves, connects,
-# opens and starts processes. Not part of the 1.0 API: may change until it is
-# stabilised. Compiled out by default. docs/design/capability-grants.md.
+# Capability grants (`giong::grant`, `Grant::scope`): the effects a piece of
+# work may have, checked where giong resolves, connects, opens and starts
+# processes. Not part of the 1.0 API: may change until it is stabilised. Off by
+# default: then the three items a library asks with (`check`, `Effect`,
+# `is_refusal`) are there and do nothing, and the rest is not compiled.
+# docs/design/capability-grants.md.
 unstable-grants = []
 # Channels between tasks of one worker thread (`giong::sync::local`): the
 # `mpsc` API without `Send`, so no lock and no atomic operation per value. Not

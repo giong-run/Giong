@@ -101,6 +101,43 @@ fn panic_in_task_is_reported_and_does_not_kill_the_worker() {
     assert_eq!(second.unwrap(), 7);
 }
 
+/// What a panic carries is any value. giong drops it when nobody waits for
+/// the task, and its destructor may panic too, with another such value.
+#[test]
+fn a_panic_whose_value_panics_when_dropped_costs_no_thread() {
+    struct Again(u32);
+    impl Drop for Again {
+        fn drop(&mut self) {
+            if self.0 > 0 {
+                std::panic::panic_any(Again(self.0 - 1));
+            }
+        }
+    }
+    let run = async {
+        for n in 0..4 {
+            drop(giong::spawn(async move { std::panic::panic_any(Again(n)) }));
+            let future = move || async move { std::panic::panic_any(Again(n)) };
+            drop(giong::handle().spawn_on(0, future));
+            let closure = move || -> std::future::Ready<()> { std::panic::panic_any(Again(n)) };
+            drop(giong::handle().spawn_on(0, closure));
+            drop(giong::handle().spawn_balanced(closure));
+            drop(giong::spawn_blocking(move || {
+                std::panic::panic_any(Again(n))
+            }));
+        }
+        // The lane has one thread, which has done the others by then.
+        let lane = giong::spawn_blocking(|| 7);
+        let lane = giong::time::timeout(Duration::from_secs(60), lane).await;
+        assert_eq!(lane.expect("the lane hung").unwrap(), 7);
+        assert_eq!(
+            giong::handle().spawn_on(0, || async { 8 }).await.unwrap(),
+            8
+        );
+    };
+    let one = giong::Builder::new().workers(1).max_blocking_threads(1);
+    one.block_on(run).unwrap();
+}
+
 #[test]
 #[should_panic(expected = "main exploded")]
 fn panic_in_main_future_propagates() {

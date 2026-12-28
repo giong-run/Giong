@@ -673,7 +673,9 @@ impl Jobs {
     /// `GIONG-E4400` when a batch is at a URL that no backend of its model
     /// has any more; `GIONG-E4401` when the gateway does not serve the
     /// model of a waiting job; the last error of a model that gave no answer
-    /// for 10 minutes; `GIONG-E4423` when the log cannot be written.
+    /// for 10 minutes; `GIONG-E4423` when the log cannot be written; and
+    /// `GIONG-E4410` when a capability grant around the run keeps it from the
+    /// engine (`giong::grant::is_refusal`).
     ///
     /// When a provider answers for some batches of a model and not for
     /// another, or no longer has that one (`404`: deleted there, or sent
@@ -1032,12 +1034,12 @@ impl<'a> Line<'a> {
     }
 
     /// The backend whose provider takes batches of jobs in `api`, if one
-    /// does.
+    /// does that the run's own capability grants let it ask.
     fn batch_backend(&self, api: Api) -> Option<&'a Backend> {
         let backends = self.model.backends.iter();
         backends
-            .filter(|b| b.batch)
-            .find(|b| batch::takes(b.engine, api))
+            .filter(|b| b.batch && batch::takes(b.engine, api))
+            .find(|b| crate::launch::may_ask(&b.url))
     }
 
     /// Makes the batches half as large as the last one; `false` when that is
@@ -1069,9 +1071,15 @@ impl<'a> Line<'a> {
         let jobs = self.queue.borrow().len()
             + self.to_batch.borrow().len()
             + open.iter().map(|b| b.jobs.len()).sum::<usize>();
-        let slots = self.model.backends.iter().map(|b| b.slots as usize);
+        // Of the engines that the run's own capability grants let it ask. If
+        // that is none, one job finds out.
+        let backends = self.model.backends.iter();
+        let slots = backends
+            .filter(|b| crate::launch::may_ask(&b.url))
+            .map(|b| b.slots as usize);
         slots
             .fold(0, usize::saturating_add)
+            .max(1)
             .min(jobs)
             .min(MAX_IN_FLIGHT)
     }
@@ -1276,6 +1284,9 @@ fn sort_error(e: Error) -> Sent {
         .retry_after_secs()
         .map(|s| Duration::from_secs(u64::from(s)));
     match e.kind() {
+        // Capability grants keep the run from every engine of the model, or
+        // the gateway from starting any, and refuse the next try as well.
+        _ if giong::grant::is_refusal(&e) => Sent::Stop(e),
         ErrorKind::BadRequest | ErrorKind::Untranslatable => Sent::Refused(e.to_string()),
         ErrorKind::EngineFailed | ErrorKind::EngineTimeout | ErrorKind::StreamBroken => {
             Sent::Failed(e)

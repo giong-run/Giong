@@ -1018,7 +1018,7 @@ fn parse(url: &str) -> Result<Config, Error> {
                 },
             )?)),
             Some(path) => {
-                let pem = std::fs::read(path).map_err(|e| {
+                let pem = giong::companion::read_granted(path.as_ref()).map_err(|e| {
                     Error::io(
                         ErrorKind::Config,
                         format!("cannot read sslrootcert {path:?}"),
@@ -1420,5 +1420,55 @@ mod tests {
         assert_eq!(c.password.as_deref(), Some("s3cr/et"));
         assert_eq!(c.target(), "db:5432");
         assert_eq!(c.dbname.as_deref(), Some("x@y"));
+    }
+
+    /// A file a URL names is read under the grant of the code that parses
+    /// it: also when the name is a link out of a granted directory.
+    #[cfg(all(feature = "unstable-grants", feature = "tls", unix))]
+    #[test]
+    fn a_file_in_a_url_needs_a_grant() {
+        use giong::error::Code;
+        use giong::grant::{Access, Grant};
+        let base = std::env::temp_dir().join(format!("giong-postgres-url-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("in")).unwrap();
+        let base = std::fs::canonicalize(base).unwrap();
+        let (dir, other) = (base.join("in"), base.join("other.pem"));
+        std::fs::write(&other, "not a certificate").unwrap();
+        std::fs::write(dir.join("in.pem"), "not a certificate").unwrap();
+        std::os::unix::fs::symlink(&other, dir.join("link.pem")).unwrap();
+        let code = |url: String| {
+            let e = Config::from_url(&url).unwrap_err();
+            let mut source = std::error::Error::source(&e);
+            while let Some(s) = source {
+                if let Some(io) = s.downcast_ref::<std::io::Error>() {
+                    return giong::error::code(io);
+                }
+                source = s.source();
+            }
+            None
+        };
+        // The first is read (and holds no certificate); the others are not.
+        let named_only = |inside: String, link: String, outside: String| {
+            assert_ne!(code(inside), Some(Code::GrantDenied));
+            assert_eq!(code(link), Some(Code::GrantDenied));
+            assert_eq!(code(outside), Some(Code::GrantDenied));
+        };
+        let grant = Grant::builder("files")
+            .files(&dir, Access::ReadOnly)
+            .build()
+            .unwrap();
+        let work = async {
+            let url = |file: &std::path::Path| {
+                format!("postgres://u@h/db?sslrootcert={}", file.display())
+            };
+            named_only(
+                url(&dir.join("in.pem")),
+                url(&dir.join("link.pem")),
+                url(&other),
+            );
+        };
+        giong::block_on(grant.scope(|| work));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

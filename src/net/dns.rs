@@ -14,6 +14,7 @@ use std::task::Poll;
 use std::time::{Duration, SystemTime};
 
 use crate::error::{raise, Code};
+use crate::net::addr::unbracket;
 use crate::net::{TcpStream, UdpSocket};
 use crate::sync::oneshot;
 use crate::time::{sleep, timeout, Instant};
@@ -63,6 +64,11 @@ pub struct ResolverConfig {
     attempts: usize,
     rotate: bool,
     hosts: Vec<(String, IpAddr)>,
+    /// The servers or the hosts entries were chosen by code under a
+    /// capability grant: what the resolver answers is that code's word, not
+    /// the system's (see `Resolver::lookup_ip_granted`).
+    #[cfg(feature = "unstable-grants")]
+    under_grant: bool,
 }
 
 impl Default for ResolverConfig {
@@ -78,6 +84,8 @@ impl Default for ResolverConfig {
             attempts: 2,
             rotate: false,
             hosts: Vec::new(),
+            #[cfg(feature = "unstable-grants")]
+            under_grant: crate::grant::active(),
         }
     }
 }
@@ -104,7 +112,13 @@ impl ResolverConfig {
         {
             let resolv = read_optional("/etc/resolv.conf")?;
             let hosts = read_optional("/etc/hosts")?;
-            Ok(Self::parse(&resolv, &hosts))
+            #[allow(unused_mut)]
+            let mut cfg = Self::parse(&resolv, &hosts);
+            #[cfg(feature = "unstable-grants")]
+            {
+                cfg.under_grant = false;
+            }
+            Ok(cfg)
         }
         #[cfg(windows)]
         {
@@ -123,6 +137,10 @@ impl ResolverConfig {
         let mut cfg = Self::parse(&adapters_as_resolv_conf(servers, search), hosts);
         if servers.is_empty() {
             cfg.nameservers.clear();
+        }
+        #[cfg(feature = "unstable-grants")]
+        {
+            cfg.under_grant = false;
         }
         cfg
     }
@@ -188,6 +206,10 @@ impl ResolverConfig {
     /// listen on port 53, as in `SocketAddr::from(([10, 0, 0, 2], 53))`.
     pub fn nameservers(mut self, servers: impl IntoIterator<Item = SocketAddr>) -> Self {
         self.nameservers = servers.into_iter().collect();
+        #[cfg(feature = "unstable-grants")]
+        {
+            self.under_grant |= crate::grant::active();
+        }
         self
     }
 
@@ -230,6 +252,22 @@ impl ResolverConfig {
             out.push(name.to_string());
         }
         out
+    }
+
+    /// What a lookup of `host` (without brackets) finds without asking a
+    /// server: an address, a localhost name, or one the hosts entries have.
+    /// Fails for what is no host name.
+    fn local_answer(&self, host: &str) -> io::Result<Option<Vec<IpAddr>>> {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(Some(vec![ip]));
+        }
+        validate_name(host)?;
+        let found = self.hosts_lookup(host);
+        let last = host.trim_end_matches('.').rsplit('.').next();
+        if last.is_some_and(|label| label.eq_ignore_ascii_case("localhost")) {
+            return Ok(Some(localhost(found)));
+        }
+        Ok((!found.is_empty()).then_some(found))
     }
 
     fn hosts_lookup(&self, name: &str) -> Vec<IpAddr> {
@@ -477,6 +515,12 @@ impl Resolver {
     /// server answered, and [`InvalidInput`](io::ErrorKind::InvalidInput) for
     /// a name that is not a valid host name.
     ///
+    /// Under a capability grant it is as
+    /// [`lookup_host`](crate::net::lookup_host#under-a-capability-grant), for
+    /// the ports that the rules give the name. The answers of a resolver that
+    /// the work made itself give it nothing: a connect to one needs a rule for
+    /// the address.
+    ///
     /// Cancel safe: it changes nothing; a dropped lookup closes its sockets,
     /// unless another one of the same name waits for the same answer.
     pub async fn lookup_ip(&self, host: &str) -> io::Result<Vec<IpAddr>> {
@@ -486,26 +530,13 @@ impl Resolver {
         if crate::grant::active() {
             return Box::pin(self.lookup_ip_granted(host)).await;
         }
-        let host = host
-            .strip_prefix('[')
-            .and_then(|h| h.strip_suffix(']'))
-            .unwrap_or(host);
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            return Ok(vec![ip]);
+        let host = unbracket(host);
+        if let Some(addrs) = self.inner.cfg.local_answer(host)? {
+            return Ok(addrs);
         }
-        validate_name(host)?;
-        let cfg = &self.inner.cfg;
-        // With its trailing dot, if it has one: the search list does not
-        // apply to such a name, so its answer can be another one.
+        // With the dot at its end, if it has one: such a name is not looked for
+        // in the search list, and may lead elsewhere than the one without.
         let key = host.to_ascii_lowercase();
-        let bare = key.strip_suffix('.').unwrap_or(&key);
-        if bare == "localhost" || bare.ends_with(".localhost") {
-            return Ok(localhost(cfg.hosts_lookup(host)));
-        }
-        let found = cfg.hosts_lookup(host);
-        if !found.is_empty() {
-            return Ok(found);
-        }
         if let Some(addrs) = self.cached(&key) {
             return Ok(addrs);
         }
@@ -559,12 +590,25 @@ impl Resolver {
     /// [`lookup_ip`](Self::lookup_ip) under a capability grant: the name is
     /// checked first, the lookup itself (its queries to the name servers)
     /// runs outside the grant, and the addresses go through
-    /// `grant::admit_resolved` (special addresses, the resolution set).
+    /// `grant::admit_resolved` (private and special addresses, the resolution
+    /// set).
+    ///
+    /// A resolver whose servers or hosts entries were chosen under a grant
+    /// answers whatever that code likes. Its answers therefore stay out of
+    /// the resolution set (an address it names needs an address rule), and
+    /// a query to a server is a datagram the code sends there: an address
+    /// rule must allow it.
     #[cfg(feature = "unstable-grants")]
     async fn lookup_ip_granted(&self, host: &str) -> io::Result<Vec<IpAddr>> {
-        crate::grant::check(&crate::grant::Effect::Resolve { host, port: None })?;
-        let ips = crate::grant::Suspended(self.lookup_ip(host)).await?;
-        crate::grant::admit_resolved(host, None, ips, true)
+        crate::grant::ask(&crate::grant::Asked::Resolve { host, port: None })?;
+        let cfg = &self.inner.cfg;
+        if cfg.under_grant && cfg.local_answer(unbracket(host))?.is_none() {
+            for &server in &cfg.nameservers {
+                crate::grant::check_connect(server)?;
+            }
+        }
+        let ips = crate::grant::Under::none(self.lookup_ip(host)).await?;
+        crate::grant::admit_resolved(host, None, ips, !cfg.under_grant)
     }
 
     /// Asks the servers for `host`'s candidate names in turn, and caches
@@ -1645,29 +1689,47 @@ mod tests {
         });
     }
 
+    async fn lookups_given_up_do_not_pile_up(r: Resolver) {
+        let mut under_way = pin!(r.lookup_ip("slow.test"));
+        let mut waits = pin!(r.lookup_ip("slow.test"));
+        let once = |mut f: Pin<&mut dyn Future<Output = _>>| {
+            let polled: Poll<io::Result<Vec<IpAddr>>> = f
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+            assert!(polled.is_pending());
+        };
+        once(under_way.as_mut());
+        once(waits.as_mut());
+        for _ in 0..5000 {
+            once(pin!(r.lookup_ip("slow.test")));
+        }
+        let flights = r.inner.flights.borrow();
+        let kept = flights["slow.test"].waiting.borrow();
+        assert!(kept.len() < 100, "{} waiters kept", kept.len());
+        assert_eq!(kept.iter().filter(|tx| !tx.is_closed()).count(), 2);
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "Miri has no sockets")]
     fn lookups_given_up_do_not_pile_up_behind_the_one_under_way() {
-        let server = half_a_server(false);
+        let config = ResolverConfig::default().nameservers([half_a_server(false)]);
         crate::block_on(async {
-            let r = Resolver::new(ResolverConfig::default().nameservers([server]));
-            let mut under_way = pin!(r.lookup_ip("slow.test"));
-            let mut waits = pin!(r.lookup_ip("slow.test"));
-            let once = |mut f: Pin<&mut dyn Future<Output = _>>| {
-                let polled: Poll<io::Result<Vec<IpAddr>>> = f
-                    .as_mut()
-                    .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
-                assert!(polled.is_pending());
-            };
-            once(under_way.as_mut());
-            once(waits.as_mut());
-            for _ in 0..5000 {
-                once(pin!(r.lookup_ip("slow.test")));
-            }
-            let flights = r.inner.flights.borrow();
-            let kept = flights["slow.test"].waiting.borrow();
-            assert!(kept.len() < 100, "{} waiters kept", kept.len());
-            assert_eq!(kept.iter().filter(|tx| !tx.is_closed()).count(), 2);
+            lookups_given_up_do_not_pile_up(Resolver::new(config)).await;
+        });
+    }
+
+    /// Nor those of work under a capability grant, which look the name up
+    /// outside it.
+    #[cfg(feature = "unstable-grants")]
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no sockets")]
+    fn lookups_given_up_under_a_grant_do_not_pile_up() {
+        let config = ResolverConfig::default().nameservers([half_a_server(false)]);
+        let grant = crate::grant::Grant::builder("one name").connect("slow.test:443");
+        crate::block_on(async {
+            let r = Resolver::new(config);
+            let grant = grant.build().unwrap();
+            grant.scope(|| lookups_given_up_do_not_pile_up(r)).await;
         });
     }
 
@@ -1918,6 +1980,110 @@ mod tests {
         assert_eq!(answer.addrs, [IpAddr::from([192, 0, 2, 7])]);
         assert_eq!(answer.min_ttl, 60);
         assert!(parse_response(&chain_response(17, 0), 3, "c0.example", TYPE_A).is_err());
+    }
+
+    /// A connect by name is checked before the lookup and its addresses after
+    /// it, and work may take the future from one scope to another between the
+    /// two: the grants that allowed the name are asked about them.
+    #[cfg(all(unix, feature = "unstable-grants"))]
+    #[test]
+    fn a_connect_finished_in_another_scope_reaches_no_special_address() {
+        use crate::grant::Grant;
+        use crate::net::TcpStream;
+        use std::future::{poll_fn, Future};
+        use std::task::Poll;
+
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = ResolverConfig::parse("", "").nameservers([server.local_addr().unwrap()]);
+        // Answers a query for an address of the name with this machine's,
+        // once the connect has begun, in two rounds.
+        let (begun, begins) = std::sync::mpsc::channel();
+        let answers = std::thread::spawn(move || {
+            for query in 0..4 {
+                if query % 2 == 0 {
+                    begins.recv().unwrap();
+                }
+                let mut query = [0; 512];
+                let (n, from) = server.recv_from(&mut query).unwrap();
+                let query = &query[..n];
+                let loopback: &[(&[u8], u16, u32, &[u8])] =
+                    &[(b"\xC0\x0C", TYPE_A, 0, &[127, 0, 0, 1])];
+                let v4 = query[n - 4..n - 2] == TYPE_A.to_be_bytes();
+                let answer = response(query, 0, false, if v4 { loopback } else { &[] });
+                server.send_to(&answer, from).unwrap();
+            }
+        });
+        crate::block_on(async {
+            SYSTEM.with(|slot| {
+                *slot.borrow_mut() = Some(SystemResolver {
+                    resolver: Resolver::new(config),
+                    // Not read again while the test runs.
+                    checked: crate::record::now() + Duration::from_secs(3600),
+                    stamps: Default::default(),
+                });
+            });
+            let by_name = |label| Grant::builder(label).connect("rebind.example:*");
+            // The scope where the connect ends refuses the address, or the
+            // one where it began does, and only that.
+            let audit = Grant::builder("own").audit();
+            let local = by_name("by name").connect("127.0.0.1:*");
+            for (around, own) in [(by_name("by name"), audit), (local, by_name("own"))] {
+                let work = async {
+                    let mut connect = Box::pin(TcpStream::connect(("rebind.example", port)));
+                    let first = poll_fn(|cx| Poll::Ready(connect.as_mut().poll(cx).is_pending()));
+                    assert!(own.build()?.scope(|| first).await);
+                    begun.send(()).unwrap();
+                    Ok::<_, io::Error>(connect.await.map(drop))
+                };
+                let around = around.build().unwrap();
+                let e = around.scope(|| work).await.unwrap();
+                let e = e.expect_err("connected to this machine");
+                assert_eq!(crate::error::code(&e), Some(Code::GrantDenied), "{e}");
+            }
+        });
+        answers.join().unwrap();
+        let e = listener.accept().expect_err("something connected");
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    /// The name servers are asked by a task, which runs outside the grant of
+    /// whoever looks a name up. Also where every thread is under one: in a
+    /// runtime that work under a grant started.
+    #[cfg(all(unix, feature = "unstable-grants"))]
+    #[test]
+    fn a_runtime_started_under_a_grant_asks_its_name_servers() {
+        use crate::grant::Grant;
+
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        // Chosen outside the grant, as the system's are.
+        let config = ResolverConfig::parse("", "").nameservers([server.local_addr().unwrap()]);
+        let answers = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let mut query = [0; 512];
+                let (n, from) = server.recv_from(&mut query).unwrap();
+                let query = &query[..n];
+                let public: &[(&[u8], u16, u32, &[u8])] =
+                    &[(b"\xC0\x0C", TYPE_A, 60, &[1, 2, 3, 4])];
+                let v4 = query[n - 4..n - 2] == TYPE_A.to_be_bytes();
+                let answer = response(query, 0, false, if v4 { public } else { &[] });
+                server.send_to(&answer, from).unwrap();
+            }
+        });
+        let found = crate::block_on(async {
+            let work = move || {
+                let look_up = async { Resolver::new(config).lookup_ip("api.example.com").await };
+                crate::block_on(look_up)
+            };
+            let grant = Grant::builder("job").connect("api.example.com:443");
+            let grant = grant.build().unwrap();
+            let work = async { crate::spawn_blocking(work).await.unwrap() };
+            grant.scope(|| work).await
+        });
+        assert_eq!(found.unwrap(), [IpAddr::from([1, 2, 3, 4])]);
+        answers.join().unwrap();
     }
 
     #[test]

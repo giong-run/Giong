@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use giong::companion::MadeUnder;
 use giong::sync::oneshot;
 
 use crate::config::Policy;
@@ -39,6 +40,9 @@ use crate::route::{self, Affinity, Prompt};
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 /// The longest.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Which engines an error is about, where not all are for the request.
+const THIS_ONES: &str = "this request's capability grants let it ask";
 
 pub(crate) struct Pool {
     /// The model's name, for errors.
@@ -60,13 +64,17 @@ pub(crate) struct Pool {
     /// [`QueueOrder::FairByKey`](crate::QueueOrder::FairByKey): waiting
     /// requests go by their key's tokens served.
     fair: bool,
+    /// The capability grants the gateway was made under, for what it asks an
+    /// engine on its own account: not those of the request that failed there.
+    grants: MadeUnder,
 }
 
 struct State {
     in_flight: Vec<u32>,
     health: Vec<Health>,
+    /// In the order of their places.
     waiters: VecDeque<Waiter>,
-    next_waiter: u64,
+    next_place: Place,
     /// Where the next search for a free backend starts, so that equally
     /// loaded backends take turns.
     turn: usize,
@@ -118,10 +126,12 @@ enum Handed {
 }
 
 struct Waiter {
-    id: u64,
+    place: Place,
     tx: oneshot::Sender<Handed>,
     /// The request's API key, and its prompt's tokens (estimated).
     ask: Ask,
+    /// The backends that it may not be sent to ([`Pool::take_as`]).
+    barred: Vec<usize>,
 }
 
 /// Who asks for a slot: an API key (its place among the gateway's keys, 0
@@ -151,11 +161,23 @@ pub(crate) struct Slot {
     backend: usize,
     /// What the engine did with the request, when the gateway knows.
     outcome: Option<Outcome>,
+    /// The request's place in line ([`Pool::take_at`]).
+    place: Option<Place>,
 }
+
+/// When a request asked for its slot, among all that asked for one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Place(u64);
 
 impl Slot {
     pub(crate) fn backend(&self) -> usize {
         self.backend
+    }
+
+    /// For [`Pool::take_at`], when the request may not go to this backend
+    /// after all.
+    pub(crate) fn place(&self) -> Option<Place> {
+        self.place
     }
 
     /// The engine answered: if it had failed before, it is back.
@@ -210,7 +232,7 @@ impl Pool {
                 in_flight: vec![0; n],
                 health: vec![Health::default(); n],
                 waiters: VecDeque::new(),
-                next_waiter: 0,
+                next_place: Place(0),
                 turn: 0,
                 affinity: Affinity::default(),
                 served: Vec::new(),
@@ -219,6 +241,7 @@ impl Pool {
             broken: AtomicU64::new(0),
             checks: Vec::new(),
             fair: false,
+            grants: MadeUnder::new(),
         }
     }
 
@@ -283,19 +306,19 @@ impl Pool {
         }
     }
 
-    /// The waiter to serve next: the first in line, or with a fair queue
-    /// the first of the key served the least.
-    fn next_waiter(&self, st: &mut State) -> Option<Waiter> {
-        if !self.fair {
-            return st.waiters.pop_front();
-        }
+    /// The waiter to give a slot of `b` next: of those that may go there the
+    /// first in line, or with a fair queue the first of the key served the
+    /// least.
+    fn next_waiter(&self, st: &mut State, b: usize) -> Option<Waiter> {
         let served = &st.served;
-        let i = st
-            .waiters
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, w)| served.get(w.ask.key).copied().unwrap_or(0))
-            .map(|(i, _)| i)?;
+        let all = st.waiters.iter().enumerate();
+        let mut may = all.filter(|(_, w)| !w.barred.contains(&b));
+        let next = if self.fair {
+            may.min_by_key(|(_, w)| served.get(w.ask.key).copied().unwrap_or(0))
+        } else {
+            may.next()
+        };
+        let i = next.map(|(i, _)| i)?;
         st.waiters.remove(i)
     }
 
@@ -402,14 +425,15 @@ impl Pool {
         st.in_flight[b] == 0
     }
 
-    /// Whether every backend is set aside now, for failing: then a request
-    /// gets `GIONG-E4402` at once. One that is loading its model is coming,
-    /// and requests wait for it.
-    fn all_out(&self, st: &State) -> bool {
+    /// Whether every backend that is not `barred` is set aside now, for
+    /// failing: then a request gets `GIONG-E4402` at once. One that is loading
+    /// its model is coming, and requests wait for it.
+    fn all_out(&self, st: &State, barred: &[usize]) -> bool {
         let now = Instant::now();
-        st.health
-            .iter()
-            .all(|h| !h.loading && !h.held && h.out_until.is_some_and(|until| now < until))
+        let out =
+            |h: &Health| !h.loading && !h.held && h.out_until.is_some_and(|until| now < until);
+        let mut all = st.health.iter().enumerate();
+        all.all(|(b, h)| barred.contains(&b) || out(h))
     }
 
     /// The least loaded open backend not in `tried`.
@@ -492,31 +516,32 @@ impl Pool {
     }
 
     /// Hands open slots to the requests at the head of the queue, while
-    /// there are both.
-    fn serve_waiters(&self, st: &mut State) {
+    /// there are both. Whether a slot that is open now, if there is one, may
+    /// go to a request that is not in the queue: nobody waits, or nobody who
+    /// may be sent there.
+    fn serve_waiters(&self, st: &mut State) -> bool {
+        // Open, and barred to everyone in the queue.
+        let mut unwanted = Vec::new();
         while !st.waiters.is_empty() {
             let mut now = None;
-            let Some(b) = self.least_loaded(st, &[], &mut now) else {
-                return;
+            let Some(b) = self.least_loaded(st, &unwanted, &mut now) else {
+                return !unwanted.is_empty();
             };
-            st.in_flight[b] += 1;
-            st.turn = (b + 1) % self.slots.len();
             // A waiter that is gone takes no slot: try the next one.
             loop {
-                match self.next_waiter(st) {
-                    Some(w) => {
-                        if w.tx.send(Handed::Slot(b)).is_ok() {
-                            self.charge_start(st, w.ask);
-                            break;
-                        }
-                    }
-                    None => {
-                        st.in_flight[b] -= 1;
-                        return;
-                    }
+                let Some(w) = self.next_waiter(st, b) else {
+                    unwanted.push(b);
+                    break;
+                };
+                if w.tx.send(Handed::Slot(b)).is_ok() {
+                    st.in_flight[b] += 1;
+                    st.turn = (b + 1) % self.slots.len();
+                    self.charge_start(st, w.ask);
+                    break;
                 }
             }
         }
+        true
     }
 
     /// Takes a slot: at once if a backend has one open and nobody waits
@@ -533,55 +558,90 @@ impl Pool {
         max_waiting: usize,
         max_wait: Duration,
     ) -> Result<Slot, Error> {
-        self.take_as(Ask::default(), prompt, max_waiting, max_wait)
+        self.take_as(Ask::default(), prompt, &[], max_waiting, max_wait)
             .await
     }
 
-    /// [`Pool::take`] for `ask`'s key, which a fair queue
-    /// ([`Pool::with_fair_queue`]) orders by.
+    #[cfg(test)]
     pub(crate) async fn take_as(
         self: &Arc<Self>,
         ask: Ask,
         prompt: Option<&Prompt>,
+        barred: &[usize],
         max_waiting: usize,
         max_wait: Duration,
     ) -> Result<Slot, Error> {
-        let (id, rx) = {
+        self.take_at(None, ask, prompt, barred, max_waiting, max_wait)
+            .await
+    }
+
+    /// [`Pool::take`] for `ask`'s key, which a fair queue
+    /// ([`Pool::with_fair_queue`]) orders by. None of the backends in `barred`
+    /// (never all of them) is taken: the request may not be sent there, which
+    /// says nothing about them. If that came out on the way to the backend of
+    /// its first slot, it waits at the `place` that it had: before all who came
+    /// after it, and with a full queue too.
+    pub(crate) async fn take_at(
+        self: &Arc<Self>,
+        place: Option<Place>,
+        ask: Ask,
+        prompt: Option<&Prompt>,
+        barred: &[usize],
+        max_waiting: usize,
+        max_wait: Duration,
+    ) -> Result<Slot, Error> {
+        let (place, rx) = {
             let mut st = self.lock();
+            let had = place;
+            let place = had.unwrap_or(st.next_place);
+            if had.is_none() {
+                st.next_place.0 += 1;
+            }
             // An engine set aside may have come back since the last
             // give-back: let the queue have it first.
-            self.serve_waiters(&mut st);
-            if st.waiters.is_empty() {
-                if let Some(backend) = self.pick(&mut st, prompt, &[]) {
+            if self.serve_waiters(&mut st) {
+                if let Some(backend) = self.pick(&mut st, prompt, barred) {
                     self.lift(&mut st, ask.key);
                     self.charge_start(&mut st, ask);
-                    return Ok(self.slot(backend));
+                    return Ok(self.slot(backend, Some(place)));
                 }
             }
-            if self.all_out(&st) {
-                return Err(self.no_engine(&st));
+            if self.all_out(&st, barred) {
+                return Err(self.no_engine(&st, barred));
             }
-            if st.waiters.len() >= max_waiting && !self.make_room(&mut st, ask.key) {
+            let full = had.is_none() && st.waiters.len() >= max_waiting;
+            if full && !self.make_room(&mut st, ask.key) {
+                let slots = match barred {
+                    [] => format!("{} slots busy", self.total_slots),
+                    _ => format!("no slot free of the engines that {THIS_ONES}"),
+                };
                 return Err(Error::new(
                     ErrorKind::QueueFull,
                     format!(
-                        "model \"{}\": {} slots busy, {} requests waiting (max_waiting {max_waiting})",
+                        "model \"{}\": {slots}, {} requests waiting (max_waiting {max_waiting})",
                         self.name,
-                        self.total_slots,
                         st.waiters.len()
                     ),
                 ));
             }
-            let id = st.next_waiter;
-            st.next_waiter += 1;
             let (tx, rx) = oneshot::channel();
             self.lift(&mut st, ask.key);
-            st.waiters.push_back(Waiter { id, tx, ask });
-            (id, rx)
+            let waiter = Waiter {
+                place,
+                tx,
+                ask,
+                barred: barred.to_vec(),
+            };
+            let at = match had {
+                None => st.waiters.len(),
+                Some(place) => st.waiters.partition_point(|w| w.place < place),
+            };
+            st.waiters.insert(at, waiter);
+            (place, rx)
         };
         let mut wait = Waiting {
             pool: self,
-            id,
+            place,
             ask,
             rx: Some(rx),
         };
@@ -592,7 +652,7 @@ impl Pool {
                 if let Some(p) = prompt {
                     self.lock().affinity.note(p, backend);
                 }
-                Ok(self.slot(backend))
+                Ok(self.slot(backend, Some(place)))
             }
             Ok(Ok(Handed::GaveWay)) => {
                 wait.rx = None;
@@ -629,29 +689,30 @@ impl Pool {
         tried: &[usize],
     ) -> Option<Slot> {
         let mut st = self.lock();
-        if !st.waiters.is_empty() {
+        if !st.waiters.is_empty() && !self.serve_waiters(&mut st) {
             return None;
         }
         let b = self.pick(&mut st, prompt, tried)?;
-        Some(self.slot(b))
+        Some(self.slot(b, None))
     }
 
-    fn slot(self: &Arc<Self>, backend: usize) -> Slot {
+    fn slot(self: &Arc<Self>, backend: usize, place: Option<Place>) -> Slot {
         Slot {
             pool: self.clone(),
             backend,
             outcome: None,
+            place,
         }
     }
 
-    /// `GIONG-E4402`, naming each engine and when it is tried again; or
-    /// `GIONG-E4419` when what every engine failed on was its API key.
-    fn no_engine(&self, st: &State) -> Error {
+    /// `GIONG-E4402`, naming each engine that is not `barred` and when it is
+    /// tried again; or `GIONG-E4419` when what each failed on was its API key.
+    fn no_engine(&self, st: &State, barred: &[usize]) -> Error {
         let now = Instant::now();
-        let engines: Vec<String> = self
-            .urls
-            .iter()
-            .zip(&st.health)
+        let all = self.urls.iter().zip(&st.health).enumerate();
+        let failed = all.filter(|(b, _)| !barred.contains(b)).map(|(_, e)| e);
+        let engines: Vec<String> = failed
+            .clone()
             .map(|(url, h)| {
                 let back = h
                     .out_until
@@ -667,15 +728,19 @@ impl Pool {
                 }
             })
             .collect();
-        let kind = if st.health.iter().all(|h| h.refused) {
+        let kind = if failed.clone().all(|(_, h)| h.refused) {
             ErrorKind::UpstreamKeyRefused
         } else {
             ErrorKind::NoHealthyEngine
         };
+        let every = match barred {
+            [] => "every engine".to_owned(),
+            _ => format!("every engine that {THIS_ONES}"),
+        };
         Error::new(
             kind,
             format!(
-                "model \"{}\": every engine failed its last request: {}",
+                "model \"{}\": {every} failed its last request: {}",
                 self.name,
                 engines.join(", ")
             ),
@@ -721,7 +786,9 @@ impl Pool {
         self.serve_waiters(&mut st);
         drop(st);
         if watch {
-            giong::spawn(watch_engine(Arc::downgrade(self), backend));
+            let watch = watch_engine(Arc::downgrade(self), backend);
+            let start = || giong::budget::outside(|| giong::spawn(watch));
+            drop(self.grants.call(start));
         }
     }
 
@@ -830,7 +897,7 @@ impl Pool {
 /// queue, and dropped with a slot it did not take, it gives the slot back.
 struct Waiting<'a> {
     pool: &'a Arc<Pool>,
-    id: u64,
+    place: Place,
     ask: Ask,
     rx: Option<oneshot::Receiver<Handed>>,
 }
@@ -842,7 +909,7 @@ impl Drop for Waiting<'_> {
         };
         {
             let mut st = self.pool.lock();
-            if let Some(i) = st.waiters.iter().position(|w| w.id == self.id) {
+            if let Some(i) = st.waiters.iter().position(|w| w.place == self.place) {
                 st.waiters.remove(i);
                 return;
             }
@@ -879,7 +946,9 @@ mod tests {
     use super::*;
     use crate::route::BLOCK;
     use std::cell::RefCell;
+    use std::future::Future;
     use std::rc::Rc;
+    use std::task::{Context, Poll};
 
     fn pool_with(slots: &[u32], policy: Policy) -> Arc<Pool> {
         Arc::new(Pool::new(
@@ -911,13 +980,13 @@ mod tests {
             }
             let p = Arc::new(p);
             let ask = |key| Ask { key, tokens: 100 };
-            let first = p.take_as(ask(0), None, 16, LONG).await.unwrap();
+            let first = p.take_as(ask(0), None, &[], 16, LONG).await.unwrap();
             let order = Rc::new(RefCell::new(Vec::new()));
             let mut waiters = Vec::new();
             for key in [0, 0, 0, 0, 0, 1, 1] {
                 let (p, order) = (p.clone(), order.clone());
                 waiters.push(giong::spawn(async move {
-                    let slot = p.take_as(ask(key), None, 16, LONG).await.unwrap();
+                    let slot = p.take_as(ask(key), None, &[], 16, LONG).await.unwrap();
                     order.borrow_mut().push(key);
                     drop(slot);
                 }));
@@ -931,6 +1000,66 @@ mod tests {
             let order = order.borrow().clone();
             order
         })
+    }
+
+    #[test]
+    fn a_waiter_is_in_nobody_s_way_to_a_slot_that_it_may_not_have() {
+        giong::block_on(async {
+            let p = pool(&[1, 1]);
+            let second = |max_wait| p.take_as(Ask::default(), None, &[0], 1, max_wait);
+            let taken = second(LONG).await.unwrap();
+            assert_eq!(taken.backend(), 1);
+            // It waits for the second engine, and nobody else may wait.
+            let mut waiter = std::pin::pin!(second(LONG));
+            let waits = |cx: &mut Context<'_>| Poll::Ready(waiter.as_mut().poll(cx).is_pending());
+            assert!(std::future::poll_fn(waits).await);
+            assert_eq!(p.waiting(), 1);
+            let error = second(LONG).await.err().unwrap();
+            assert_eq!(error.kind(), ErrorKind::QueueFull);
+            assert!(!error.to_string().contains("slots busy"), "{error}");
+            // The first is open to who may have it, at once and as a retry.
+            for _ in 0..2 {
+                assert_eq!(p.take(None, 1, LONG).await.unwrap().backend(), 0);
+                assert_eq!(p.try_take(None, &[1]).unwrap().backend(), 0);
+            }
+            drop(taken);
+            let mut taken = waiter.await.unwrap();
+            assert_eq!(taken.backend(), 1);
+            // Not every engine failed when it does.
+            taken.failed();
+            drop(taken);
+            let error = second(LONG).await.err().unwrap();
+            assert_eq!(error.kind(), ErrorKind::NoHealthyEngine);
+            assert!(
+                !error.to_string().contains("every engine failed"),
+                "{error}"
+            );
+        });
+    }
+
+    /// One whose first slot was of a backend that it may not go to waits before
+    /// all who came later, and is not turned away by those who wait.
+    #[test]
+    fn a_request_that_goes_on_to_another_backend_keeps_its_place() {
+        giong::block_on(async {
+            let p = pool(&[1, 1]);
+            let (first, second) = (p.take(None, 1, LONG).await, p.take(None, 1, LONG).await);
+            let (first, second) = (first.unwrap(), second.unwrap());
+            let mut later = std::pin::pin!(p.take_as(Ask::default(), None, &[0], 1, LONG));
+            let waits = |cx: &mut Context<'_>| Poll::Ready(later.as_mut().poll(cx).is_pending());
+            assert!(std::future::poll_fn(waits).await);
+            let place = first.place();
+            drop(first);
+            let mut again = std::pin::pin!(p.take_at(place, Ask::default(), None, &[0], 1, LONG));
+            let waits = |cx: &mut Context<'_>| Poll::Ready(again.as_mut().poll(cx).is_pending());
+            assert!(std::future::poll_fn(waits).await);
+            assert_eq!(p.waiting(), 2);
+            drop(second);
+            let again = again.await.unwrap();
+            assert_eq!(p.waiting(), 1);
+            drop(again);
+            assert_eq!(later.await.unwrap().backend(), 1);
+        });
     }
 
     #[test]
@@ -962,7 +1091,7 @@ mod tests {
         };
         giong::block_on(async {
             // The estimate, when the request gets its slot.
-            let slot = p.take_as(ask, None, 4, LONG).await.unwrap();
+            let slot = p.take_as(ask, None, &[], 4, LONG).await.unwrap();
             assert_eq!(p.lock().served, vec![0, 100]);
             // 120 prompt tokens where 100 were charged, 10 answer tokens
             // counting twice.
@@ -971,12 +1100,12 @@ mod tests {
             drop(slot);
             // An estimate that was too high is given back: 30 prompt
             // tokens where 100 were charged.
-            let slot = p.take_as(ask, None, 4, LONG).await.unwrap();
+            let slot = p.take_as(ask, None, &[], 4, LONG).await.unwrap();
             p.settle(ask, 30, 10);
             assert_eq!(p.lock().served, vec![0, 190]);
             drop(slot);
             // A request that came to no answer is charged nothing.
-            let slot = p.take_as(ask, None, 4, LONG).await.unwrap();
+            let slot = p.take_as(ask, None, &[], 4, LONG).await.unwrap();
             p.refund(ask);
             assert_eq!(p.lock().served, vec![0, 190]);
             drop(slot);
@@ -998,11 +1127,11 @@ mod tests {
             };
             // Its engine was loading: the slot goes back, and the request
             // asks again.
-            let mut slot = p.take_as(ask, None, 4, LONG).await.unwrap();
+            let mut slot = p.take_as(ask, None, &[], 4, LONG).await.unwrap();
             slot.loading(Duration::from_millis(1));
             drop(slot);
             giong::time::sleep(Duration::from_millis(5)).await;
-            let slot = p.take_as(ask.again(), None, 4, LONG).await.unwrap();
+            let slot = p.take_as(ask.again(), None, &[], 4, LONG).await.unwrap();
             assert_eq!(p.lock().served, vec![100, 0]);
 
             // A waiter handed a slot it never takes (its request was
@@ -1011,7 +1140,7 @@ mod tests {
                 key: 1,
                 tokens: 100,
             };
-            let mut waiting = Box::pin(p.take_as(other, None, 4, LONG));
+            let mut waiting = Box::pin(p.take_as(other, None, &[], 4, LONG));
             assert!(giong::time::timeout(Duration::from_millis(5), &mut waiting)
                 .await
                 .is_err());
@@ -1031,13 +1160,13 @@ mod tests {
         giong::block_on(async {
             let p = fair_pool(2);
             let ask = |key| Ask { key, tokens: 100 };
-            let holds = p.take_as(ask(0), None, 2, LONG).await.unwrap();
+            let holds = p.take_as(ask(0), None, &[], 2, LONG).await.unwrap();
             let order = Rc::new(RefCell::new(Vec::new()));
             let mut busy = Vec::new();
             for n in 0..2 {
                 let (p, order) = (p.clone(), order.clone());
                 busy.push(giong::spawn(async move {
-                    let got = p.take_as(ask(0), None, 2, LONG).await;
+                    let got = p.take_as(ask(0), None, &[], 2, LONG).await;
                     if got.is_ok() {
                         order.borrow_mut().push((0, n));
                     }
@@ -1048,12 +1177,12 @@ mod tests {
             assert_eq!(p.waiting(), 2);
             // The queue is full of key 0's requests. Another of key 0 is
             // refused; key 1's first takes the place of key 0's newest.
-            let full = p.take_as(ask(0), None, 2, LONG).await.err().unwrap();
+            let full = p.take_as(ask(0), None, &[], 2, LONG).await.err().unwrap();
             assert_eq!(full.kind(), ErrorKind::QueueFull);
             let quiet = {
                 let (p, order) = (p.clone(), order.clone());
                 giong::spawn(async move {
-                    let got = p.take_as(ask(1), None, 2, LONG).await;
+                    let got = p.take_as(ask(1), None, &[], 2, LONG).await;
                     order.borrow_mut().push((1, 0));
                     got.map(drop).map_err(|e| e.kind())
                 })
@@ -1062,7 +1191,7 @@ mod tests {
             assert_eq!(p.waiting(), 2);
             // Each key has one waiting now: a second of key 1 would not
             // leave it with fewer than key 0, so it is the one refused.
-            let full = p.take_as(ask(1), None, 2, LONG).await.err().unwrap();
+            let full = p.take_as(ask(1), None, &[], 2, LONG).await.err().unwrap();
             assert_eq!(full.kind(), ErrorKind::QueueFull);
             assert_eq!(p.waiting(), 2);
             drop(holds);
@@ -1076,15 +1205,15 @@ mod tests {
             // First come, first served, a full queue refuses whoever
             // arrives.
             let p = pool(&[1]);
-            let _holds = p.take_as(ask(0), None, 1, LONG).await.unwrap();
+            let _holds = p.take_as(ask(0), None, &[], 1, LONG).await.unwrap();
             let p2 = p.clone();
             let waits = giong::spawn(async move {
-                p2.take_as(ask(0), None, 1, Duration::from_millis(50))
+                p2.take_as(ask(0), None, &[], 1, Duration::from_millis(50))
                     .await
                     .err()
             });
             giong::time::sleep(Duration::from_millis(5)).await;
-            let full = p.take_as(ask(1), None, 1, LONG).await.err().unwrap();
+            let full = p.take_as(ask(1), None, &[], 1, LONG).await.err().unwrap();
             assert_eq!(full.kind(), ErrorKind::QueueFull);
             assert_eq!(
                 waits.await.unwrap().unwrap().kind(),
@@ -1441,7 +1570,7 @@ mod timing {
                 for _ in 0..n {
                     let prompt = p.prompt(std::hint::black_box(&text), &span);
                     let s = p
-                        .take_as(ask, prompt.as_ref(), 1, Duration::from_secs(1))
+                        .take_as(ask, prompt.as_ref(), &[], 1, Duration::from_secs(1))
                         .await
                         .unwrap();
                     p.settle(ask, 8_600, 40);

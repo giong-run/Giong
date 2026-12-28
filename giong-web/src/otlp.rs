@@ -19,6 +19,7 @@ use std::sync::{Arc, Weak};
 use std::task::{Poll, Waker};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use giong::companion::MadeUnder;
 use giong::error::Code;
 use giong::metrics::{Counter, Registry};
 use giong_proto::wire::{
@@ -294,6 +295,9 @@ pub(crate) struct Config {
     pub(crate) batch: usize,
     pub(crate) delay: Duration,
     pub(crate) timeout: Duration,
+    /// Those the middleware was made under: the collector is for it to reach,
+    /// and not for each handler.
+    pub(crate) grants: MadeUnder,
 }
 
 #[derive(Clone, Debug)]
@@ -553,9 +557,10 @@ fn queue_of(config: &Arc<Config>) -> Option<Rc<Queue>> {
     });
     QUEUES.with_borrow_mut(|qs| qs.push(queue.clone()));
     let export = export_loop(Exporter(queue.clone()));
-    // Outside the budget of the request whose span comes first: it exports
-    // those of all.
-    giong::budget::outside(|| giong::spawn(export));
+    // Outside the budget and the capability grants of the request whose span
+    // comes first: it exports those of all.
+    let start = || giong::budget::outside(|| giong::spawn(export));
+    config.grants.call(start);
     Some(queue)
 }
 
@@ -595,7 +600,9 @@ async fn export_loop(exporter: Exporter) {
             if queue.count.get() >= batch {
                 return Poll::Ready(());
             }
-            queue.waker.set(Some(cx.waker().clone()));
+            queue
+                .waker
+                .set(Some(giong::companion::kept_waker(cx.waker())));
             timer.as_mut().poll(cx)
         })
         .await;

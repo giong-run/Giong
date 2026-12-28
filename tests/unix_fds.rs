@@ -397,6 +397,31 @@ fn a_dropped_receive_never_leaks_descriptors() {
     });
 }
 
+/// The kernel gets a copy of the address a send names. The address itself,
+/// 136 bytes, was in these futures up to three times, also where there is none.
+#[test]
+fn the_futures_of_sends_stay_small() {
+    use std::mem::size_of_val;
+
+    giong::block_on(async {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let datagram = UnixDatagram::unbound().unwrap();
+        let addr = abstract_name("size");
+        let buf = Vec::<u8>::new;
+        let without = [
+            size_of_val(&stream.send_with_fds(buf(), &[])),
+            size_of_val(&datagram.send_with_fds(buf(), &[])),
+        ];
+        assert!(without.iter().all(|&size| size < 448), "{without:?}");
+        let with = [
+            size_of_val(&datagram.send_to(buf(), "/tmp/a.sock")),
+            size_of_val(&datagram.send_to_addr(buf(), &addr)),
+            size_of_val(&datagram.send_to_with_fds(buf(), &[], "/tmp/a.sock")),
+        ];
+        assert!(with.iter().all(|&size| size < 600), "{with:?}");
+    });
+}
+
 /// The send keeps its own copy of each descriptor: closing the caller's
 /// while a send waits for room cannot send another file.
 #[test]

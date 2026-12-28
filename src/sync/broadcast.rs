@@ -33,6 +33,7 @@ use std::task::{Context, Poll};
 
 use super::shim::{lock, AtomicUsize, Mutex, MutexGuard, Ordering};
 use super::wait::{self, List, Waiter, WakeList};
+use crate::companion::kept_waker;
 
 struct Shared<T> {
     slots: Box<[Mutex<Slot<T>>]>,
@@ -372,7 +373,7 @@ impl<T: Clone> Receiver<T> {
                 // `Recv` future, whose `Drop` unlinks it before it goes.
                 unsafe {
                     let links = node.links();
-                    links.waker = Some(cx.waker().clone());
+                    links.waker = Some(kept_waker(cx.waker()));
                     // An empty channel: the position we wait for is the
                     // next one written.
                     links.tag = *next as usize;

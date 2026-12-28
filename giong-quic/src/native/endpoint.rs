@@ -14,6 +14,7 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use giong::companion::Kept;
 #[cfg(not(test))]
 use giong::release_free_memory;
 use giong::shelf::{Rack, Spares, Spot};
@@ -31,12 +32,13 @@ use super::waiting::{Stage, Waiting};
 use crate::config::ServerTls;
 
 /// What an endpoint is configured with.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct EndpointConfig {
     /// For each connection; its `reset_key` is the endpoint's.
     pub conn: Config,
-    /// A server's TLS configuration; `None` for a client endpoint.
-    pub server: Option<ServerTls>,
+    /// A server's TLS configuration, with the grants its code runs under;
+    /// `None` for a client endpoint.
+    pub server: Option<Kept<ServerTls>>,
     /// Where the endpoint is, named in its connection IDs: its worker, and
     /// its place among the endpoints that worker has at the address.
     pub home: cid::Home,
@@ -75,7 +77,7 @@ impl EndpointConfig {
     pub fn new(conn: Config, server: Option<ServerTls>, worker: u16) -> Self {
         EndpointConfig {
             conn,
-            server,
+            server: server.map(Kept::new),
             home: cid::Home { worker, place: 0 },
             reset_key: Arc::new(ResetKey::random()),
             token_key: Arc::new(TokenKey::random()),
@@ -105,7 +107,9 @@ pub enum Received {
 }
 
 struct Slot {
-    conn: Connection,
+    /// With the grants of its configuration, whose code the driver runs for
+    /// the handshake and for each packet, and drops with the connection.
+    conn: Kept<Connection>,
     /// Server: not yet taken by the application ([`Endpoint::accepted`]).
     unaccepted: bool,
     /// The client's first Destination Connection ID (server), routed here
@@ -172,7 +176,7 @@ impl Rests {
     fn wake(&mut self, at: Spot) -> Box<Slot> {
         let rest = self.slots.take(at);
         self.spares.boxed(Slot {
-            conn: rest.conn.wake(&mut self.cupboard),
+            conn: rest.conn.map(|c| c.wake(&mut self.cupboard)),
             unaccepted: false,
             initial: rest.initial,
             late: rest.initial.is_some(),
@@ -277,7 +281,7 @@ const REST_PAUSE: Duration = Duration::from_millis(1);
 /// What of a [`Slot`] a connection at rest keeps: it was accepted, so
 /// `unaccepted` is not set, and `initial`, if it still is, is `late`.
 struct Resting {
-    conn: Rest,
+    conn: Kept<Rest>,
     initial: Option<ConnectionId>,
     token: Option<[u8; 16]>,
     tokens_for: Option<std::net::IpAddr>,
@@ -445,7 +449,7 @@ impl Endpoint {
 
     fn insert(
         &mut self,
-        conn: Connection,
+        conn: Kept<Connection>,
         unaccepted: Option<Instant>,
         initial: Option<ConnectionId>,
     ) -> usize {
@@ -490,15 +494,16 @@ impl Endpoint {
         to: SocketAddr,
     ) -> Result<usize, TransportError> {
         let config = self.conn_config.clone();
-        self.connect_shared(now, tls, config, server_name, to)
+        self.connect_shared(now, Kept::new(tls), config, server_name, to)
     }
 
     /// [`connect`](Self::connect) with a configuration of its own (its
-    /// `reset_key` is the endpoint's).
+    /// `reset_key` is the endpoint's), the code in `tls` running under the
+    /// grants it comes with.
     pub fn connect_with(
         &mut self,
         now: Instant,
-        tls: Arc<rustls::ClientConfig>,
+        tls: Kept<Arc<rustls::ClientConfig>>,
         mut config: Config,
         server_name: rustls::pki_types::ServerName<'static>,
         to: SocketAddr,
@@ -510,7 +515,7 @@ impl Endpoint {
     fn connect_shared(
         &mut self,
         now: Instant,
-        tls: Arc<rustls::ClientConfig>,
+        mut tls: Kept<Arc<rustls::ClientConfig>>,
         config: Rc<Config>,
         server_name: rustls::pki_types::ServerName<'static>,
         to: SocketAddr,
@@ -519,9 +524,10 @@ impl Endpoint {
         // The server's Initial keys come from this one; at least 8 bytes
         // of it are random (RFC 9000, 7.2).
         let dcid = ConnectionId::new(&self.entropy.draw::<8>()).expect("eight bytes");
-        let mut conn = Connection::connect(tls, config, server_name, local, dcid, now)?;
+        let mut conn = tls
+            .with(|tls| Connection::connect(tls.clone(), config, server_name, local, dcid, now))?;
         conn.set_remote_addr(to);
-        Ok(self.insert(conn, None, None))
+        Ok(self.insert(tls.beside(conn), None, None))
     }
 
     /// Takes a datagram from `from`; `out` (1,200 bytes or more) may get an
@@ -580,7 +586,12 @@ impl Endpoint {
                     None => Received::Dropped,
                 }
             }
-            Kind::Initial => self.first_initial(now, from, datagram, ecn, out),
+            Kind::Initial => match self.config.server.clone() {
+                Some(mut tls) => {
+                    tls.with(|tls| self.first_initial(tls.clone(), now, from, datagram, ecn, out))
+                }
+                None => Received::Dropped,
+            },
             // 0-RTT before its Initial is dropped too: the client sends it
             // again.
             _ => Received::Dropped,
@@ -598,7 +609,7 @@ impl Endpoint {
         let Some(s) = self.slot(slot) else {
             return Received::Dropped;
         };
-        s.conn.handle_from(now, from, datagram, ecn);
+        s.conn.with(|c| c.handle_from(now, from, datagram, ecn));
         s.touched = true;
         if s.unaccepted && s.conn.has_ended() {
             // The next datagram may be of a client that needs its place.
@@ -608,17 +619,17 @@ impl Endpoint {
     }
 
     /// A client's first Initial: a new connection, a Retry or a refusal.
+    /// Called under the grants that came with `tls`, whose code chooses the
+    /// certificate and encrypts here; the connection keeps them.
     fn first_initial(
         &mut self,
+        tls: ServerTls,
         now: Instant,
         from: SocketAddr,
         datagram: &mut [u8],
         ecn: Option<EcnCodepoint>,
         out: &mut [u8],
     ) -> Received {
-        let Some(tls) = self.config.server.clone() else {
-            return Received::Dropped;
-        };
         let dropped = |why| {
             debug!(?from, why, "an Initial gets no answer");
             Received::Dropped
@@ -735,12 +746,15 @@ impl Endpoint {
             ),
             None => Connection::accept(tls, self.conn_config.clone(), local, dcid, scid, now),
         };
-        let Ok(mut conn) = conn else {
+        let Ok(conn) = conn else {
             return Received::Dropped;
         };
+        // With the grants of `tls`, which are in force: where it comes to
+        // nothing below, the code it holds goes under them.
+        let mut conn = Kept::new(conn);
         if let Some(t) = address {
             if self.config.token_log.take(&t, clock, lifetime) {
-                conn.address_validated();
+                conn.plain().address_validated();
             } else if busy {
                 // Used before: no better than no token.
                 return retry(out, &local);
@@ -748,14 +762,14 @@ impl Endpoint {
         }
         // It takes a place, and another one's, only once it is known to be a
         // client's and to go on.
-        conn.handle_from(now, from, datagram, ecn);
+        conn.with(|c| c.handle_from(now, from, datagram, ecn));
         if conn.opened() == 0 {
             // It only looked like an Initial.
             return dropped("it does not open");
         }
         if conn.has_ended() {
             // Told why, and forgotten.
-            return match conn.poll_transmit_to(now, out) {
+            return match conn.with(|c| c.poll_transmit_to(now, out)) {
                 Some(t) => Received::Answer(t.len),
                 None => Received::Dropped,
             };
@@ -911,7 +925,7 @@ impl Endpoint {
                 for _ in 0..self.config.new_tokens {
                     let nonce = self.entropy.draw();
                     let token = self.config.token_key.address_token(nonce, at.ip(), clock);
-                    s.conn.send_new_token(token);
+                    s.conn.plain().send_new_token(token);
                 }
             }
             let token = s.conn.peer_reset_token();
@@ -936,7 +950,7 @@ impl Endpoint {
         while self.slot(slot).is_some_and(|s| s.conn.cids_wanted() > 0) {
             let id = self.new_cid();
             let s = self.slot(slot).expect("checked above");
-            if !s.conn.add_cid(id) {
+            if !s.conn.plain().add_cid(id) {
                 break;
             }
             self.cids.insert(id, slot);
@@ -1013,11 +1027,12 @@ impl Endpoint {
         if s.unaccepted || (s.initial.is_some() && !s.late) {
             return false;
         }
-        let Some(conn) = s.conn.try_rest(now, &mut self.rests.cupboard) else {
+        let cupboard = &mut self.rests.cupboard;
+        let Some(conn) = s.conn.with(|c| c.try_rest(now, cupboard)) else {
             return false;
         };
         let at = self.rests.slots.put(Resting {
-            conn,
+            conn: s.conn.beside(conn),
             initial: s.initial,
             token: s.token,
             tokens_for: s.tokens_for,
@@ -1054,21 +1069,32 @@ impl Endpoint {
         }
     }
 
-    /// The connection in `slot`, for the application's use of it.
+    /// The connection in `slot`, for the application's use of it, and for what
+    /// runs none of the code in its configuration: its streams, its close, what
+    /// it counts. Its timers and packets go through this endpoint.
     #[inline]
     pub fn conn(&mut self, slot: usize) -> &mut Connection {
         let s = awake(&mut self.slots, &mut self.rests, &mut self.watch, slot);
         let s = s.expect("a live slot");
         note(s, &mut self.watch, slot);
         s.touched = true;
-        &mut s.conn
+        s.conn.plain()
+    }
+
+    /// The connection's timers, when [`Connection::next_timeout`] says.
+    pub fn on_timeout(&mut self, slot: usize, now: Instant) {
+        if let Some(s) = awake(&mut self.slots, &mut self.rests, &mut self.watch, slot) {
+            note(s, &mut self.watch, slot);
+            s.touched = true;
+            s.conn.with(|c| c.on_timeout(now));
+        }
     }
 
     /// The connection in `slot`, within a turn that has it send
     /// ([`poll_transmit`](Self::poll_transmit)), which counts as its use.
     #[inline]
     pub fn in_turn(&mut self, slot: usize) -> &mut Connection {
-        &mut self.slot(slot).expect("a live slot").conn
+        self.slot(slot).expect("a live slot").conn.plain()
     }
 
     /// The connection's next event; the endpoint stops routing the IDs
@@ -1076,7 +1102,7 @@ impl Endpoint {
     #[inline]
     pub fn poll_event(&mut self, slot: usize) -> Option<Event> {
         let s = awake(&mut self.slots, &mut self.rests, &mut self.watch, slot)?;
-        let e = s.conn.poll_event()?;
+        let e = s.conn.plain().poll_event()?;
         if let Event::CidRetired(id) = &e {
             self.cids.remove(id);
         }
@@ -1094,10 +1120,11 @@ impl Endpoint {
         // Once for the datagrams that came and the ones that go together.
         let s = self.slot(slot)?;
         if !std::mem::take(&mut s.touched) {
-            return s.conn.poll_transmit_to(now, out);
+            return s.conn.with(|c| c.poll_transmit_to(now, out));
         }
         self.after(slot, now);
-        self.slot(slot)?.conn.poll_transmit_to(now, out)
+        let conn = &mut self.slot(slot)?.conn;
+        conn.with(|c| c.poll_transmit_to(now, out))
     }
 
     /// The application took the server connection in `slot`.
@@ -1132,7 +1159,7 @@ impl Endpoint {
             forget(&mut self.cids, id);
         }
         // Retired IDs whose event was not polled.
-        while let Some(e) = s.conn.poll_event() {
+        while let Some(e) = s.conn.plain().poll_event() {
             if let Event::CidRetired(id) = e {
                 forget(&mut self.cids, &id);
             }

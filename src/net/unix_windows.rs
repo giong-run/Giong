@@ -16,6 +16,7 @@ use windows_sys::Win32::Networking::WinSock::{
     SOCKADDR_UN, WSAEAFNOSUPPORT, WSAEPROTONOSUPPORT, WSAESOCKTNOSUPPORT,
 };
 
+use super::unix::Asked;
 use crate::error::{raise, Code};
 
 /// The longest path Winsock takes, in bytes of UTF-8: `sun_path` holds 108
@@ -127,7 +128,18 @@ pub(super) fn socket_addr(path: &Path) -> io::Result<SockAddr> {
 
 /// Binds a new socket to `path`. A file already there is not removed: it
 /// may belong to a server still running.
-pub(super) fn bind_socket(path: &Path) -> io::Result<Socket> {
+pub(super) fn bind_socket(path: &Path) -> io::Result<(Socket, Asked)> {
+    // Under a capability grant with the directory of the file held, so
+    // that the path leads where it was checked.
+    #[cfg(feature = "unstable-grants")]
+    if crate::grant::active() {
+        let sock = crate::fs::granted_entry(path, "bind a Unix socket at", bind_at)?;
+        return Ok((sock, None));
+    }
+    Ok((bind_at(path)?, Asked::default()))
+}
+
+fn bind_at(path: &Path) -> io::Result<Socket> {
     let addr = socket_addr(path)?;
     let sock = new_socket()?;
     match sock.bind(&addr) {

@@ -66,7 +66,7 @@ impl<const SHARED: bool> Faulty<SHARED> {
     ) -> Result<T, Error> {
         // As a real journal, it takes a while.
         giong::yield_now().await;
-        let down = || Error::journal(format_args!("{what} was made to fail"));
+        let down = || Error::journal(format!("{what} was made to fail"));
         self.wait_for(&format!("before {what}")).await;
         match (self.fate)(what) {
             Fate::Works => {

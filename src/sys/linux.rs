@@ -47,6 +47,10 @@ pub(crate) unsafe fn stat_at(
     libc::statx(dir, path, flags, mask, out) as isize
 }
 
+/// The flags that open a directory to work beneath it: `O_PATH`, which
+/// needs no right to read it.
+pub(crate) const DIR_FLAGS: i32 = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+
 /// How [`open_beneath`] opens: the kernel's `struct open_how`, which
 /// io_uring's `OPENAT2` reads as well.
 pub(crate) type OpenHow = libc::open_how;
@@ -76,7 +80,7 @@ pub(crate) fn open_how(flags: i32, mode: u32) -> OpenHow {
 /// `openat2(2)` does it in one call. Where it is missing (a seccomp filter
 /// in a container may answer `ENOSYS`, or `EPERM` on older ones), the path
 /// is walked one component at a time with `O_NOFOLLOW`, which refuses the
-/// same paths: `fs::Root` has already refused `..` and absolute paths.
+/// same paths.
 ///
 /// # Safety
 ///
@@ -111,7 +115,10 @@ pub(crate) unsafe fn open_beneath(dir: RawFd, path: *const libc::c_char, how: &O
 }
 
 /// [`open_beneath`] without `openat2`: one `openat` per component, each
-/// with `O_NOFOLLOW`, so that no symbolic link is followed.
+/// with `O_NOFOLLOW`, so that no symbolic link is followed. A `..` goes back
+/// to the directory the walk came from, never to what the kernel would call
+/// the parent, and one that would leave `dir` fails with `EXDEV`, as
+/// `openat2` has it. The caller has refused absolute paths.
 ///
 /// # Safety
 ///
@@ -130,7 +137,10 @@ pub(crate) unsafe fn open_walk(dir: RawFd, path: &[u8], flags: i32, mode: u32) -
         .filter(|part| !part.is_empty() && *part != b".")
         .collect();
     let here: &[u8] = b".";
+    // The last component, opened with the caller's flags. A directory the
+    // walk is in already is opened again as `.`.
     let (last, dirs) = match parts.split_last() {
+        Some((&last, _)) if last == b".." => (here, &parts[..]),
         Some((last, dirs)) => (*last, dirs),
         // Only `.` components: the directory itself.
         None => (here, &[][..]),
@@ -141,11 +151,16 @@ pub(crate) unsafe fn open_walk(dir: RawFd, path: &[u8], flags: i32, mode: u32) -
         name.extend_from_slice(part);
         name.push(0);
     };
-    // The descriptor of the directory reached so far, closed when the next
-    // one is open (or at the end).
-    let mut held: Option<OwnedFd> = None;
+    // The directories walked through beneath `dir`, the one reached last.
+    let mut held: Vec<OwnedFd> = Vec::new();
     for part in dirs {
-        let at = held.as_ref().map_or(dir, |fd| fd.as_raw_fd());
+        if *part == b".." {
+            if held.pop().is_none() {
+                return fail(libc::EXDEV);
+            }
+            continue;
+        }
+        let at = held.last().map_or(dir, |fd| fd.as_raw_fd());
         c_name(&mut name, part);
         let fd = libc::openat(
             at,
@@ -157,9 +172,9 @@ pub(crate) unsafe fn open_walk(dir: RawFd, path: &[u8], flags: i32, mode: u32) -
             drop(held);
             return fail(errno);
         }
-        held = Some(OwnedFd::from_raw_fd(fd));
+        held.push(OwnedFd::from_raw_fd(fd));
     }
-    let at = held.as_ref().map_or(dir, |fd| fd.as_raw_fd());
+    let at = held.last().map_or(dir, |fd| fd.as_raw_fd());
     c_name(&mut name, last);
     let mut last_flags = flags | libc::O_NOFOLLOW;
     if path.ends_with(b"/") {
@@ -171,9 +186,9 @@ pub(crate) unsafe fn open_walk(dir: RawFd, path: &[u8], flags: i32, mode: u32) -
         drop(held);
         return fail(errno);
     }
-    if flags & libc::O_PATH != 0 {
-        // `O_PATH` with `O_NOFOLLOW` opens a link itself instead of
-        // refusing it, as `openat2` does.
+    if flags & libc::O_PATH != 0 && flags & libc::O_NOFOLLOW == 0 {
+        // `O_PATH` with the walk's `O_NOFOLLOW` opens a link itself,
+        // which `openat2` refuses unless the caller asked for that.
         let mut st: libc::stat = mem::zeroed();
         if libc::fstat(fd, &mut st) == 0 && st.st_mode & libc::S_IFMT == libc::S_IFLNK {
             libc::close(fd);
@@ -695,6 +710,7 @@ mod tests {
         let dir = std::fs::File::open(&public).unwrap();
         let read = libc::O_RDONLY | libc::O_CLOEXEC;
         let create = libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC;
+        let link = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         let cases: &[(&[u8], i32, i32)] = &[
             (b"a.txt", read, 0),
             (b"./css//site.css", read, 0),
@@ -713,6 +729,26 @@ mod tests {
             (b"styles", libc::O_PATH | libc::O_CLOEXEC, libc::ELOOP),
             (b"dangling", create, libc::ELOOP),
             (b"out", create, libc::ELOOP),
+            // A link itself, where it is asked for.
+            (b"in", link, 0),
+            (b"out", link, 0),
+            (b"in/", link, libc::ELOOP),
+            (b"styles/", link, libc::ELOOP),
+            (b"styles/site.css", link, libc::ELOOP),
+            // `..` beneath the directory, and out of it.
+            (b"css/../a.txt", read, 0),
+            (b"css/./../css/site.css", read, 0),
+            (b"css/..", read, 0),
+            (b"css/../new", create, 0),
+            (b"css/..", create, libc::EISDIR),
+            (b"..", read, libc::EXDEV),
+            (b"../secret", read, libc::EXDEV),
+            (b"css/../../secret", read, libc::EXDEV),
+            (b"css/../..", libc::O_PATH | libc::O_CLOEXEC, libc::EXDEV),
+            (b"../created", create, libc::EXDEV),
+            (b"styles/../a.txt", read, libc::ELOOP),
+            (b"a.txt/../a.txt", read, libc::ENOTDIR),
+            (b"missing/../a.txt", read, libc::ENOENT),
         ];
         for &(path, flags, errno) in cases {
             let mut c_path = path.to_vec();

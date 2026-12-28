@@ -36,14 +36,13 @@ const WROTE_NOTHING: i32 = i32::MIN + 2;
 /// Whether this worker's driver runs file operations as jobs that this
 /// module is for, and nothing in force needs them one by one: a recording
 /// has every operation in it, and an open under a capability grant is made
-/// beneath the granted directory on Linux (macOS checks the path).
+/// beneath the granted directory, which [`Target::open`] knows nothing of.
 pub(super) fn in_one_job() -> bool {
     #[cfg(feature = "unstable-record")]
     if crate::record::on() {
         return false;
     }
-    #[cfg(all(feature = "unstable-grants", target_os = "linux"))]
-    if crate::grant::active() {
+    if crate::companion::active() {
         return false;
     }
     cfg!(target_os = "macos")
@@ -304,8 +303,8 @@ pub(super) async fn write<B: IoBuf>(path: &Path, data: B) -> io::Result<Option<(
     }
 }
 
-/// `path` to be opened with `options`, once the sandbox and the grants in
-/// force allow it.
+/// `path` to be opened with `options`, once the sandbox allows it. (No grant
+/// is in force here, see [`in_one_job`].)
 fn target(path: &Path, options: &OpenOptions) -> io::Result<Target> {
     let path = c_path(path)?;
     let (flags, mode) = (options.flags()?, options.mode);

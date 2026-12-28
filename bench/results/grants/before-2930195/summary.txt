@@ -1,0 +1,24 @@
+# bench/grants.sh, 2026-12-24T14:19Z, 6.18.44-fc-v5705, 4 CPUs, 1 rule(s)
+# rustc 1.100.0 (0ef1bc386 2026-11-09)
+# ns per operation (median of 0 runs of 20000), instructions per operation (callgrind, 2000 vs 4000, median of 3)
+mode                     ns         instr
+connect-addr             -          4913
+connect-addr-scoped      -          5006
+connect-addr-granted     -          5110
+connect-addr (feature off) -          4856
+connect-name             -          6619
+connect-name-scoped      -          6721
+connect-name-granted     -          6958
+connect-name (feature off) -          6552
+open                     -          1963
+open-scoped              -          2067
+open-granted             -          2351
+open (feature off)       -          1914
+metadata                 -          2194
+metadata-scoped          -          2298
+metadata-granted         -          2729
+metadata (feature off)   -          2152
+spawn                    -          898
+spawn-scoped             -          1003
+spawn-granted            -          1233
+spawn (feature off)      -          866

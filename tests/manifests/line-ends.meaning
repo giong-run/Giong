@@ -1,0 +1,5 @@
+1 connect host a.example port 1
+5 connect host a.example port 2
+6 connect host a.example port 3
+10 connect host a.example port 4
+11 connect host a.example port 5

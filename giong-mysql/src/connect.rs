@@ -2,12 +2,13 @@
 //! authentication.
 
 use std::io;
-use std::net::{Shutdown, SocketAddr};
+use std::net::Shutdown;
 use std::ops::{Deref, Range};
 use std::time::Duration;
 
 use crate::secret::{Wipe, Wiped};
-use giong::net::{Keepalive, TcpStream, UnixStream};
+use giong::companion::MadeUnder;
+use giong::net::{Keepalive, Reached, TcpStream, UnixStream};
 use giong::RecvBuf;
 use giong_tls::TlsStream;
 
@@ -457,21 +458,26 @@ pub(crate) struct Startup {
 
 /// Where a connection went, so that [`kill_query`] reaches the same server
 /// and makes sure of it before killing anything.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct Identity {
     /// The address the connection reached, for TCP; a name the
     /// configuration gives can resolve to another server next time.
-    pub peer: Option<SocketAddr>,
+    pub reached: Option<Reached>,
+    /// The capability grants it was opened under. Whoever may use the
+    /// connection may stop what it runs.
+    pub grants: MadeUnder,
     /// `@@server_uuid` on MySQL; host name, port and server id on MariaDB.
     pub server_id: String,
 }
 
 fn connect_error(config: &Config, message: impl std::fmt::Display, e: io::Error) -> Error {
-    Error::io(
-        ErrorKind::Connect,
-        format!("cannot connect to {}: {message}", config.target()),
-        e,
-    )
+    let target = config.target();
+    // A capability grant that refused it says what to do.
+    let message = match giong::grant::is_refusal(&e) {
+        true => format!("cannot connect to {target}"),
+        false => format!("cannot connect to {target}: {message}"),
+    };
+    Error::io(ErrorKind::Connect, message, e)
 }
 
 /// Turns off Nagle's algorithm (requests are written whole) and sets up
@@ -649,11 +655,15 @@ fn startup_error(config: &Config, payload: &[u8]) -> Error {
 
 /// Opens the socket, reads the server's greeting, and starts TLS when the
 /// configuration asks for it.
+///
+/// `again` is where an earlier connection with this configuration went, for
+/// one to the same server.
 async fn open(
     config: &Config,
+    again: Option<&Reached>,
     capabilities: u32,
-) -> Result<(Setup, protocol::Handshake, u32, Server, Option<SocketAddr>), Error> {
-    let (stream, tls, peer) = match &config.host {
+) -> Result<(Setup, protocol::Handshake, u32, Server, Option<Reached>), Error> {
+    let (stream, tls, reached) = match &config.host {
         Host::Unix(path) => {
             let stream = UnixStream::connect(path).await.map_err(|e| {
                 connect_error(
@@ -666,13 +676,14 @@ async fn open(
         }
         Host::Tcp(host) => {
             let tls = config.tls_connector()?;
-            let tcp = TcpStream::connect((host.as_str(), config.port))
-                .await
+            let connected = match again {
+                Some(there) => there.connect().await.map(|tcp| (tcp, again.cloned())),
+                None => TcpStream::reach(host, config.port).await,
+            };
+            let (tcp, reached) = connected
                 .map_err(|e| connect_error(config, "is the server running and reachable?", e))?;
             tune(&tcp).map_err(|e| connect_error(config, "cannot set socket options", e))?;
-            let peer = tcp.peer_addr().ok();
-            let name = config.tls_name.clone().unwrap_or_else(|| host.clone());
-            (Stream::Tcp(tcp), tls.map(|c| (c, name)), peer)
+            (Stream::Tcp(tcp), tls.map(|c| (c, host)), reached)
         }
     };
     let mut setup = Setup {
@@ -707,7 +718,7 @@ async fn open(
         caps |= cap::CONNECT_WITH_DB;
     }
     let Some((connector, host)) = tls else {
-        return Ok((setup, hello, caps, server, peer));
+        return Ok((setup, hello, caps, server, reached));
     };
     if hello.capabilities & cap::SSL == 0 {
         return Err(Error::new(
@@ -737,11 +748,11 @@ async fn open(
         unreachable!("TLS is only used over TCP")
     };
     let tls = connector
-        .connect(&host, tcp)
+        .connect(host, tcp)
         .await
         .map_err(|e| connect_error(config, format!("the TLS handshake with {host} failed"), e))?;
     setup.stream = Stream::Tls(Box::new(tls));
-    Ok((setup, hello, caps, server, peer))
+    Ok((setup, hello, caps, server, reached))
 }
 
 /// What to answer for an authentication plugin's first request.
@@ -949,10 +960,11 @@ async fn authenticate(
     }
 }
 
-/// Opens a connection, logs in and sets up the session.
-async fn startup(config: &Config) -> Result<Startup, Error> {
-    let (mut setup, hello, caps, server, peer) =
-        open(config, protocol::REQUIRED | protocol::WANTED).await?;
+/// Opens a connection (to where an earlier one went, given `again`), logs in
+/// and sets up the session.
+async fn startup(config: &Config, again: Option<&Reached>) -> Result<Startup, Error> {
+    let (mut setup, hello, caps, server, reached) =
+        open(config, again, protocol::REQUIRED | protocol::WANTED).await?;
     authenticate(config, &mut setup, &hello, caps, server).await?;
 
     // The session (the character set, UTC, the time limits and the
@@ -1007,7 +1019,8 @@ async fn startup(config: &Config) -> Result<Startup, Error> {
         status,
         session_sql: sql.into(),
         identity: Identity {
-            peer,
+            reached,
+            grants: MadeUnder::new(),
             server_id: fact(4),
         },
         rollback_on_timeout: fact(3) == "1",
@@ -1017,7 +1030,7 @@ async fn startup(config: &Config) -> Result<Startup, Error> {
 /// Opens a connection and logs in, within the connect timeout.
 pub(crate) async fn connect(config: &Config) -> Result<Startup, Error> {
     let limit = config.connect_timeout;
-    match giong::time::timeout(limit, startup(config)).await {
+    match giong::time::timeout(limit, startup(config, None)).await {
         Ok(result) => result,
         Err(_) => Err(Error::new(
             ErrorKind::Connect,
@@ -1036,18 +1049,11 @@ pub(crate) async fn connect(config: &Config) -> Result<Startup, Error> {
 /// Connection ids are unique only within one server. Behind DNS round
 /// robin or a load balancer, a new connection to the same name can reach
 /// another server, where `id` belongs to some other session: the new
-/// connection goes to the address the first one reached, and `KILL` is sent
-/// only if the server there is the same one.
+/// connection goes to the address the first one reached, under the same
+/// grants, and `KILL` is sent only if the server there is the same one.
 pub(crate) async fn kill_query(config: &Config, identity: &Identity, id: u32) -> Result<(), Error> {
     let attempt = async {
-        let mut config = config.clone();
-        if let (Some(peer), Host::Tcp(name)) = (identity.peer, &config.host) {
-            config.tls_name = Some(name.clone());
-            config.host = Host::Tcp(peer.ip().to_string());
-            config.port = peer.port();
-        }
-        let config = &config;
-        let startup = startup(config).await?;
+        let startup = startup(config, identity.reached.as_ref()).await?;
         if startup.identity.server_id != identity.server_id {
             return Err(Error::new(
                 ErrorKind::Connect,
@@ -1088,7 +1094,7 @@ pub(crate) async fn kill_query(config: &Config, identity: &Identity, id: u32) ->
         }
     };
     let limit = config.connect_timeout;
-    giong::time::timeout(limit, attempt)
+    giong::time::timeout(limit, identity.grants.run(attempt))
         .await
         .unwrap_or_else(|_| {
             Err(Error::new(

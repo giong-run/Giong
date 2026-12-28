@@ -1,0 +1,32 @@
+# The build without the feature, here (off) and at origin/main (main-off, e82f729), in turn: instructions per
+# operation as bench/grants.sh counts them (callgrind, 2000 vs 4000), rustc 1.100.0, 2026-12-25
+connect-addr off 4847
+connect-addr main-off 4832
+connect-addr off 4842
+connect-addr main-off 4840
+connect-addr off 4833
+connect-addr main-off 4843
+connect-name off 6507
+connect-name main-off 6537
+connect-name off 6510
+connect-name main-off 6543
+connect-name off 6505
+connect-name main-off 6534
+open off 1914
+open main-off 1913
+open off 1913
+open main-off 1913
+open off 1913
+open main-off 1914
+metadata off 2155
+metadata main-off 2155
+metadata off 2153
+metadata main-off 2158
+metadata off 2154
+metadata main-off 2157
+spawn off 867
+spawn main-off 866
+spawn off 865
+spawn main-off 865
+spawn off 865
+spawn main-off 866

@@ -641,7 +641,7 @@ impl Call {
         let head_ready = poll_fn(|cx| match shared.head.borrow_mut().take() {
             Some(head) => Poll::Ready(head),
             None => {
-                *shared.waiting.borrow_mut() = Some(cx.waker().clone());
+                *shared.waiting.borrow_mut() = Some(giong::companion::kept_waker(cx.waker()));
                 Poll::Pending
             }
         })
@@ -786,8 +786,11 @@ where
             }
             {
                 let mut flusher = shared.flusher.borrow_mut();
-                if !flusher.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
-                    *flusher = Some(cx.waker().clone());
+                if !flusher
+                    .as_ref()
+                    .is_some_and(|w| giong::companion::wakes_same(w, cx.waker()))
+                {
+                    *flusher = Some(giong::companion::kept_waker(cx.waker()));
                 }
             }
             loop {
@@ -833,7 +836,7 @@ where
                 let waiter = shared.space.borrow_mut().take();
                 match waiter {
                     Some(waiter) if handed => {
-                        if !waiter.will_wake(cx.waker()) {
+                        if !giong::companion::wakes_same(&waiter, cx.waker()) {
                             waiter.wake();
                         }
                     }
@@ -960,7 +963,7 @@ impl<M: MessageType> Sink<M> {
                 )));
             }
             if shared.pending.borrow().len() >= SEND_BUFFER {
-                *shared.space.borrow_mut() = Some(cx.waker().clone());
+                *shared.space.borrow_mut() = Some(giong::companion::kept_waker(cx.waker()));
                 return Poll::Pending;
             }
             Poll::Ready(Ok(()))

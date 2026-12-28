@@ -1128,7 +1128,7 @@ impl IpcListener {
                 }
                 if handshakes.len() >= MAX_HANDSHAKES {
                     let mut no_room = self.no_room.borrow_mut();
-                    if !no_room.iter().any(|w| w.will_wake(cx.waker())) {
+                    if !no_room.iter().any(|w| w.wakes_same(cx.waker())) {
                         no_room.push(KeptWaker::new(cx.waker()));
                     }
                     return Poll::Pending;

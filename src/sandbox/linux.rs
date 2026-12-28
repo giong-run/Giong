@@ -22,6 +22,7 @@
 use std::cell::Cell;
 use std::io;
 use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use crate::sys::uring::{op, sqe_flags};
@@ -290,7 +291,7 @@ fn line(layer: Layer, state: LayerState, detail: impl Into<String>) -> LayerRepo
 /// refuses is reported, not an error: the ring is enabled without it. Fails
 /// only when the ring cannot be enabled.
 pub(crate) fn restrict_ring(fd: RawFd, files: FileAccess) -> io::Result<Vec<LayerReport>> {
-    let came = came_restricted();
+    came_restricted();
     let supported = probe_ops(fd);
     let res = restrictions(files, RING_REGISTER_OPS, supported.as_ref());
     let mut lines = vec![match register(
@@ -311,7 +312,7 @@ pub(crate) fn restrict_ring(fd: RawFd, files: FileAccess) -> io::Result<Vec<Laye
         // A thread with per-task restrictions creates rings that already
         // have them: this sandbox's, or those of whoever restricted the
         // thread first, which may allow more.
-        Err(libc::EBUSY) if !came && super::thread_policy() == Some(files) => line(
+        Err(libc::EBUSY) if restricted_for(files) => line(
             Layer::RingRestrictions,
             LayerState::Applied,
             "the worker's ring was created restricted by its thread's per-task restrictions",
@@ -351,33 +352,72 @@ fn came_restricted() -> bool {
     *CAME.get_or_init(|| matches!(task_support(), TaskSupport::AlreadyRestricted))
 }
 
-/// The filters giong put on a thread's new rings, as bits of [`FILTERS`].
-const OPS: u8 = 1;
-const OPENS: u8 = 2;
+/// What giong put on a thread's new rings, as bits of [`GIVEN`]: these
+/// filters, ...
+const OPENS: u8 = 1;
 #[cfg(feature = "unstable-grants")]
-const CONNECTS: u8 = 4;
+const CONNECTS: u8 = 2;
+/// ... those on each operation that a sandbox does not allow, in two bits for
+/// the files that it does, ...
+const OPS: Bits = Bits(2);
+#[cfg(feature = "unstable-grants")]
+const FILTERS: u8 = 0b1111;
+/// ... and per-task restrictions, in two bits as well.
+const TASK: Bits = Bits(4);
 
 thread_local! {
-    /// The filters the calling thread is known to have, and with it every
-    /// ring it creates: from giong, or from the thread that started it. The
-    /// kernel cannot be asked, and would take, keep and run the same filter
-    /// any number of times. So it does where nobody tells: a thread that the
+    /// What the calling thread is known to have, and with it every ring it
+    /// creates: from giong, or from the thread that started it. The kernel
+    /// cannot be asked, and would take, keep and run the same filter any
+    /// number of times. So it does where nobody tells: a thread that the
     /// program starts itself, and a process that a sandboxed one starts or
     /// becomes by `execve`, may get their filters once more (some 0.3 MB of
     /// the kernel's memory for all of them, for as long as a process that
     /// comes after lives).
-    static FILTERS: Cell<u8> = const { Cell::new(0) };
+    static GIVEN: Cell<u8> = const { Cell::new(0) };
+}
+
+/// Two bits of [`GIVEN`], with a [`FileAccess`] or nothing in them.
+struct Bits(u32);
+
+impl Bits {
+    fn get(&self) -> Option<FileAccess> {
+        super::decode((GIVEN.get() >> self.0) & 3)
+    }
+
+    fn set(&self, files: FileAccess) {
+        let others = GIVEN.get() & !(3 << self.0);
+        GIVEN.set(others | (super::encode(files) << self.0));
+    }
+}
+
+/// Set once a thread has the restrictions of a sandbox that is not the
+/// process's: work under a grant had a runtime of its own with it.
+static OTHERS: AtomicBool = AtomicBool::new(false);
+
+/// Whether the per-task restrictions of the calling thread are those of a
+/// sandbox with `files`. A thread that the program started tells nothing:
+/// its restrictions are giong's for the process where no others are known.
+fn restricted_for(files: FileAccess) -> bool {
+    match TASK.get() {
+        Some(own) => own == files,
+        None => {
+            !came_restricted()
+                && !OTHERS.load(Ordering::Acquire)
+                && super::thread_policy() == Some(files)
+        }
+    }
 }
 
 /// What a thread the caller starts has from it, for [`note_given`].
 pub(crate) fn thread_filters() -> u8 {
-    FILTERS.get()
+    GIVEN.get()
 }
 
 /// Notes on a thread that giong started what [`thread_filters`] said on the
 /// one that started it.
 pub(crate) fn note_given(given: u8) {
-    FILTERS.set(given);
+    GIVEN.set(given);
 }
 
 /// Sets `no_new_privs` on the calling thread, which per-task restrictions
@@ -453,9 +493,9 @@ fn rings_blocked() -> bool {
 /// filters) to the calling thread. Returns the report lines for
 /// [`Layer::TaskRestrictions`] and [`Layer::OpenFilters`].
 pub(crate) fn apply_thread(files: FileAccess) -> Vec<LayerReport> {
-    let came = came_restricted();
+    came_restricted();
     #[cfg(feature = "unstable-grants")]
-    let had = FILTERS.get();
+    let had = GIVEN.get();
     let mut lines = Vec::with_capacity(3);
     // Whether new rings are restricted, so that filters can be added.
     let restricted;
@@ -496,7 +536,7 @@ pub(crate) fn apply_thread(files: FileAccess) -> Vec<LayerReport> {
         }
         TaskSupport::AlreadyRestricted => {
             restricted = true;
-            lines.push(if came {
+            lines.push(if !restricted_for(files) {
                 // Should it fail, the filters say why they do.
                 let _ = set_no_new_privs();
                 op_filters(-1, files, Layer::TaskRestrictions, "new rings")
@@ -555,7 +595,7 @@ pub(crate) fn apply_beside(files: FileAccess, other: FileAccess) -> Vec<LayerRep
         if restricted {
             let _ = set_no_new_privs();
         }
-        lines.extend(new_rings_connect_filter(restricted, FILTERS.get()));
+        lines.extend(new_rings_connect_filter(restricted, GIVEN.get()));
     }
     lines
 }
@@ -573,7 +613,7 @@ fn new_rings_connect_filter(restricted: bool, had: u8) -> Option<LayerReport> {
         }
         // Until 7.3 a process shares the filters of the thread that started
         // it for as long as it adds none itself, those that come later too.
-        Ok(_) if had != 0 && had & CONNECTS == 0 && kernel_version() < (7, 3, 0) => {
+        Ok(_) if had & FILTERS != 0 && had & CONNECTS == 0 && kernel_version() < (7, 3, 0) => {
             "rings created after start get no connect filter: an earlier runtime gave this \
              thread filters, and before Linux 7.3 one more would reach the processes it has \
              started since"
@@ -607,16 +647,22 @@ fn restrict_task(files: FileAccess) -> LayerReport {
         (&task as *const TaskRestriction).cast(),
         1,
     ) {
-        Ok(_) | Err(libc::EPERM) => line(
-            Layer::TaskRestrictions,
-            LayerState::Applied,
-            format!(
-                "every ring this thread or a thread it starts creates from now on runs only \
-                 the {} operations giong submits for FileAccess::{files:?} \
-                 (no_new_privs is set)",
-                sqe_ops(&res)
-            ),
-        ),
+        Ok(_) | Err(libc::EPERM) => {
+            TASK.set(files);
+            if super::thread_policy() != Some(files) {
+                OTHERS.store(true, Ordering::Release);
+            }
+            line(
+                Layer::TaskRestrictions,
+                LayerState::Applied,
+                format!(
+                    "every ring this thread or a thread it starts creates from now on runs only \
+                     the {} operations giong submits for FileAccess::{files:?} \
+                     (no_new_privs is set)",
+                    sqe_ops(&res)
+                ),
+            )
+        }
         Err(e) => line(
             Layer::TaskRestrictions,
             LayerState::Unavailable,
@@ -717,12 +763,12 @@ fn add_filter(
 /// Has the calling thread the filters `bit`? The ring it has just created
 /// then has them too.
 fn has_filters(bit: u8) -> bool {
-    FILTERS.get() & bit != 0
+    GIVEN.get() & bit != 0
 }
 
 fn note_filters(fd: RawFd, bit: u8) {
     if fd == -1 {
-        FILTERS.set(FILTERS.get() | bit);
+        GIVEN.set(GIVEN.get() | bit);
     }
 }
 
@@ -733,8 +779,7 @@ fn note_filters(fd: RawFd, bit: u8) {
 /// `layer`'s.
 fn op_filters(fd: RawFd, files: FileAccess, layer: Layer, place: &str) -> LayerReport {
     let allowed = allowed_ops(files);
-    // Those it has are for the files of this process's first runtime.
-    if !(has_filters(OPS) && super::thread_policy() == Some(files)) {
+    if OPS.get() != Some(files) {
         let refuse = [libc::sock_filter {
             code: BPF_RET_K,
             jt: 0,
@@ -763,7 +808,9 @@ fn op_filters(fd: RawFd, files: FileAccess, layer: Layer, place: &str) -> LayerR
                 }
             }
         }
-        note_filters(fd, OPS);
+        if fd == -1 {
+            OPS.set(files);
+        }
     }
     line(
         layer,
@@ -954,38 +1001,55 @@ fn address_words(ip: std::net::IpAddr, prefix: u8) -> Vec<(u32, u32)> {
 /// The connect filter: allows (1) a Unix socket, and an IPv4 or IPv6
 /// address inside one of `nets` on its port; refuses (0) everything else,
 /// other families included. An IPv4 range also allows its IPv4-mapped IPv6
-/// form. Every comparison is of whole masked words, so a field the kernel
-/// left zero fails closed.
+/// form, and those are in no IPv6 range. Nor are the other addresses that a
+/// range does not give (see `grant::net`): the rules for one address come
+/// first, then the refusal of these, then the ranges. Every comparison is of
+/// whole masked words, so a field the kernel left zero fails closed.
 #[cfg(feature = "unstable-grants")]
-fn connect_program(nets: &[(std::net::IpAddr, u8, Option<u16>)]) -> Vec<libc::sock_filter> {
+fn connect_program(nets: &[Net]) -> Vec<libc::sock_filter> {
+    use crate::grant::net::{full, CARRIERS, METADATA};
     use std::net::IpAddr;
     let insn = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
     // Per rule: the (mask, value) of each address word, and the port.
     type Rule = (Vec<(u32, u32)>, Option<u16>);
-    let mut v4: Vec<Rule> = Vec::new();
-    let mut v6: Vec<Rule> = Vec::new();
-    for &(net, prefix, port) in nets {
-        match net {
-            IpAddr::V4(a) => {
-                v4.push((address_words(net, prefix), port));
-                v6.push((
-                    address_words(IpAddr::V6(a.to_ipv6_mapped()), prefix + 96),
-                    port,
-                ));
+    // The rules of one kind: for IPv4, for the mapped forms of the same, and
+    // for IPv6.
+    #[derive(Default)]
+    struct Rules {
+        v4: Vec<Rule>,
+        mapped: Vec<Rule>,
+        v6: Vec<Rule>,
+    }
+    impl Rules {
+        fn add(&mut self, (net, prefix, port): Net) {
+            if let IpAddr::V4(a) = net {
+                self.v4.push((address_words(net, prefix), port));
+                let mapped = IpAddr::V6(a.to_ipv6_mapped());
+                self.mapped.push((address_words(mapped, prefix + 96), port));
+            } else {
+                self.v6.push((address_words(net, prefix), port));
             }
-            IpAddr::V6(a) => match a.to_ipv4_mapped() {
-                Some(m) if prefix >= 96 => {
-                    v4.push((address_words(IpAddr::V4(m), prefix - 96), port));
-                    v6.push((address_words(net, prefix), port));
-                }
-                _ => v6.push((address_words(net, prefix), port)),
-            },
         }
     }
+    let (mut one, mut never, mut ranges) = (Rules::default(), Rules::default(), Rules::default());
+    for &(net, prefix, port) in nets {
+        if prefix == full(net) {
+            one.add((net, prefix, port));
+        } else {
+            ranges.add((net, prefix, port));
+        }
+    }
+    for ip in METADATA {
+        never.add((ip, full(ip), None));
+    }
+    // All mapped forms are among these.
+    never
+        .v6
+        .extend(CARRIERS.map(|(net, prefix)| (address_words(net, prefix), None)));
     // One block per rule: each word loaded, masked and compared, the port
-    // the same way, then "allow". A mismatch jumps past the rest of the
+    // the same way, then the verdict. A mismatch jumps past the rest of the
     // block, to the next rule.
-    let block = |rule: &Rule| {
+    let block = |rule: &Rule, verdict: u32| {
         let (words, port) = rule;
         let mut checks: Vec<(u32, u32, u32)> = words
             .iter()
@@ -1010,11 +1074,23 @@ fn connect_program(nets: &[(std::net::IpAddr, u8, Option<u16>)]) -> Vec<libc::so
             out.push(insn(BPF_ALU_AND_K, 0, 0, mask));
             out.push(insn(BPF_JMP_JEQ_K, 0, rest, value));
         }
-        out.push(insn(BPF_RET_K, 0, 0, 1));
+        out.push(insn(BPF_RET_K, 0, 0, verdict));
         out
     };
-    let v4_code: Vec<_> = v4.iter().flat_map(block).collect();
-    let v6_code: Vec<_> = v6.iter().flat_map(block).collect();
+    let code = |kinds: &[(&[Rule], u32)]| -> Vec<_> {
+        let rules = kinds.iter();
+        let rules = rules.flat_map(|(rules, verdict)| rules.iter().map(|r| (r, *verdict)));
+        rules.flat_map(|(r, verdict)| block(r, verdict)).collect()
+    };
+    let v4_code = code(&[(&one.v4, 1), (&never.v4, 0), (&ranges.v4, 1)]);
+    let v6_code = code(&[
+        (&one.mapped, 1),
+        (&never.mapped, 0),
+        (&ranges.mapped, 1),
+        (&one.v6, 1),
+        (&never.v6, 0),
+        (&ranges.v6, 1),
+    ]);
     let mut p = vec![
         insn(BPF_LD_W_ABS, 0, 0, CONNECT_FAMILY),
         insn(BPF_JMP_JEQ_K, 0, 1, libc::AF_UNIX as u32),
@@ -1179,10 +1255,118 @@ mod tests {
         let p = connect_program(&[]);
         assert_eq!(run_bpf(&p, &connect_ctx("1.2.3.4:80".parse().unwrap())), 0);
         assert_eq!(run_bpf(&p, &connect_ctx("[::1]:80".parse().unwrap())), 0);
-        let any: [Net; 1] = [("0.0.0.0".parse().unwrap(), 0, None)];
+        let any: [Net; 1] = [("1.0.0.0".parse().unwrap(), 8, None)];
         let p = connect_program(&any);
         assert_eq!(run_bpf(&p, &connect_ctx("1.2.3.4:80".parse().unwrap())), 1);
         assert_eq!(run_bpf(&p, &connect_ctx("[::1]:80".parse().unwrap())), 0);
+    }
+
+    /// The kernel and giong's own check give the same answer to every address:
+    /// those at the edges of the rules, of what no range gives, and others.
+    #[test]
+    #[cfg(feature = "unstable-grants")]
+    fn the_connect_filter_agrees_with_the_grant() {
+        use std::net::{IpAddr, SocketAddr};
+        let targets = [
+            "10.0.0.0/8:80",
+            "10.0.0.0/8:443",
+            "10.1.0.0/16:*",
+            "8.0.0.0/7:80",
+            "100.64.0.0/10:*",
+            "168.0.0.0/8:80",
+            "100.100.100.200:80",
+            "168.63.129.16:443",
+            "192.0.0.192:80",
+            "127.0.0.1:80",
+            "169.254.169.254:80",
+            "10.1.2.3:443",
+            "[::1]:80",
+            "[::fffe:0:0/95]:*",
+            "[64:ff9a::/31]:80",
+            "[64:ff9b::a00:7]:80",
+            "[2000::/3]:80",
+            "[2002:a00:7::1]:443",
+            "[2606:4700::/32]:*",
+            "[fd00::/8]:*",
+            "[fd00:ec2::254]:80",
+            "[fd20:ce::/64]:443",
+            "[fe80::1]:80",
+        ];
+        let mut addrs: Vec<IpAddr> = crate::grant::net::METADATA.to_vec();
+        for ip in [
+            "0.0.0.0",
+            "1.2.3.4",
+            "8.8.8.8",
+            "10.0.0.0",
+            "10.1.2.3",
+            "10.255.255.255",
+            "100.64.0.1",
+            "100.100.100.201",
+            "127.0.0.1",
+            "168.63.129.17",
+            "169.254.169.254",
+            "255.255.255.255",
+        ] {
+            let v4: std::net::Ipv4Addr = ip.parse().unwrap();
+            let [a, b, c, d] = v4.octets();
+            addrs.push(v4.into());
+            addrs.push(v4.to_ipv6_mapped().into());
+            for form in [
+                "::",
+                "::fffe:",
+                "64:ff9b::",
+                "64:ff9b:1::",
+                "64:ff9b:1:2:3:4:",
+            ] {
+                let last = format!("{a:x}{b:02x}:{c:x}{d:02x}");
+                addrs.push(format!("{form}{last}").parse().unwrap());
+            }
+            addrs.push(
+                format!("2002:{a:x}{b:02x}:{c:x}{d:02x}::1")
+                    .parse()
+                    .unwrap(),
+            );
+        }
+        for ip in [
+            "64:ff9a::1",
+            "64:ff9a:ffff::",
+            "2001:db8::1",
+            "2003::1",
+            "2606:4700::1111",
+            "3fff::1",
+            "4000::1",
+            "fd00::1",
+            "fd20:ce::1",
+            "fdff::1",
+            "fe80::1",
+            "ff02::1",
+        ] {
+            addrs.push(ip.parse().unwrap());
+        }
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let (mut allowed, mut asked) = (0, 0);
+        for _ in 0..300 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            // Three to five rules, in any order.
+            let count = 3 + (seed >> 60) % 3;
+            let picked = (0..count).map(|i| targets[(seed >> (8 * i)) as usize % targets.len()]);
+            let grant = crate::grant::Grant::builder("t");
+            let grant = picked.fold(grant, |g, to| g.connect(to)).build().unwrap();
+            let p = connect_program(&grant.kernel_rules().connect_nets.unwrap());
+            for &ip in &addrs {
+                for port in [80, 443] {
+                    let addr = SocketAddr::new(ip, port);
+                    let own = u32::from(grant.gives(addr));
+                    let kernel = run_bpf(&p, &connect_ctx(addr));
+                    assert_eq!(kernel, own, "{addr} under\n{}", grant.rules());
+                    allowed += own;
+                    asked += 1;
+                }
+            }
+        }
+        assert!(allowed > 1_000 && asked > 50_000, "{allowed} of {asked}");
     }
 
     #[test]

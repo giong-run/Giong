@@ -454,7 +454,10 @@ impl Gateway {
                     let _forks = launch::forks();
                     giong_tls::sibling::LaunchHelper::start(&specs)
                 }
-                .map_err(|e| Error::new(ErrorKind::SealFailed, e.to_string()))?;
+                .map_err(|e| match giong::grant::is_refusal(&e) {
+                    true => Error::because(ErrorKind::SealFailed, "the start of an engine", e),
+                    false => Error::new(ErrorKind::SealFailed, e.to_string()),
+                })?;
                 for (i, l) in all.iter().enumerate() {
                     l.set_helper(helper.clone(), i);
                 }
@@ -506,8 +509,9 @@ impl Gateway {
             .registry
             .clone()
             .with_runtime(&giong::handle());
-        let listener = giong::net::TcpListener::bind(addr)
-            .map_err(|e| Error::new(ErrorKind::Config, format!("cannot listen on {addr}: {e}")))?;
+        let listener = giong::net::TcpListener::bind(addr).map_err(|e| {
+            Error::because(ErrorKind::Config, format!("cannot listen on {addr}"), e)
+        })?;
         if let Some(sealed) = &self.inner.seal {
             let mut sealed = sealed.0.lock().await;
             if sealed.is_none() {

@@ -65,6 +65,14 @@ async fn answer(req: Request) -> Response {
         let name = budget.as_ref().map_or("none", |b| b.name());
         return Response::new(200).body(format!("{} {name}", giong::worker_id()));
     }
+    #[cfg(feature = "unstable-grants")]
+    if req.path() == "/grant" {
+        // The innermost, where there is one: `live` has all others too.
+        let grant = giong::companion::active().then(giong::grant::live);
+        let grant = grant.and_then(|mut around| around.pop());
+        let label = grant.as_ref().map_or("none", |g| g.label());
+        return Response::new(200).body(format!("{} {label}", giong::worker_id()));
+    }
     Response::new(200).body(format!("pid {}", std::process::id()))
 }
 
@@ -111,6 +119,21 @@ fn child_generation() {
                     let serve = budget.enter(server.serve(listener, answer));
                     return tell_once_polled(serve, &serving).await;
                 }
+                #[cfg(feature = "unstable-grants")]
+                if std::env::var_os("GIONG_HANDOFF_TEST_GRANTS").is_some() {
+                    let grant = giong::grant::Grant::builder(grant_of(worker))
+                        .files(dir.canonicalize().unwrap(), giong::grant::Access::ReadWrite)
+                        .build()
+                        .unwrap();
+                    // From the directory this process runs in, which is `dir`.
+                    // Its connections stay in the task they are taken up in:
+                    // one that parked is served by its accept loop.
+                    let server = server
+                        .handoff_path("handoff.sock")
+                        .park_idle_after(Duration::from_secs(30));
+                    let serve = grant.scope(|| server.serve(listener, answer));
+                    return tell_once_polled(serve, &serving).await;
+                }
                 if tls {
                     let serve = server.serve_tls(listener, acceptor(&dir), answer);
                     tell_once_polled(serve, &serving).await;
@@ -125,6 +148,12 @@ fn child_generation() {
 /// The budget a worker of the new generation serves in.
 fn budget_of(worker: usize) -> String {
     format!("the budget of worker {worker}")
+}
+
+/// The label of the grant a worker of the new generation serves under.
+#[cfg(feature = "unstable-grants")]
+fn grant_of(worker: usize) -> String {
+    format!("the grant of worker {worker}")
 }
 
 /// Runs `serve`, and makes the file `serving` once it has been polled: this
@@ -196,7 +225,8 @@ fn start_child_for(s: &Setup, tls: bool, workers: usize, set: Option<(&str, &str
         .arg(std::env::current_exe().unwrap())
         .env("LISTEN_FDS", "1")
         .env("GIONG_HANDOFF_TEST_WORKERS", workers.to_string())
-        .env("GIONG_HANDOFF_TEST_DIR", &s.dir);
+        .env("GIONG_HANDOFF_TEST_DIR", &s.dir)
+        .current_dir(&s.dir);
     if tls {
         cmd.env("GIONG_HANDOFF_TEST_TLS", "1");
     }
@@ -818,6 +848,44 @@ fn a_connection_dealt_to_a_worker_is_served_in_its_budget() {
         let worker = worker.parse().unwrap();
         assert_eq!(budget, budget_of(worker), "on worker {worker}");
     }
+    new.stop();
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+/// Each worker of the new process serves under a capability grant of its own,
+/// and has a relative hand-over path, which a grant makes absolute: the
+/// connections are dealt round all the same, and each is served under the
+/// grant of the worker that has it, whichever received it.
+#[cfg(feature = "unstable-grants")]
+#[test]
+fn a_connection_dealt_to_a_worker_is_served_under_its_grant() {
+    const WORKERS: usize = 3;
+    let s = setup("grants");
+    let addr = s.listener.local_addr().unwrap();
+    let old = Generation(start_child(&s, false));
+    let mut clients: Vec<_> = (0..4 * WORKERS)
+        .map(|_| {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            c.write_all(GET).unwrap();
+            assert_eq!(pid_of(&read_response(&mut c).unwrap()), old.0.id());
+            c
+        })
+        .collect();
+    let set = Some(("GIONG_HANDOFF_TEST_GRANTS", "1"));
+    let new = Generation(start_child_for(&s, false, WORKERS, set));
+    old.stop();
+    let mut on = BTreeMap::<usize, usize>::new();
+    for c in &mut clients {
+        c.write_all(b"GET /grant HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            .unwrap();
+        let body = read_response(c).unwrap();
+        let (worker, grant) = body.split_once(' ').unwrap();
+        let worker = worker.parse().unwrap();
+        assert_eq!(grant, grant_of(worker), "on worker {worker}");
+        *on.entry(worker).or_default() += 1;
+    }
+    assert_eq!(on.len(), WORKERS, "connections on each worker: {on:?}");
     new.stop();
     let _ = std::fs::remove_dir_all(&s.dir);
 }

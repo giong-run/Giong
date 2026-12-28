@@ -1,0 +1,91 @@
+mode	operations	instructions
+connect-addr	2000	16484000
+connect-addr	4000	26377387
+connect-addr	2000	16483512
+connect-addr	4000	26380054
+connect-addr	2000	16480430
+connect-addr	4000	26381323
+connect-addr-granted	2000	17170169
+connect-addr-granted	4000	27763184
+connect-addr-granted	2000	17177739
+connect-addr-granted	4000	27766617
+connect-addr-granted	2000	17171935
+connect-addr-granted	4000	27764627
+connect-addr (feature off)	2000	15979335
+connect-addr (feature off)	4000	25657543
+connect-addr (feature off)	2000	15979755
+connect-addr (feature off)	4000	25658342
+connect-addr (feature off)	2000	15977650
+connect-addr (feature off)	4000	25659643
+connect-name	2000	19974522
+connect-name	4000	33379346
+connect-name	2000	19974207
+connect-name	4000	33380971
+connect-name	2000	19976750
+connect-name	4000	33379031
+connect-name-granted	2000	22134701
+connect-name-granted	4000	37701765
+connect-name-granted	2000	22136194
+connect-name-granted	4000	37686968
+connect-name-granted	2000	22134176
+connect-name-granted	4000	37690545
+connect-name (feature off)	2000	19305775
+connect-name (feature off)	4000	32330172
+connect-name (feature off)	2000	19313166
+connect-name (feature off)	4000	32330558
+connect-name (feature off)	2000	19308367
+connect-name (feature off)	4000	32321464
+open	2000	10612091
+open	4000	14655952
+open	2000	10612050
+open	4000	14654662
+open	2000	10613693
+open	4000	14654283
+open-granted	2000	11794040
+open-granted	4000	16942257
+open-granted	2000	11795330
+open-granted	4000	16940127
+open-granted	2000	11796380
+open-granted	4000	16940168
+open (feature off)	2000	10115015
+open (feature off)	4000	13933271
+open (feature off)	2000	10115885
+open (feature off)	4000	13933609
+open (feature off)	2000	10114659
+open (feature off)	4000	13932577
+metadata	2000	11158302
+metadata	4000	15744850
+metadata	2000	11156592
+metadata	4000	15742510
+metadata	2000	11156067
+metadata	4000	15744220
+metadata-granted	2000	16354714
+metadata-granted	4000	26061366
+metadata-granted	2000	16354393
+metadata-granted	4000	26062487
+metadata-granted	2000	16354352
+metadata-granted	4000	26060946
+metadata (feature off)	2000	10595799
+metadata (feature off)	4000	14894305
+metadata (feature off)	2000	10594298
+metadata (feature off)	4000	14892595
+metadata (feature off)	2000	10595757
+metadata (feature off)	4000	14892764
+spawn	2000	8453160
+spawn	4000	10334856
+spawn	2000	8453947
+spawn	4000	10335986
+spawn	2000	8452845
+spawn	4000	10335439
+spawn-granted	2000	9231472
+spawn-granted	4000	11894624
+spawn-granted	2000	9237477
+spawn-granted	4000	11892256
+spawn-granted	2000	9235684
+spawn-granted	4000	11892593
+spawn (feature off)	2000	8033681
+spawn (feature off)	4000	9768048
+spawn (feature off)	2000	8035333
+spawn (feature off)	4000	9766631
+spawn (feature off)	2000	8033827
+spawn (feature off)	4000	9765960

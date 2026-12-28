@@ -332,7 +332,7 @@ pub(crate) async unsafe fn send(
             let e = q.entries.get_mut(key).expect("queued datagram");
             let sent = match &mut e.state {
                 State::Queued(waker) => {
-                    if !waker.will_wake(cx.waker()) {
+                    if !waker.wakes_same(cx.waker()) {
                         let old = mem::replace(waker, KeptWaker::new(cx.waker()));
                         // After the borrow, as in `Guard`.
                         drop(q);

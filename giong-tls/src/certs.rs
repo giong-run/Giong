@@ -226,7 +226,10 @@ fn certified(cert_chain: &[u8], private_key: &[u8]) -> io::Result<Arc<CertifiedK
 
 fn certified_isolated(cert_chain: &[u8], key_file: &Path) -> io::Result<Arc<CertifiedKey>> {
     let certs: Vec<CertificateDer<'static>> = pem_certs(cert_chain)?;
-    let key = CertifiedKey::new(certs, crate::key_process::spawn(key_file)?);
+    // The key process reads the file, outside the capability grants in
+    // force here: under one it gets the file open, and reads no other.
+    let open = giong::companion::granted_file(key_file)?;
+    let key = CertifiedKey::new(certs, crate::key_process::spawn(key_file, open)?);
     match key.keys_match() {
         Ok(()) | Err(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::Unknown)) => {
             Ok(Arc::new(key))

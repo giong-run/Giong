@@ -169,10 +169,11 @@ impl Error {
     }
 
     /// The giong error code, the one shown in front of the message: one for
-    /// each [`ErrorKind`]. For the server's own code, see
+    /// each [`ErrorKind`], and [`Code::GrantDenied`] for a connection that a
+    /// capability grant refused. For the server's own code, see
     /// [`server_code`](Self::server_code).
     pub fn giong_code(&self) -> Code {
-        self.0.kind.giong_code()
+        giong::companion::refusal_code(self).unwrap_or_else(|| self.0.kind.giong_code())
     }
 
     /// The error the server sent, for [`ErrorKind::Server`] (and for
@@ -201,6 +202,9 @@ impl Error {
     /// before a [`Closed`](ErrorKind::Closed) or
     /// [`Timeout`](ErrorKind::Timeout) error: retrying it may run it twice.
     pub fn is_transient(&self) -> bool {
+        if giong::grant::is_refusal(self) {
+            return false;
+        }
         match self.0.kind {
             ErrorKind::Connect
             | ErrorKind::Closed
@@ -227,7 +231,7 @@ impl Error {
             parts.push(inner.message.clone());
         }
         if let Some(source) = &inner.source {
-            parts.push(source.to_string());
+            parts.push(giong::companion::cause(self.giong_code(), source));
         }
         parts.join(": ")
     }
