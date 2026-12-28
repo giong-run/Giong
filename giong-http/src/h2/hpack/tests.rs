@@ -525,7 +525,9 @@ fn a_field_costs_the_same_on_a_connection_that_is_old() {
     let mut encoder = Encoder::new();
     let mut decoder = Decoder::new(TABLE_SIZE);
     let mut most = 0;
-    for response in 0..1000 {
+    // Enough of them to fill the table: Miri takes long for each.
+    let responses = if cfg!(miri) { 130 } else { 1000 };
+    for response in 0..responses {
         let second = response / 2;
         let date = format!("Tue, 01 Dec 2026 {second:06} GMT");
         let etag = format!("\"{:x}\"", second / 3 * 7919);
@@ -546,8 +548,11 @@ fn a_field_costs_the_same_on_a_connection_that_is_old() {
         most = most.max(LOOKED_AT.get());
         let want = fields.map(|(name, value, _)| (name.to_string(), value.to_string()));
         assert_eq!(decode_all(&mut decoder, &block).unwrap(), want);
-        encoder.check();
+        if !cfg!(miri) || response % 32 == 0 {
+            encoder.check();
+        }
     }
+    encoder.check();
     assert!(encoder.table.entries.len() > 50, "the table is full");
     // Five fields: each has up to eight entries of a small table to look at,
     // and in a large one those few that share its hash.
@@ -566,7 +571,9 @@ fn the_encoder_finds_what_a_look_at_each_entry_finds() {
         (state % below as u64) as usize
     };
     let (mut found, mut large) = (0, 0);
-    for _ in 0..100 {
+    // Each step looks at every entry, which takes long under Miri.
+    let (tables, steps) = if cfg!(miri) { (2, 60) } else { (100, 400) };
+    for _ in 0..tables {
         let mut encoder = Encoder::new();
         let mut decoder = Decoder::new(TABLE_SIZE);
         // Few values that come again, or many; short ones, or up to 90 bytes.
@@ -588,7 +595,7 @@ fn the_encoder_finds_what_a_look_at_each_entry_finds() {
             found += usize::from(whole.is_some());
             (name.to_vec(), value.to_vec(), random(400))
         };
-        for _ in 0..400 {
+        for _ in 0..steps {
             let (name, value, what) = field(&encoder);
             match what {
                 0 => encoder.set_limit([0, 90, 400, 2000][value.len() % 4]),
@@ -612,15 +619,18 @@ fn the_encoder_finds_what_a_look_at_each_entry_finds() {
         }
         encoder.check();
     }
-    assert!(found > 1000 && large > 10_000, "{found} {large}");
+    if !cfg!(miri) {
+        assert!(found > 1000 && large > 10_000, "{found} {large}");
+    }
 }
 
 /// Values that differ in a few digits, as those of a counter or a clock do,
 /// do not share a hash, wherever the digits are.
 #[test]
 fn values_that_differ_in_a_few_digits_have_different_hashes() {
-    for length in 3..=80 {
-        for at in 0..=length - 3 {
+    let step = if cfg!(miri) { 25 } else { 1 };
+    for length in (3..=80).step_by(step) {
+        for at in (0..=length - 3).step_by(step) {
             // Between the first 64 bytes and the last eight nothing is read.
             if at + 3 > 64 && at < length - 8 {
                 continue;
