@@ -150,6 +150,8 @@ enum Item {
     Step {
         start: Start,
         record: Record,
+        /// Whose the workflow must be if the record takes a message.
+        owner: i64,
     },
     Finish {
         start: Start,
@@ -849,7 +851,7 @@ impl Backend for Writer {
     fn refused(item: &Item) -> Error {
         match item {
             Item::Start { start, .. } => Error::already_started(&start.key),
-            Item::Step { start, record } | Item::Finish { start, record, .. } => {
+            Item::Step { start, record, .. } | Item::Finish { start, record, .. } => {
                 Error::conflict(&start.key, record.seq)
             }
         }
@@ -928,7 +930,7 @@ impl Item {
     fn place(&self) -> Target<'_> {
         match self {
             Item::Start { start, .. } => Target::Workflow(&start.key),
-            Item::Step { start, record } | Item::Finish { start, record, .. } => {
+            Item::Step { start, record, .. } | Item::Finish { start, record, .. } => {
                 Target::Record(start.run, record.seq)
             }
         }
@@ -987,9 +989,10 @@ impl Queries for Client {
 }
 
 const STARTS: usize = 1;
+/// Records that take no message.
 const RECORDS: usize = 2;
 const FINISHES: usize = 4;
-/// Messages that some of the records received.
+/// Records with the message that each takes.
 const TAKES: usize = 8;
 /// Beside the parts of a statement: it fails (23505) if a record's place is
 /// taken,
@@ -1000,7 +1003,7 @@ const SOME_ARE_THERE: usize = 16;
 impl Tables {
     /// The statement that writes the `parts` of a batch (a sum of [`STARTS`],
     /// [`RECORDS`], [`FINISHES`] and [`TAKES`]) and returns the part, run and
-    /// place of each row it wrote; of the records only if the sum has
+    /// place of each row it wrote; of the [`RECORDS`] only if the sum has
     /// [`SOME_ARE_THERE`], since otherwise it writes them all or fails. Made
     /// once each, so that the prepared statements are reused.
     fn write(&self, parts: usize) -> &str {
@@ -1055,7 +1058,7 @@ impl Tables {
                 );
                 if some_are_there {
                     select.push(format!("SELECT {RECORDS} AS part, run, seq FROM r"));
-                } else if parts & (STARTS | FINISHES) == 0 {
+                } else if parts & (STARTS | FINISHES | TAKES) == 0 {
                     // Nothing else has rows to return.
                     alone = Some(insert.clone());
                 }
@@ -1096,23 +1099,42 @@ impl Tables {
                 // A message goes with the record that has it: another execution
                 // may have recorded something else at that place, and the
                 // message is still to be received then.
-                let recorded = match some_are_there {
-                    true => "WHERE EXISTS (SELECT 1 FROM r WHERE r.run = v.run AND r.seq = v.seq)",
-                    false => "",
+                //
+                // And it goes to the worker that has the workflow: one that
+                // was replaced and does not know yet would take what its
+                // successor waits for, which would wait on. The lock makes a
+                // worker that takes the workflow over wait for this one's
+                // records before it reads them.
+                //
+                // As one condition, `run` and `owner` fit no index, nor do
+                // `run` and `once`, and that of `key` and that of `id` are
+                // left: the one of the messages with a `once` has all that
+                // the workflow got.
+                let (keys, runs, seqs) =
+                    (unseen(p(), "text"), unseen(p(), "uuid"), unseen(p(), "int"));
+                let (names, data) = (unseen(p(), "text"), unseen(p(), "bytea"));
+                let (owners, ids) = (unseen(p(), "bigint"), unseen(p(), "bigint"));
+                let (there, recorded) = match some_are_there {
+                    true => (
+                        "ON CONFLICT DO NOTHING",
+                        "WHERE EXISTS (SELECT 1 FROM k WHERE k.run = l.run AND k.seq = l.seq)",
+                    ),
+                    false => ("", ""),
                 };
-                // As one condition, `run` and `once` fit no index, and that of
-                // `id` is left: the one of the messages with a `once` has all
-                // that the workflow got.
-                let (runs, seqs, ids) = (
-                    unseen(p(), "uuid"),
-                    unseen(p(), "int"),
-                    unseen(p(), "bigint"),
-                );
                 with.push(format!(
-                    "v AS MATERIALIZED (
-                         SELECT v.run, v.id
-                         FROM unnest({runs}, {seqs}, {ids}) AS v (run, seq, id)
-                         {recorded}
+                    "l AS MATERIALIZED (
+                         SELECT v.*
+                         FROM unnest({keys}, {runs}, {seqs}, {names}, {data}, {owners}, {ids})
+                              AS v (key, run, seq, name, data, owner, id),
+                         LATERAL (
+                             SELECT 1 FROM {workflows} w WHERE w.key = v.key
+                             AND (w.run = v.run AND w.owner = v.owner) IS TRUE FOR SHARE
+                         ) w
+                     ), k AS (
+                         INSERT INTO {steps} (run, seq, name, data)
+                         SELECT run, seq, name, data FROM l {there} RETURNING run, seq
+                     ), v AS MATERIALIZED (
+                         SELECT l.run, l.id FROM l {recorded}
                      ), d AS (
                          DELETE FROM {inbox} WHERE ctid = ANY(ARRAY(SELECT (
                              SELECT b.ctid FROM {inbox} b
@@ -1125,6 +1147,7 @@ impl Tables {
                          ) FROM v))
                      )"
                 ));
+                select.push(format!("SELECT {TAKES} AS part, run, seq FROM k"));
             }
             let main = alone.unwrap_or_else(|| select.join(" UNION ALL "));
             if with.is_empty() {
@@ -1155,13 +1178,19 @@ impl Tables {
                 format!("INSERT INTO {steps} (run, seq, name, data) VALUES ($1, $2, $3, $4)")
             }
             TAKES => format!(
-                "WITH d AS (
+                "WITH w AS MATERIALIZED (
+                     SELECT 1 FROM {workflows}
+                     WHERE key = $6 AND (run = $1 AND owner = $7) IS TRUE FOR SHARE
+                 ), d AS (
                      DELETE FROM {inbox} WHERE id = $5 AND run = $1 AND once IS NULL
+                     AND EXISTS (SELECT 1 FROM w)
                  ), o AS (
                      UPDATE {inbox} SET consumed = true
                      WHERE id = $5 AND (run = $1 AND once IS NOT NULL) IS TRUE
+                     AND EXISTS (SELECT 1 FROM w)
                  )
-                 INSERT INTO {steps} (run, seq, name, data) VALUES ($1, $2, $3, $4)"
+                 INSERT INTO {steps} (run, seq, name, data)
+                 SELECT $1, $2::int, $3::text, $4::bytea FROM w"
             ),
             // What `write` asks for, of one key: any index finds one row.
             _ => format!(
@@ -1247,7 +1276,11 @@ async fn write_one(
             let params: [&dyn ToSql; 5] = [&key, &run, &owner, &input, outcome];
             on.count(tables.write_one(STARTS), &params).await?
         }
-        Item::Step { start, record } => {
+        Item::Step {
+            start,
+            record,
+            owner,
+        } => {
             let (run, seq, name) = (RunId(start.run), record.seq as i32, &*record.name);
             match record.takes.map(|id| id as i64) {
                 None => {
@@ -1255,7 +1288,8 @@ async fn write_one(
                     on.count(tables.write_one(RECORDS), &params).await?
                 }
                 Some(id) => {
-                    let params: [&dyn ToSql; 5] = [&run, &seq, &name, &record.data, &id];
+                    let (key, data) = (&*start.key, &record.data);
+                    let params: [&dyn ToSql; 7] = [&run, &seq, &name, data, &id, &key, owner];
                     on.count(tables.write_one(TAKES), &params).await?
                 }
             }
@@ -1295,7 +1329,9 @@ async fn write(
     let (mut names, mut values) = (Vec::with_capacity(most), Vec::with_capacity(most));
     let (mut done_keys, mut done_runs, mut done_seqs) = (vec![], vec![], vec![]);
     let (mut done_by, mut outcomes) = (vec![], vec![]);
-    let (mut take_runs, mut take_seqs, mut taken) = (vec![], vec![], vec![]);
+    let (mut take_keys, mut take_runs, mut take_seqs) = (vec![], vec![], vec![]);
+    let (mut take_names, mut take_values) = (vec![], vec![]);
+    let (mut take_by, mut taken) = (vec![], vec![]);
     for &i in chunk {
         match &batch[i] {
             Item::Start {
@@ -1309,17 +1345,27 @@ async fn write(
                 inputs.push(Bytes(&start.input));
                 ended.push(outcome.as_deref().map(Bytes));
             }
-            Item::Step { start, record } => {
-                step_runs.push(RunId(start.run));
-                seqs.push(record.seq as i32);
-                names.push(&*record.name);
-                values.push(Bytes(&record.data));
-                if let Some(id) = record.takes {
+            Item::Step {
+                start,
+                record,
+                owner,
+            } => match record.takes {
+                None => {
+                    step_runs.push(RunId(start.run));
+                    seqs.push(record.seq as i32);
+                    names.push(&*record.name);
+                    values.push(Bytes(&record.data));
+                }
+                Some(id) => {
+                    take_keys.push(&*start.key);
                     take_runs.push(RunId(start.run));
                     take_seqs.push(record.seq as i32);
+                    take_names.push(&*record.name);
+                    take_values.push(Bytes(&record.data));
+                    take_by.push(*owner);
                     taken.push(id as i64);
                 }
-            }
+            },
             Item::Finish {
                 start,
                 record,
@@ -1334,7 +1380,7 @@ async fn write(
         }
     }
     let mut parts = records;
-    let mut params: Vec<&dyn ToSql> = Vec::with_capacity(16);
+    let mut params: Vec<&dyn ToSql> = Vec::with_capacity(24);
     if !keys.is_empty() {
         parts |= STARTS;
         params.extend([&keys as &dyn ToSql, &runs, &owners, &inputs, &ended]);
@@ -1350,7 +1396,9 @@ async fn write(
     }
     if !taken.is_empty() {
         parts |= TAKES;
-        params.extend([&take_runs as &dyn ToSql, &take_seqs, &taken]);
+        params.extend([&take_keys as &dyn ToSql, &take_runs, &take_seqs]);
+        params.extend([&take_names as &dyn ToSql, &take_values]);
+        params.extend([&take_by as &dyn ToSql, &taken]);
     }
     let rows = on.rows(tables.write(parts), &params).await?;
     let not_told = match records {
@@ -1374,11 +1422,14 @@ async fn write(
     for &i in chunk {
         written[i] = there.contains(&match &batch[i] {
             Item::Start { start, .. } => (STARTS, start.run, 0),
+            Item::Step { start, record, .. } if record.takes.is_some() => {
+                (TAKES, start.run, record.seq)
+            }
             Item::Step { .. } if records == RECORDS_ARE_NEW => {
                 written[i] = true;
                 continue;
             }
-            Item::Step { start, record } => (RECORDS, start.run, record.seq),
+            Item::Step { start, record, .. } => (RECORDS, start.run, record.seq),
             Item::Finish { start, record, .. } => (FINISHES, start.run, record.seq),
         });
     }
@@ -1877,7 +1928,11 @@ impl Store for PgJournal {
                 record,
                 owner,
             },
-            _ => Item::Step { start, record },
+            _ => Item::Step {
+                start,
+                record,
+                owner,
+            },
         };
         self.gc.append(item)
     }

@@ -216,7 +216,9 @@ pub trait Store: 'static {
     fn start(&self, start: Start) -> impl Future<Output = Result<(), Error>>;
 
     /// Records a step or the finish of a started workflow. Fails with
-    /// `GIONG-E0706` if the journal holds a record at that place.
+    /// `GIONG-E0706` if the journal holds a record at that place; and if the
+    /// record is the finish or takes a message, and the workflow is not this
+    /// worker's any more.
     fn append(&self, start: &Start, record: Record) -> impl Future<Output = Result<(), Error>>;
 
     /// Records the start and the finish of a workflow that recorded nothing

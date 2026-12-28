@@ -390,6 +390,66 @@ fn a_worker_that_lost_its_lease_leaves_its_workflows_to_the_other() {
     });
 }
 
+/// A message is received by the worker that has the workflow. One that lost
+/// it and does not know yet may hear of the message first: if it took it, the
+/// one that waits for it now would wait until its time is over.
+#[test]
+fn a_worker_that_lost_a_workflow_takes_none_of_its_messages() {
+    giong::block_on(async {
+        let memory = MemoryJournal::new();
+        let open = async |journal: Faulty| {
+            Durable::builder(journal)
+                .workflow("w", async |run: &mut Run<Faulty>, _: ()| {
+                    let got: Option<u32> = run.recv("t", Duration::from_secs(3600)).await?;
+                    Ok(got)
+                })
+                .lease(300 * MS)
+                .poll(5 * MS)
+                .open()
+                .await
+                .unwrap()
+        };
+        let down = Rc::new(Cell::new(false));
+        let is_down = down.clone();
+        let taken = Rc::new(Cell::new(0));
+        let takes = taken.clone();
+        let first = open(faulty(&memory, move |call| match call {
+            "renew" if is_down.get() => Fate::Fails,
+            "append" => {
+                takes.set(takes.get() + 1);
+                Fate::Works
+            }
+            _ => Fate::Works,
+        }))
+        .await;
+        first.start("w", 1, &()).await.unwrap();
+        answers::until("it waits", async || taken.get() == 1).await;
+
+        let journal = faulty(&memory, |_| Fate::Works);
+        let held = journal.held.clone();
+        let second = open(journal).await;
+        down.set(true);
+        answers::until("the other has it", async || second.running() == 1).await;
+        // The one that has it now looks only after the first did.
+        let look = answers::hold(&held, "before receive");
+        let message = Message {
+            to: "w/1".into(),
+            topic: "t".into(),
+            key: None,
+            data: encoded(&7u32).unwrap(),
+        };
+        assert!(memory.send(message).await.unwrap());
+        answers::until("the first tries", async || taken.get() == 2).await;
+        look();
+        let call = second.call::<_, Option<u32>>("w", 1, &());
+        let got = giong::time::timeout(5000 * MS, call).await;
+        let got = got.expect("it waits for a message that is gone");
+        assert_eq!(got.unwrap(), Some(7));
+        down.set(false);
+        answers::until("the first lets go", async || first.running() == 0).await;
+    });
+}
+
 /// A workflow that is asked for while it is being claimed runs once: what
 /// the claim (or the question) read of it before it ran is not where it
 /// stands when the answer comes.
@@ -1007,7 +1067,8 @@ async fn one_random_history(seed: u64) {
                     // To its neighbour, which waits for it.
                     run.send("w", n - 1, "sum", &v).await?;
                 } else if n + 1 < WORKFLOWS {
-                    let got: Option<u64> = run.recv("sum", Duration::from_secs(20)).await?;
+                    // Longer than the limit: a lost message is a hang.
+                    let got: Option<u64> = run.recv("sum", Duration::from_secs(3600)).await?;
                     assert!(got.is_some(), "the neighbour's message is lost");
                     let again: Option<u64> = run.recv("sum", MS).await?;
                     assert_eq!(again, None, "received twice");

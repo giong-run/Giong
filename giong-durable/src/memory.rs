@@ -229,8 +229,10 @@ impl Store for MemoryJournal {
             _ => return Err(Error::conflict(key, record.seq)),
         };
         let finish = record.kind == Kind::Finish;
-        // A worker that was replaced does not end the workflow.
-        let refused = finish && (w.finished.is_some() || w.owner != self.owner());
+        // A worker that was replaced does not end the workflow, nor does it
+        // take a message that its successor waits for.
+        let mine = w.finished.is_none() && w.owner == self.owner();
+        let refused = !mine && (finish || record.takes.is_some());
         if refused || w.records.iter().any(|r| r.seq == record.seq) {
             return Err(Error::conflict(key, record.seq));
         }

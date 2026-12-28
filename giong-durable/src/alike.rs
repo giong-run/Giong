@@ -648,6 +648,161 @@ fn memory_takes_a_message_with_its_record_only() {
         j.register(HOUR).await.unwrap();
         takes_with_its_record_only(&j).await;
         finishes_at_a_free_place_only(&j).await;
+        let next = j.clone();
+        next.register(HOUR).await.unwrap();
+        takes_what_was_sent_to_its_own(&j, &next).await;
+    });
+}
+
+/// A worker takes the messages of the workflows that it has. Another may
+/// have taken one of them over without its knowledge: that one waits for the
+/// message, and would not hear that it was received.
+async fn takes_what_was_sent_to_its_own<J: Store>(was: &J, is: &J) {
+    let start = |run: u128| Start {
+        key: format!("a/m{run}").into(),
+        run: 100 + run,
+        input: Rc::default(),
+    };
+    let record = |seq, takes| Record {
+        seq,
+        kind: Kind::Step,
+        name: "s".into(),
+        data: vec![0],
+        takes,
+    };
+    let ids = async |run| {
+        let first = is.receive(&start(run).key, "t").await.unwrap();
+        first.map(|(id, _)| id)
+    };
+    // Three that it loses, and one of its successor's.
+    for run in 0..4 {
+        let by = if run == 3 { is } else { was };
+        by.start(start(run)).await.unwrap();
+        let message = Message {
+            to: start(run).key,
+            topic: "t".into(),
+            key: (run == 1).then(|| "k".into()),
+            data: vec![0],
+        };
+        assert!(is.send(message).await.unwrap());
+    }
+    was.release().await.unwrap();
+    assert_eq!(claim(is).await.len(), 3);
+
+    // Alone, and among others: what takes nothing may be written still.
+    let code = |r: Result<(), Error>| r.map_err(|e| e.code());
+    let refused = Err(crate::Code::DurableConflict);
+    let (one, two, three) = (start(0), start(1), start(2));
+    let alone = was.append(&one, record(1, ids(0).await)).await;
+    assert_eq!(code(alone), refused);
+    let alone = was.append(&two, record(1, ids(1).await)).await;
+    assert_eq!(code(alone), refused);
+    let all = vec![
+        was.append(&one, record(1, ids(0).await)),
+        was.append(&two, record(1, ids(1).await)),
+        was.append(&two, record(7, None)),
+    ];
+    let all: Vec<_> = together(all).await.into_iter().map(code).collect();
+    assert_eq!(all, [refused, refused, Ok(())]);
+    let alone = was.append(&start(3), record(1, ids(3).await)).await;
+    assert_eq!(code(alone), refused);
+
+    // They are there for the one that waits.
+    let (one_id, two_id) = (ids(0).await, ids(1).await);
+    assert!(one_id.is_some() && two_id.is_some());
+    is.append(&one, record(1, one_id)).await.unwrap();
+    let all = vec![
+        is.append(&two, record(1, two_id)),
+        is.append(&three, record(1, ids(2).await)),
+        is.append(&one, record(2, None)),
+    ];
+    assert!(together(all).await.iter().all(Result::is_ok));
+    for run in 0..3 {
+        assert_eq!(ids(run).await, None, "{run}");
+    }
+}
+
+/// The same of PostgreSQL, also when the workflow is taken over in the very
+/// moment, and whatever the isolation of its transactions is.
+#[cfg(all(unix, feature = "postgres"))]
+#[test]
+fn postgres_gives_a_message_to_the_worker_that_has_the_workflow() {
+    use crate::postgres::PgJournal;
+    use giong_postgres::{Config, Pool};
+    let name = format!("alike_{}_messages", std::process::id());
+    let (Some(admin), Some(url)) = (pg::url("postgres"), pg::url(&name)) else {
+        return;
+    };
+    let run = async |isolation: &str| {
+        let pool = |url: &str| Pool::new(Config::from_url(url).unwrap(), 4);
+        for sql in [
+            format!("DROP DATABASE IF EXISTS {name}"),
+            format!("CREATE DATABASE {name}"),
+            format!("ALTER DATABASE {name} SET default_transaction_isolation = '{isolation}'"),
+        ] {
+            pool(&admin).batch_execute(&sql).await.unwrap();
+        }
+        let pool = pool(&url);
+        PgJournal::migrate(&pool).await.unwrap();
+        let (was, is) = (PgJournal::new(pool.clone()), PgJournal::new(pool.clone()));
+        was.register(HOUR).await.unwrap();
+        is.register(HOUR).await.unwrap();
+        takes_what_was_sent_to_its_own(&was, &is).await;
+
+        // The record comes while another transaction gives the workflow away:
+        // it waits for that one, and is refused.
+        was.register(HOUR).await.unwrap();
+        let was = Rc::new(was);
+        let mut other = pool.get().await.unwrap();
+        for among in [false, true] {
+            let start = move |n: u128| Start {
+                key: format!("a/{among}{n}").into(),
+                run: 200 + n + u128::from(among) * 10,
+                input: Rc::default(),
+            };
+            let mut writes = Vec::new();
+            for n in 0..1 + u128::from(among) {
+                was.start(start(n)).await.unwrap();
+                let message = Message {
+                    to: start(n).key,
+                    topic: "t".into(),
+                    key: None,
+                    data: vec![0],
+                };
+                assert!(was.send(message).await.unwrap());
+                let (id, _) = was.receive(&start(n).key, "t").await.unwrap().unwrap();
+                let record = Record {
+                    seq: 1,
+                    kind: Kind::Step,
+                    name: "s".into(),
+                    data: vec![0],
+                    takes: Some(id),
+                };
+                let was = was.clone();
+                writes.push(async move { was.append(&start(n), record).await });
+            }
+            let tx = other.transaction().await.unwrap();
+            let gives = "UPDATE giong_durable_workflows SET owner = 1000 WHERE key = $1";
+            assert_eq!(tx.execute(gives, &[&&*start(0).key]).await.unwrap(), 1);
+            let writes = giong::spawn(together(writes));
+            let waits = "SELECT 1 FROM pg_stat_activity
+                         WHERE datname = current_database() AND wait_event_type = 'Lock'";
+            while pool.query(waits, &[]).await.unwrap().is_empty() && !writes.is_finished() {
+                giong::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(!writes.is_finished(), "{isolation}: it does not wait");
+            tx.commit().await.unwrap();
+            let written = writes.await.unwrap();
+            let written: Vec<bool> = written.iter().map(Result::is_ok).collect();
+            assert_eq!(written, &[false, true][..written.len()], "{isolation}");
+            let left = was.receive(&start(0).key, "t").await.unwrap();
+            assert!(left.is_some(), "{isolation}: it took what is another's");
+        }
+    };
+    giong::block_on(async {
+        for isolation in ["read committed", "repeatable read", "serializable"] {
+            run(isolation).await;
+        }
     });
 }
 
