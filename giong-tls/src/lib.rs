@@ -639,6 +639,24 @@ fn wants_fast_curve(hello: &[u8]) -> bool {
     pq::wants_fast_curve(&message[..len.min(message.len())])
 }
 
+/// `true` while [`which_config`] may not have seen enough: the client's first
+/// record is not whole. A receive ends anywhere in it, at the end of a segment
+/// or of a receive buffer.
+///
+/// `false` for a client that spreads its ClientHello over several records on
+/// purpose: that takes one look a receive, however many there are, and any of
+/// the configurations suits it.
+fn hello_goes_on(received: &[u8]) -> bool {
+    match received {
+        [22, _, _, a, b, record @ ..] => {
+            // client_hello(1), and no longer than a record may be.
+            let len = usize::from(u16::from_be_bytes([*a, *b]));
+            record.len() < len && len <= 1 << 14 && *record.first().unwrap_or(&1) == 1
+        }
+        short => short.len() < 5 && short.first() == Some(&22),
+    }
+}
+
 /// The configurations of a [`TlsAcceptor`] built from `certificates`, one of
 /// which answers a client by what its ClientHello says ([`which_config`]).
 type ByHello = [Arc<ServerConfig>; 4];
@@ -989,8 +1007,8 @@ impl TlsAcceptor {
                 .await?;
             return vault_checked(stream, self.vault);
         };
-        // The configuration depends on the ClientHello: wait for its start,
-        // within the handshake's time.
+        // The configuration depends on the ClientHello: wait for it, within
+        // the handshake's time.
         let started = std::time::Instant::now();
         let first = match timeout(self.handshake_timeout, tcp.recv()).await {
             Ok(first) => first?,
@@ -999,12 +1017,17 @@ impl TlsAcceptor {
         if first.is_empty() {
             return Err(handshake_eof());
         }
+        let limit = self.handshake_timeout;
         let (check, first) = match kept {
-            None => (None, acme::Start::Received(first)),
+            None => {
+                let enough = |received: &[u8]| !hello_goes_on(received);
+                let first = acme::receive_enough(&tcp, first, started, limit, enough);
+                (None, first.await?)
+            }
             Some(kept) => {
-                let limit = self.handshake_timeout;
-                let (hello, first) = acme::wait_for_hello(&tcp, first, started, limit).await?;
-                (acme::config_for(kept, &hello)?, first)
+                let enough = |r: &[u8]| acme::read_hello(r) != acme::Hello::Incomplete;
+                let first = acme::receive_enough(&tcp, first, started, limit, enough).await?;
+                (acme::config_for(kept, &acme::read_hello(&first))?, first)
             }
         };
         let config = check.unwrap_or_else(|| self.config_for(&first));
@@ -3512,10 +3535,12 @@ mod tests {
         assert!(at(rustls::NamedGroup::X25519) < at(rustls::NamedGroup::secp384r1));
     }
 
-    /// The group a client of rustls agrees on with `acceptor`, and how.
+    /// The group a client of rustls agrees on with `acceptor`, and how. The
+    /// last `late` bytes of its ClientHello come after the rest.
     fn agrees(
         acceptor: &TlsAcceptor,
         client: Arc<ClientConfig>,
+        late: usize,
     ) -> (rustls::NamedGroup, rustls::HandshakeKind) {
         use std::io::{Read, Write};
         giong::block_on(async {
@@ -3525,6 +3550,17 @@ mod tests {
                 let mut tcp = std::net::TcpStream::connect(addr).unwrap();
                 let name = "localhost".try_into().unwrap();
                 let mut tls = rustls::ClientConnection::new(client, name).unwrap();
+                if late > 0 {
+                    let mut hello = Vec::new();
+                    while tls.wants_write() {
+                        tls.write_tls(&mut hello).unwrap();
+                    }
+                    let (soon, late) = hello.split_at(hello.len() - late);
+                    tcp.set_nodelay(true).unwrap();
+                    tcp.write_all(soon).unwrap();
+                    std::thread::sleep(Duration::from_millis(20));
+                    tcp.write_all(late).unwrap();
+                }
                 let mut stream = rustls::Stream::new(&mut tls, &mut tcp);
                 stream.write_all(b"hi").unwrap();
                 // The server's tickets come before its answer.
@@ -3585,12 +3621,60 @@ mod tests {
                     let client = Arc::new(client);
                     let what = format!("{groups:?} {version:?} {chacha} {acceptor:?}");
                     // `Full`: without a HelloRetryRequest.
-                    assert_eq!(agrees(&acceptor, client.clone()), (group, Full), "{what}");
+                    assert_eq!(
+                        agrees(&acceptor, client.clone(), 0),
+                        (group, Full),
+                        "{what}"
+                    );
                     if version.version == TLS13.version {
-                        assert_eq!(agrees(&acceptor, client), (group, Resumed), "{what}");
+                        assert_eq!(agrees(&acceptor, client, 0), (group, Resumed), "{what}");
                     }
                 }
             }
+        }
+    }
+
+    /// A receive ends anywhere in a ClientHello, where a receive buffer is full
+    /// for one: the server decides once it is there.
+    #[test]
+    fn a_client_hello_in_two_pieces_is_read_whole() {
+        use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
+        use rustls::{HandshakeKind::Full, NamedGroup};
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let pem = (key.cert.pem(), key.key_pair.serialize_pem());
+        let certs = Certificates::from_pem(pem.0.as_bytes(), pem.1.as_bytes()).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(key.cert.der().clone()).unwrap();
+        let mut provider = base_provider();
+        provider.kx_groups = vec![X25519, SECP256R1, SECP384R1];
+        let mut client = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client.resumption = rustls::client::Resumption::disabled();
+        let client = Arc::new(client);
+        let name = "localhost".try_into().unwrap();
+        let mut hello = Vec::new();
+        let mut tls = rustls::ClientConnection::new(client.clone(), name).unwrap();
+        tls.write_tls(&mut hello).unwrap();
+        let len = hello.len();
+        let acceptor = TlsAcceptor::with_certificates(&certs).unwrap();
+        for acceptor in [acceptor.clone(), acceptor.ktls(Ktls::Auto).unwrap()] {
+            for late in [1, len / 2, len - 60, len - 5, len - 1] {
+                let agreed = agrees(&acceptor, client.clone(), late);
+                assert_eq!(agreed, (NamedGroup::X25519, Full), "{late} {acceptor:?}");
+            }
+        }
+        // What is no ClientHello, or never ends, is not waited for.
+        assert!(hello_goes_on(&hello[..len - 1]) && !hello_goes_on(&hello));
+        for other in [
+            &b"GET /"[..],
+            &[21, 3, 3],
+            &[22, 3, 3, 0xff, 0xff, 1],
+            &[22, 3, 3, 0, 9, 2],
+        ] {
+            assert!(!hello_goes_on(other), "{other:?}");
         }
     }
 

@@ -1281,10 +1281,13 @@ pub(crate) async fn handshake(
             Start::Server(config, by_hello, kept) => {
                 let mut handshake = Handshake::new(&tcp);
                 let config = match by_hello {
-                    // The configuration depends on the ClientHello: read its
-                    // start first, as the handshake would.
+                    // The configuration depends on the ClientHello: read it
+                    // first, as the handshake would.
                     Some(by_hello) => {
                         handshake.read(MAX_RECORD).await?;
+                        while crate::hello_goes_on(&handshake.incoming) {
+                            handshake.read(MAX_RECORD).await?;
+                        }
                         by_hello[crate::which_config(&handshake.incoming)].clone()
                     }
                     None => config,

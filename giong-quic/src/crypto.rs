@@ -198,7 +198,7 @@ impl<C: crypto::ClientConfig + 'static> crypto::ClientConfig for ClientCrypto<C>
 /// of the endpoint along. Caught here, it is a handshake that failed.
 struct Checked {
     inner: Box<dyn Session>,
-    /// Makes a server's session, by the start of the ClientHello; `inner` is
+    /// Makes a server's session, by the ClientHello; `inner` is
     /// [`Unmade`] until then. `None` if a panic keeps it from being made.
     start: Option<Box<Start>>,
     /// The ClientHello has not been seen whole yet.
@@ -210,7 +210,9 @@ struct Checked {
 type Start = dyn FnOnce(&[u8]) -> Option<Box<dyn Session>> + Send + Sync;
 
 impl Checked {
-    fn check(&mut self, buf: &[u8]) -> Result<(), TransportError> {
+    /// `None` until the ClientHello is whole. Then what was held of it, `buf`
+    /// included; nothing if all of it is in `buf`.
+    fn check(&mut self, buf: &[u8]) -> Result<Option<Vec<u8>>, TransportError> {
         let found = if self.held.is_empty() {
             hello::params(buf)
         } else {
@@ -225,7 +227,7 @@ impl Checked {
                 // `params` judges a message at `MAX_HELLO` and four bytes
                 // at the latest, so this is all that is ever held.
                 debug_assert!(self.held.len() < hello::MAX_HELLO + 4);
-                return Ok(());
+                return Ok(None);
             }
             Params::DraftOnly => {
                 return Err(TransportError {
@@ -240,8 +242,7 @@ impl Checked {
             Params::Final | Params::Neither | Params::Malformed => {}
         }
         self.checking = false;
-        self.held = Vec::new();
-        Ok(())
+        Ok(Some(std::mem::take(&mut self.held)))
     }
 }
 
@@ -271,14 +272,19 @@ impl Session for Checked {
     }
 
     fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
-        if let Some(start) = self.start.take() {
-            match start(buf) {
-                Some(made) => self.inner = made,
-                None => self.checking = false,
+        // A server's session gets the ClientHello in one piece, which says by
+        // which configuration it is made.
+        let held = if self.checking {
+            match self.check(buf)? {
+                Some(held) => held,
+                None => return Ok(false),
             }
-        }
-        if self.checking {
-            self.check(buf)?;
+        } else {
+            Vec::new()
+        };
+        let buf = if held.is_empty() { buf } else { &held };
+        if let Some(made) = self.start.take().and_then(|start| start(buf)) {
+            self.inner = made;
         }
         // A panic leaves the session half way. The error ends the connection:
         // nothing drives it any more.

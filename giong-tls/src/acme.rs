@@ -177,24 +177,24 @@ impl Deref for Start {
     }
 }
 
-/// Receives until the ClientHello that starts with `first` is whole, and
-/// returns it with everything received, for the handshake.
+/// Receives while what has come, `first` and more, is not `enough`, and returns
+/// all of it, for the handshake.
 ///
 /// Gives each receive buffer back before it waits for the next: a client
 /// that sends a byte at a time would hold thousands.
-pub(crate) async fn wait_for_hello(
+pub(crate) async fn receive_enough(
     tcp: &TcpStream,
     first: RecvBuf,
     started: Instant,
     limit: Duration,
-) -> io::Result<(Hello, Start)> {
-    let mut hello = read_hello(&first);
-    if hello != Hello::Incomplete {
-        return Ok((hello, Start::Received(first)));
+    enough: impl Fn(&[u8]) -> bool,
+) -> io::Result<Start> {
+    if enough(&first) {
+        return Ok(Start::Received(first));
     }
     let mut received = first.to_vec();
     drop(first);
-    while hello == Hello::Incomplete {
+    while !enough(&received) {
         let left = limit.saturating_sub(started.elapsed());
         let next = match timeout(left, tcp.recv()).await {
             Ok(next) => next?,
@@ -204,10 +204,8 @@ pub(crate) async fn wait_for_hello(
             return Err(handshake_eof());
         }
         received.extend_from_slice(&next);
-        drop(next);
-        hello = read_hello(&received);
     }
-    Ok((hello, Start::Joined(received)))
+    Ok(Start::Joined(received))
 }
 
 /// The configuration that answers `hello`, when it is a check of a name an

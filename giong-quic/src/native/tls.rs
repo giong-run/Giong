@@ -235,9 +235,12 @@ const INTERNAL_ERROR: u64 = 80;
 /// transport parameters only under the codepoint of the drafts is refused
 /// with `missing_extension` (RFC 9001, section 8.2), which rustls leaves
 /// to QUIC. Done (`held` taken) once the message is whole.
-fn check_hello(held: &mut Option<Vec<u8>>, piece: &[u8]) -> Result<(), Error> {
+///
+/// `None` until then. After that what was held of it, `piece` included; nothing
+/// if all of it is in `piece`.
+fn check_hello(held: &mut Option<Vec<u8>>, piece: &[u8]) -> Result<Option<Vec<u8>>, Error> {
     let Some(buf) = held.as_mut() else {
-        return Ok(());
+        return Ok(Some(Vec::new()));
     };
     let found = if buf.is_empty() {
         super::hello::params(piece)
@@ -250,7 +253,7 @@ fn check_hello(held: &mut Option<Vec<u8>>, piece: &[u8]) -> Result<(), Error> {
             if buf.is_empty() {
                 buf.extend_from_slice(piece);
             }
-            return Ok(());
+            return Ok(None);
         }
         super::hello::Params::DraftOnly => {
             *held = None;
@@ -264,8 +267,7 @@ fn check_hello(held: &mut Option<Vec<u8>>, piece: &[u8]) -> Result<(), Error> {
         // rustls refuses these with the alert that fits each.
         _ => {}
     }
-    *held = None;
-    Ok(())
+    Ok(held.take())
 }
 
 /// RFC 9001, 4.1.3: nothing new comes at a level the handshake has left,
@@ -477,15 +479,21 @@ impl Handshake {
         let Some(tls) = &mut self.tls else {
             return Ok(());
         };
+        // The ClientHello goes on in one piece, which says what answers it.
+        let held = match space {
+            SpaceId::Initial => check_hello(&mut tls.hello, piece)?,
+            _ => Some(Vec::new()),
+        };
+        let Some(held) = held else {
+            return Ok(());
+        };
+        let piece = if held.is_empty() { piece } else { &held };
         let other = tls.other.take();
         if let Some(other) = other.filter(|_| crate::pq::wants_fast_curve(piece)) {
             let Some(conn) = server_conn(other.config, other.version, other.params) else {
                 return Err(panicked());
             };
             tls.conn = conn?;
-        }
-        if space == SpaceId::Initial {
-            check_hello(&mut tls.hello, piece)?;
         }
         let conn = &mut tls.conn;
         let within = match space {

@@ -45,8 +45,13 @@ fn a_client_without_a_hybrid_keeps_the_curve_it_lists_first() {
     let roots = Arc::new(roots);
     let any = || "127.0.0.1:0".parse().unwrap();
     giong::block_on(async {
-        // The configuration for early data is another one.
-        for server in [server.clone(), server.early_data(true)] {
+        // The configuration for early data is another one. And a ClientHello
+        // of two datagrams has its groups in either of them: rustls shuffles
+        // the extensions.
+        let early = server.clone().early_data(true);
+        let runs = [(&server, 0), (&early, 0)];
+        for (server, names) in runs.into_iter().chain([(&server, 8); 6]) {
+            let server = server.clone();
             let server = Endpoint::server(any(), server).unwrap();
             let to = server.local_addr().unwrap();
             let client = Endpoint::client(any()).unwrap();
@@ -67,6 +72,8 @@ fn a_client_without_a_hybrid_keeps_the_curve_it_lists_first() {
                     .with_root_certificates(roots.clone())
                     .with_no_client_auth();
                 tls.alpn_protocols = vec![ALPN.to_vec()];
+                tls.alpn_protocols
+                    .extend((0..names).map(|i| vec![b'a' + i; 255]));
                 let config = ClientConfig::new(tls).unwrap();
                 for count in [&X25519, &P256, &P384] {
                     count.1.store(0, Ordering::Relaxed);
