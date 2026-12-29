@@ -453,6 +453,7 @@ pub(crate) mod slow {
 
     /// It holds only `bytes`, there are `queued` in it, and none leave. What is
     /// no more than it holds then goes in all the same.
+    #[cfg(target_os = "linux")] // Its only test needs that.
     pub(crate) fn stands(bytes: usize, queued: usize) {
         HOLDS_NOW.set(bytes);
         STANDS.set(Some(time(queued)));
