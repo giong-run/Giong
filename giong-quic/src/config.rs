@@ -444,7 +444,8 @@ impl ServerConfig {
         let crypto = initial_suite(self.tls.crypto_provider())
             .and_then(|suite| QuicServerConfig::with_initial(self.endpoint_tls(), suite).ok())
             .ok_or_else(|| no_tls13("server"))?;
-        // With the check of the ClientHello that rustls leaves open.
+        // With the check of the ClientHello that rustls leaves open, and
+        // sessions that stand a panic in the application's code.
         let crypto = crate::crypto::ServerCrypto(Arc::new(crypto));
         let token_key =
             ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, &[]).extract(&*self.token_key);
@@ -580,6 +581,8 @@ impl ClientConfig {
         let crypto = initial_suite(self.tls.crypto_provider())
             .and_then(|suite| QuicClientConfig::with_initial(self.tls.clone(), suite).ok())
             .ok_or_else(|| no_tls13("client"))?;
+        // Whose sessions stand a panic in the application's code.
+        let crypto = crate::crypto::ClientCrypto(Arc::new(crypto));
         let mut cfg = quinn_proto::ClientConfig::new(Arc::new(crypto));
         cfg.transport_config(Arc::new(self.transport.to_proto()));
         cfg.token_store(self.tokens.clone());

@@ -507,7 +507,7 @@ mod handshakes {
             }
 
             fn name(&self) -> NamedGroup {
-                NamedGroup::Unknown(0x11ed)
+                NamedGroup::from(0x11ed)
             }
 
             fn usable_for_version(&self, version: ProtocolVersion) -> bool {
@@ -535,7 +535,7 @@ mod handshakes {
             }
 
             fn group(&self) -> NamedGroup {
-                NamedGroup::Unknown(0x11ed)
+                NamedGroup::from(0x11ed)
             }
         }
     }
@@ -561,11 +561,11 @@ mod handshakes {
         };
         for _ in 0..20 {
             let outcome = handshake(&other_client(&pki, ours()), &other_server(&pki, aws()));
-            assert_eq!(outcome.group, crate::pq::SECP384R1_MLKEM1024);
+            assert_eq!(outcome.group, crate::pq::secp384r1_mlkem1024());
             assert_eq!(outcome.client_flights, 2);
             assert!(outcome.hello > 1665, "{}", outcome.hello);
             let outcome = handshake(&other_client(&pki, aws()), &other_server(&pki, ours()));
-            assert_eq!(outcome.group, crate::pq::SECP384R1_MLKEM1024);
+            assert_eq!(outcome.group, crate::pq::secp384r1_mlkem1024());
             assert_eq!(outcome.client_flights, 2);
         }
     }
@@ -584,7 +584,7 @@ mod handshakes {
             rustls::crypto::ring::kx_group::X25519,
         ];
         let outcome = handshake(&other_client(&pki, provider), &giong_server(&pki));
-        assert_eq!(outcome.group, crate::pq::SECP384R1_MLKEM1024);
+        assert_eq!(outcome.group, crate::pq::secp384r1_mlkem1024());
         assert_eq!(outcome.client_flights, 2);
         // And the other way: a server that has only this group asks a
         // giong client for its share once (HelloRetryRequest), then
@@ -592,7 +592,7 @@ mod handshakes {
         let mut provider = ring_alone();
         provider.kx_groups = vec![&crate::pq::SECP384R1MLKEM1024];
         let outcome = handshake(&giong_client(&pki), &other_server(&pki, provider));
-        assert_eq!(outcome.group, crate::pq::SECP384R1_MLKEM1024);
+        assert_eq!(outcome.group, crate::pq::secp384r1_mlkem1024());
         assert_eq!(outcome.client_flights, 3);
     }
 }

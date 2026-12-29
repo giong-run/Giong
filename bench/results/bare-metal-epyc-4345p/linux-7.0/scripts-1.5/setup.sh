@@ -7,6 +7,7 @@
 # a panic or a soft lockup reboots to the default entry.
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
+RUST=${RUST:-1.97.0}
 mkdir -p /root/r15
 exec > >(tee -a /root/r15/setup.log) 2>&1
 echo "== $(date -u +%FT%TZ) setup on $(hostname) $(uname -r)"
@@ -39,10 +40,10 @@ root soft memlock unlimited
 root hard memlock unlimited
 L
 
-[ -x /root/.cargo/bin/rustup ] || curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.97.0
+[ -x /root/.cargo/bin/rustup ] || curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST"
 . /root/.cargo/env
-rustup toolchain install 1.97.0 --profile minimal
-rustup default 1.97.0
+rustup toolchain install "$RUST" --profile minimal
+rustup default "$RUST"
 
 # wrk2 (constant-rate wrk) for the gzip latency run; the rate sweeps use bench/lab's loadgen.
 if ! command -v wrk2 >/dev/null; then

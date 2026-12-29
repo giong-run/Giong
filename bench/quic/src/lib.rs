@@ -113,7 +113,16 @@ pub fn client_tls() -> rustls::ClientConfig {
 }
 
 pub fn client_config() -> quinn::ClientConfig {
-    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls()).unwrap();
+    client_config_with(true)
+}
+
+/// The same; without `resume` every handshake is a full one.
+pub fn client_config_with(resume: bool) -> quinn::ClientConfig {
+    let mut tls = client_tls();
+    if !resume {
+        tls.resumption = rustls::client::Resumption::disabled();
+    }
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
     let mut cfg = quinn::ClientConfig::new(Arc::new(crypto));
     cfg.transport_config(Arc::new(transport()));
     cfg

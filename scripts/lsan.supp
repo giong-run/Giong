@@ -4,9 +4,10 @@
 # its runtime is to drop (`mem::forget`), drops an operation under way once
 # its runtime is gone, whose buffer giong leaks (`Op::drop` in src/op.rs), or
 # panics with a value whose destructor panics too, of which giong leaks what
-# the second panic carries (`drop_payload` in src/executor.rs). A leak whose
-# stack holds none of these functions fails the run. Add a line only for a
-# leak a test makes itself, never for one in the crates.
+# the second panic carries (`drop_payload` in src/executor.rs), or has a
+# hash table drop such a value, which leaks the table. A leak whose stack holds
+# none of these functions fails the run. Add a line only for a leak a test
+# makes itself, never for one in the crates.
 leak:a_refused_zero_copy_send_is_sent_again_with_a_copy
 leak:large_writes_arrive_intact_with_or_without_zero_copy
 leak:a_peer_that_breaks_the_ring_is_reported_not_followed
@@ -18,5 +19,8 @@ leak:a_waker_that_panics_holds_up_no_other_statement
 leak:a_panic_that_carries_another_ends_no_worker
 leak:what_a_waker_gives_up_while_the_runtime_stops_is_closed
 leak:what_is_spawned_while_the_runtime_stops_is_dropped_as_quietly
+leak:a_panic_in_a_drop_costs_no_other_connection
+# In the task that drives an endpoint of giong-quic, whose stack names no test.
+leak:common::panics::Payload
 # On a thread of a lane, whose stack names no test.
 leak:lane::PanicsWhenDropped

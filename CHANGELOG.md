@@ -8,6 +8,183 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.42] - 2026-12-29
+
+### Added
+
+- **giong-web**: `files::Dir` serves a directory of static files, and `files::send` answers with
+  one file. Broken downloads go on and videos can be sought in (`Range`, `If-Range`), a browser's
+  copy that still holds is not sent again (`ETag`, `Last-Modified`, `304`), and a single-page
+  application's addresses get its `index.html` (`Dir::fallback`). `..`, symbolic links and names
+  that start with a `.` are never served.
+- Error codes `GIONG-E1222` (no such file), `GIONG-E1223` (range past the end) and `GIONG-E1224`
+  (the file has changed).
+
+### Changed
+
+- **giong**, **giong-cli**: `giong dev` calls a build ready, and `giong dev wait` returns, some
+  160 ms sooner after every save: 82 ms after cargo is done instead of 243 (web template, medians
+  on Linux). giong tells `giong dev` when each listener is first asked for connections, so it need
+  not look on for 200 ms to see whether the build stays up. Debug builds and the `dev` feature
+  only, as the rest of the hand-over. With an older giong, or a listener nobody accepts on, it
+  still looks on.
+- **giong-cli**: `giong dev` waits, for 2 s at most, while git writes the files. A rebase of ten
+  commits is one build instead of up to seven.
+- **giong-cli**: `giong dev` looks only at the file a save was told of, not at every file of its
+  package: in a project of 20,000 files a save starts its build after 30 ms instead of 200.
+- **giong-quic**, **giong-http**: a silent HTTP/3 connection of a server on giong-quic's own
+  engine (`unstable-native-quic`) takes 3.5 KB instead of 13.7. The engine packs a server
+  connection that nobody has used for one to two seconds into some hundred bytes until its next
+  datagram, call or timer; one that needs more than 8 KB for that, mostly one with many open
+  streams, stays as it is. Connections of `Server::serve_h3` also park, as HTTP/1.1 and HTTP/2
+  ones do: a second (`Server::park_idle_after`) after its last request a connection ends its
+  tasks and gives up the handles of its streams, and the client's next request or a shutdown
+  brings it back. A request after 12 s of silence costs the server about a third more CPU (260
+  instead of 196 µs), one every 3 s 7% more (120 instead of 112 µs); busy connections are level.
+  A server with `Server::qpack_table_size` does not park its connections, and the default engine
+  does neither.
+
+### Fixed
+
+- **giong-cli**: `giong dev` is found again when its `.giong` was deleted while it runs, as `git
+  clean -fdx` does. `giong dev status` and `stop` said that nothing runs, and a second `giong dev`
+  was refused the port by a service that nothing could name any more, or served a git worktree
+  twice. The next command of the project now has the runner write `.giong` again, with the
+  database container and the password that `giong db up` recorded there, so that `giong dev stop`
+  stops the container and the next `giong dev` starts it. `giong dev status --all` lists the runner
+  too. When `target` was deleted together with `.env`, `giong dev` builds instead of failing with
+  `GIONG-E5017`, and `GIONG-E5019` names `giong dev restart` for a service whose giong-mcp socket
+  was deleted.
+- **giong-cli**: `giong dev stop` says so when the database container was removed by hand, and
+  forgets it. It said that the container was stopped and its data kept.
+- **giong-cli**: a member of a workspace that does not lie below its root (`package.workspace` in
+  its `Cargo.toml`) finds the `giong dev` of the workspace. `giong routes`, `top` and `record` said
+  that nothing runs, and `giong db` did not have the service started again.
+- **giong-cli**: a `giong dev` that waits for a save asks the system one question 40 times a
+  second, not five, to learn whether another command wants something of it: 0.12 s of CPU per
+  minute on Linux, not 0.15. `giong dev stop` ends that wait at once, instead of being seen up to
+  250 ms later.
+- **giong-cli**: `giong dev --once` could end before it had shown the last lines of a program that
+  writes a lot and ends: they are read first now, and are in `.giong/dev.log` too.
+- **giong-cli**: `giong dev` no longer waits for all of `--ready-timeout` (30 s) on a build that
+  hangs before it serves: a save that mends it is built after a second (after 2, 4, ... seconds
+  when several in a row hang), and `giong dev stop` ends such a start, or any build, at once
+  instead of after 30 or 5 seconds.
+- **giong-cli**: `giong dev stop` during the first build of a project, or one of its dependencies,
+  ends cargo and what it started too. They went on, and a build script that did not come to an end
+  kept cargo's lock, so that the next `giong dev` waited without end.
+- **giong-cli**: when the project comes to name a toolchain that is not installed while `giong dev`
+  runs (`rust-toolchain.toml`, after a `git switch` for example), `giong dev` says that rustup
+  installs it, and `giong dev stop` and the key `q` end that too. A save does not: it left a part of
+  the toolchain, with which nothing builds. An error about such a part now says what to run, and an
+  install that failed (no network) is no longer told as a mistake in the code.
+- **giong-cli**: what `giong dev --background` builds no longer waits for good for a password that
+  git asks for where nobody can answer: git says that it cannot ask, and the build fails with that
+  and what to do. What `--warm` builds ahead waited too, with cargo's locks, and ends there now.
+- **giong-cli**: what git and ssh say of a fetch that fails (`Authentication failed`,
+  `Repository not found`) is shown, before git asks again and with the error of cargo. For want of a
+  password or a key `giong dev` says what to do about that, where it said to fix the code.
+- **giong-cli**: a build that fails names its error where cargo first showed the mistake in a
+  `Cargo.toml` of a git dependency that nobody needs, one of a test for example. Cargo goes on
+  without that one, and `giong dev`, `giong fix` and others named it as the cause.
+- **giong-cli**: `giong test` names the compile error when cargo is told to write in colour
+  (`CARGO_TERM_COLOR=always`, as CI sets it). It said `cargo test failed without a test failing`.
+- **giong-cli**: a build that has to ask for something while the shell has `giong dev` in the
+  background (`bg`, `&`) waits for `fg`. The kernel stopped all of `giong dev` for it, and with it
+  the service. A save that takes the question out of a build script needs no answer any more.
+- **giong-cli**: `giong dev` and `giong cache fill` no longer raise every dependency to its newest
+  version in a project whose lock cargo keeps elsewhere (`resolver.lockfile-path`): they found no
+  `Cargo.lock` at the root, and had cargo write one.
+- **giong-cli**: a mistake in a macro that makes tens of thousands of compiler errors no longer
+  keeps `giong check` and `giong dev` busy: 150,000 errors were read in 39 s and are in 2.3.
+- **giong-cli**: `giong dev` started right after Ctrl-C was at times refused its port
+  (GIONG-E5014): the kernel lets go of an io_uring socket some milliseconds after its process
+  is gone. It waits for that now.
+- **giong-cli**: after `giong dev stop`, a program that the service had started before it bound
+  its address (a CSS or bundler watcher) no longer keeps the port open on Linux.
+- **giong-cli**: a line of many megabytes in the service's output goes to `.giong/dev.log` only.
+  The runner kept up to 400 such lines in memory, and `.giong/dev.json` got all of one when
+  the service then ended.
+- **giong-cli**: `giong dev` watches every file the build read, wherever it is: what `include_str!`
+  or a build script's `rerun-if-changed` names outside the project, code behind a symbolic link, a
+  `.env` that is one, and a file that git ignores but the binary has in it, such as a front end's
+  `dist`. A save there was not seen, and `giong dev wait` said that the files as they are now serve.
+- **giong-cli**: `giong dev` no longer builds without end when a build script writes code into
+  `src/` or makes a front end that differs each time, or starts the service again without end when
+  it writes a file in the project as it starts or ends, files with a new name each time included.
+  After four builds or starts in a row for such a file, up to eight when the service writes it only
+  as it ends or right after its start, it is left out when it is written then, and only then.
+  `own_files` in `giong dev status --json` names it. For a file that the service writes later than
+  that, and is started again for each time, a note says to list it in `.gitignore`. A file that the
+  build reads, a `Cargo.toml`, a `Cargo.lock` and a `.env` are left out only when a build script
+  writes them.
+- **giong-cli**: `giong dev` sees the saves in a project whose own `.gitignore` ignores all of it
+  (`*`), as one has it that is to stay out of every repository. It saw none. What else that file
+  names is left out as before.
+- **giong-cli**: a `.env` that is replaced by a link while `giong dev` runs is read at once, and a
+  save of the file behind it is seen.
+- **giong-cli**: `giong dev` skips what every `.gitignore` of the repository names, not only the one
+  at the top of the project: each file a front end's dev server wrote restarted the service. It also
+  skips Vim's other swap files, Emacs' auto-save files, Kate's swap files and `.DS_Store`.
+- **giong-cli**: on Linux, a save in a directory put in the place of one that was moved away is seen
+  at once, not up to 2 s later, and does not end the use of file events.
+- **giong-cli**: on macOS, a save in the last milliseconds of a build is noticed also when cargo has
+  written `Cargo.lock` just then. The build without it was started, and then the next one.
+- **giong-cli**: a save made while the first build of `giong dev` still ran was built together with
+  the `Cargo.lock` that build wrote, and so was not given up when another save followed.
+- **giong-cli**: a variable of `.env` with a comment and no value (`KEY= # to fill in`) is empty. The
+  comment was its value.
+- **giong-cli**: the page of `GIONG-E5020` named a flag that `giong dev` does not have.
+- **giong-cli**: the skill that `giong new` and `giong ai init` write says what `giong fix` does in
+  the build sandbox: with macros of other crates in the build it shows what the compiler and clippy
+  suggest and does not apply it (`GIONG-E5082`).
+- The guide for code that comes from Tokio said that giong never makes a ready `.await` yield. It
+  does: a task has a budget of 128 operations that finish at once for each poll, and the guide now
+  says which operations count.
+- **giong-cli**: `giong fix -- -m api/Cargo.toml` formats that package only, as with
+  `--manifest-path`, of which newer cargos know `-m` as the short form: it formatted the whole
+  workspace. So does `giong fix -- -qp api`, and `giong check` looks at the same packages.
+- **giong-quic**, **giong-http**: a request in early data goes out with the datagram that opens its
+  connection also when another task opened that one, as giong-http's client has it done since 1.6.41
+  (`http3_prior_knowledge` with `ClientConfig::early_data`). It took a datagram of its own behind it,
+  though there is room. The first response over a resumed connection is there up to 7% sooner.
+- **giong**: `fs::read_dir` lets other tasks run between any two batches of entries, as documented,
+  also when it reads them on the blocking lane (a network filesystem, or a directory of which one
+  batch took a millisecond). When each batch was there at once, the listing held the worker until
+  its end: 32 to 37 ms for 100,000 entries, now 0.2 ms at a time
+  ([#1335](https://github.com/giong-run/Giong/issues/1335)).
+- **giong-http** (`http3`): a server that shuts down lets the client hear which of its requests were
+  refused. On a connection without a request in progress the GOAWAY that says so was dropped unsent,
+  because the connection was closed at once: the client could not know whether a request it had just
+  sent was handled, and may send it again only if it was not. The server closes ten round trips and
+  50 ms later now (1 s at most), or as soon as the client does, and refuses what still arrives until
+  then with `H3_REQUEST_REJECTED`. The runtime's `shutdown_grace` has to leave room for that.
+- **giong-quic** (`unstable-rustls`): a panic in the application's part of a rustls configuration
+  (what chooses the certificate, checks the peer's or says whether a client is asked for one, logs
+  secrets or keeps sessions) ends the one connection, with the alert `internal_error`. It ended the
+  task that drives the endpoint, and every other connection of it stood still. The error
+  (`GIONG-E3602`, `GIONG-E3603`) says on which side the code panicked, and that this is the fault to
+  fix.
+- **giong-quic**: when the task that drives an endpoint ends with a panic, the connections of the
+  endpoint are lost, with an error for whoever waits on one (`GIONG-E3603`, `GIONG-E3602` from
+  `connect`), and the endpoint goes on: another task drives it on the same socket after a pause of
+  50 ms, and `accept` and `connect` work as before. The peers are not told: one that only waits for
+  an answer learns of it when its idle timeout is over. Until now everybody on this side waited for
+  good: a server no longer answered on that worker, nor could a client of giong-http send another
+  request over HTTP/3.
+- **giong-quic**: a waker that the application wrote itself and that panics, or something of the
+  application's that panics as it is dropped with its connection, no longer ends the task that
+  drives the endpoint. (Two such panics in one drop, as of two owners of bytes in one stream, still
+  end the process: Rust aborts it.)
+- **giong-tls**, **giong-quic**: with rustls 0.23.49, which new builds have taken since 11 December,
+  the first message of a TLS client to a server it does not know yet was 3,095 bytes instead of
+  1,462 and had no X25519 key share, so that a server without post-quantum key exchange (OpenSSL
+  before 3.5, for one) answered only in a second round trip; and SecP384r1MLKEM1024 was not
+  recognized in what a peer sent. The key shares are those of rustls 0.23.46 again, and X25519 is
+  named before P-384, which rustls 0.23.48 had turned around. Not changed here: a server with rustls
+  0.23.49 takes P-384 from a client that offers it beside X25519 and has no post-quantum group, and
+  such a client needs a second round trip.
+
 ## [1.6.41] - 2026-12-28
 
 This release is about waits that never end. Three things to look at first. A request, a name lookup
@@ -9337,7 +9514,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.41...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.42...HEAD
+[1.6.42]: https://github.com/giong-run/Giong/compare/v1.6.41...v1.6.42
 [1.6.41]: https://github.com/giong-run/Giong/compare/v1.6.40...v1.6.41
 [1.6.40]: https://github.com/giong-run/Giong/compare/v1.6.39...v1.6.40
 [1.6.39]: https://github.com/giong-run/Giong/compare/v1.6.38...v1.6.39
