@@ -77,7 +77,7 @@ pub fn add_refusal(found: &mut Vec<Finding>, f: Finding) {
 
 /// The refused calls `what` as the detail of a finding, one a line.
 fn as_detail(what: &[String]) -> String {
-    format!("refused: {}", what.join("\n  refused: "))
+    format!("refused: {}", what.join("\nrefused: "))
 }
 
 fn calls_of(detail: &str) -> Vec<String> {
@@ -177,7 +177,7 @@ fn a_crate_that_ran_twice_is_told_once_with_all_it_asked_for() {
     let refusal = |calls: &[&str]| {
         let title = "the build script of x 1.0.0 asked";
         Finding::new(Code::BUILD_REFUSED, crate::report::Severity::Error, title)
-            .detail(format!("refused: {}", calls.join("\n  refused: ")))
+            .detail(format!("refused: {}", calls.join("\nrefused: ")))
     };
     let mut found = Vec::new();
     let first = ["reading /proc/12/environ", "making /t/x-0123456789abcdef/a"];

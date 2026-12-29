@@ -564,10 +564,15 @@ impl End for Tls {
             self.conn = Some(c.unwrap().into());
             self.space = 0;
         }
+        let space = match self.data[0] {
+            0 => rq::Space::Initial,
+            1 => rq::Space::Handshake,
+            _ => rq::Space::ApplicationData,
+        };
         self.conn
             .as_mut()
             .unwrap()
-            .read_hs(&self.data[1..])
+            .read_hs_in_space(&self.data[1..], space)
             .unwrap();
     }
 
