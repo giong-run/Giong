@@ -83,6 +83,10 @@ fn main() {
         let mut tasks = Vec::new();
         let mut held = Vec::new();
         let mut opening = std::collections::VecDeque::new();
+        // No request before every connection is there: those that are open
+        // would fill the server's receive buffer, and the handshakes of the
+        // others, lost in it again and again, could take minutes.
+        let (start, ready) = tokio::sync::watch::channel(false);
         for c in 0..conns {
             // Sixteen handshakes at a time.
             while opening.len() < (conns - c).min(16) {
@@ -96,9 +100,10 @@ fn main() {
                 let (ep, conn) = (endpoints[c % endpoints.len()].clone(), conn.clone());
                 let (phase, reqs, bytes, errors, lat) =
                     (phase.clone(), reqs.clone(), bytes.clone(), errors.clone(), lat.clone());
-                let started = started.clone();
+                let (started, mut ready) = (started.clone(), ready.clone());
                 tasks.push(tokio::spawn(async move {
                     let mut mine = Vec::new();
+                    let _ = ready.wait_for(|go| *go).await;
                     loop {
                         let p = phase.load(Relaxed);
                         if p == 2 || total > 0 && started.fetch_add(1, Relaxed) >= total {
@@ -152,6 +157,7 @@ fn main() {
                 }));
             }
         }
+        start.send(true).unwrap();
         if total == 0 {
             tokio::time::sleep(Duration::from_secs_f64(warmup)).await;
         }
