@@ -24,8 +24,8 @@ use bytes::Bytes;
 use giong::net::{SendOptions, UdpSocket};
 
 use crate::common::{
-    add_waker, datagrams, made, sent, wake_all, IfPanics, Line, Refused, Tokens, Waiters,
-    ANSWERS_WAITING,
+    add_waker, datagrams, made, room_to_receive, sent, wake_all, IfPanics, Line, Refused, Tokens,
+    Waiters, ANSWERS_WAITING,
 };
 use crate::config::{ClientConfig, ServerConfig, TransportConfig};
 use crate::depth::Depth;
@@ -1211,6 +1211,7 @@ pub(crate) fn bind(addr: SocketAddr, server: Option<&ServerConfig>) -> io::Resul
         config.check()?;
     }
     let sock = UdpSocket::bind(addr)?;
+    room_to_receive(&sock);
     let _ = sock.set_gro(true);
     // No datagram is cut in two on the way (RFC 9000, 14): a probe of the
     // path's MTU that arrived in pieces would prove nothing.

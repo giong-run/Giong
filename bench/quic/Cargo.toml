@@ -20,7 +20,7 @@ rcgen = "0.13"
 bytes = "1"
 libc = "0.2"
 socket2 = { version = "0.6", features = ["all"] }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "macros", "io-util"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
 
 [profile.release]
 opt-level = 3

@@ -19,6 +19,7 @@ h3-quinn = "0.0.10"
 http = "1.2"
 libc = "0.2.172"
 quinn = { version = "0.11.9", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+socket2 = "0.6"
 tokio = { version = "1.38", features = ["rt", "rt-multi-thread", "net", "time", "macros"] }
 
 [profile.release]

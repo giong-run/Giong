@@ -1,0 +1,166 @@
+before 100 out/in datagrams before: 362341213 395806382  after 4 s: 362475035 396181768
+== before 100 ms: req_s=90.00 gbit_s=3.067206 p50_us=175376 p99_us=176521 p999_us=176746 max_us=176810 mean_us=175246 srv_cpu_pct=0.0 srv_us_per_req=0.00 srv_ns_per_kib=0.0 cli_cpu_pct=45.7 errors=0 cli_lost_packets=0 cli_congestion_events=0 cli_max_rtt_us=100173 srv_dgrams_per_req=3078.531 srv_acks_per_req=2.033 unfinished=0
+ Performance counter stats for process id '42498':
+            61,562      syscalls:sys_enter_io_uring_enter
+                 0      syscalls:sys_enter_getsockopt
+                 0      syscalls:sys_enter_ioctl
+            48,678      context-switches
+    15,163,856,613      instructions
+     6,783,964,677      cycles
+        46,320,283      cache-misses
+       4.000487393 seconds time elapsed
+    10.69%  giong-0  qe-before          [.] ring_core_0_17_14__aes_gcm_enc_update_vaes_avx2
+     5.07%  giong-0  qe-before          [.] <giong_quic::native::conn::Connection>::build_packet
+     4.93%  giong-0  qe-before          [.] <giong_quic::native::conn::Connection>::handle_payload
+     2.33%  giong-0  [kernel.kallsyms]  [k] netem_dequeue
+     2.19%  giong-0  [kernel.kallsyms]  [k] kernel_init_pages
+     1.70%  giong-0  qe-before          [.] <giong_quic::native::conn::Connection>::poll_transmit_to
+     1.57%  giong-0  [kernel.kallsyms]  [k] _copy_from_iter
+     1.45%  giong-0  qe-before          [.] <giong_quic::native::ranges::RangeSet>::remove_below
+     1.35%  giong-0  qe-before          [.] <giong_quic::drive::State>::process_one
+     1.29%  giong-0  qe-before          [.] ring_core_0_17_14__aes_hw_ctr32_encrypt_blocks
+     1.18%  giong-0  [kernel.kallsyms]  [k] nft_counter_eval
+     1.12%  giong-0  qe-before          [.] ring::aead::aes_gcm::seal
+     1.11%  giong-0  qe-before          [.] giong_quic::native::packet::seal
+     1.10%  giong-0  qe-before          [.] <giong_quic::native::conn::Connection>::loss_timer
+     1.07%  giong-0  [kernel.kallsyms]  [k] __virt_addr_valid
+     1.01%  giong-0  [kernel.kallsyms]  [k] read_tsc
+after 100 out/in datagrams before: 362937249 397526770  after 4 s: 362980766 397645855
+== after 100 ms: req_s=87.56 gbit_s=2.987033 p50_us=180327 p99_us=186322 p999_us=187766 max_us=189068 mean_us=180120 srv_cpu_pct=0.0 srv_us_per_req=0.00 srv_ns_per_kib=0.0 cli_cpu_pct=27.5 errors=0 cli_lost_packets=0 cli_congestion_events=0 cli_max_rtt_us=100205 srv_dgrams_per_req=3081.630 srv_acks_per_req=2.034 unfinished=0
+ Performance counter stats for process id '42718':
+            32,433      syscalls:sys_enter_io_uring_enter
+                 0      syscalls:sys_enter_getsockopt
+                 0      syscalls:sys_enter_ioctl
+            27,824      context-switches
+     9,268,414,210      instructions
+     3,817,263,586      cycles
+        36,151,884      cache-misses
+       4.000489051 seconds time elapsed
+    17.70%  giong-0  qe-new             [.] ring_core_0_17_14__aes_gcm_enc_update_vaes_avx2
+     8.00%  giong-0  qe-new             [.] <giong_quic::native::conn::Connection>::build_packet
+     5.49%  giong-0  qe-new             [.] <giong_quic::native::conn::Connection>::handle_payload
+     4.74%  giong-0  [kernel.kallsyms]  [k] kernel_init_pages
+     2.52%  giong-0  qe-new             [.] <giong_quic::native::ranges::RangeSet>::remove_below
+     2.50%  giong-0  qe-new             [.] <giong_quic::native::conn::Connection>::poll_transmit_to
+     2.24%  giong-0  qe-new             [.] ring_core_0_17_14__aes_hw_ctr32_encrypt_blocks
+     1.95%  giong-0  [kernel.kallsyms]  [k] _copy_from_iter
+     1.79%  giong-0  qe-new             [.] giong_quic::native::packet::seal
+     1.61%  giong-0  qe-new             [.] ring::aead::aes_gcm::seal
+     1.55%  giong-0  qe-new             [.] <giong_quic::drive::State>::process_one
+     1.12%  giong-0  qe-new             [.] <rustls::crypto::ring::quic::PacketKey as rustls::quic::PacketKey>::encrypt_in_place
+     1.10%  giong-0  [kernel.kallsyms]  [k] __virt_addr_valid
+     1.09%  giong-0  qe-new             [.] ring_core_0_17_14__gcm_ghash_vpclmulqdq_avx2_1
+api 100 out/in datagrams before: 363146693 398117216  after 4 s: 363179035 398233840
+== api 100 ms: req_s=85.43 gbit_s=2.902372 p50_us=184415 p99_us=193261 p999_us=195378 max_us=196761 mean_us=184932 srv_cpu_pct=0.0 srv_us_per_req=0.00 srv_ns_per_kib=0.0 cli_cpu_pct=24.1 errors=0 cli_lost_packets=0 cli_congestion_events=0 cli_max_rtt_us=100183 srv_dgrams_per_req=3066.754 srv_acks_per_req=2.087 unfinished=0
+ Performance counter stats for process id '42993':
+            25,170      syscalls:sys_enter_io_uring_enter
+                 0      syscalls:sys_enter_getsockopt
+                 0      syscalls:sys_enter_ioctl
+            20,364      context-switches
+    10,042,305,025      instructions
+     4,001,420,552      cycles
+        36,085,114      cache-misses
+       4.000484421 seconds time elapsed
+    16.52%  giong-0  qe-new             [.] ring_core_0_17_14__aes_gcm_enc_update_vaes_avx2
+     6.05%  giong-0  qe-new             [.] <quinn_proto::connection::Connection>::populate_packet
+     4.86%  giong-0  qe-new             [.] <giong_quic::proto::State>::process_one
+     4.21%  giong-0  qe-new             [.] <quinn_proto::connection::packet_builder::PacketBuilder>::finish_and_track
+     3.73%  giong-0  [kernel.kallsyms]  [k] kernel_init_pages
+     2.42%  giong-0  qe-new             [.] <quinn_proto::connection::packet_builder::PacketBuilder>::new
+     2.21%  giong-0  qe-new             [.] ring_core_0_17_14__aes_hw_ctr32_encrypt_blocks
+     2.20%  giong-0  qe-new             [.] <quinn_proto::connection::Connection>::pto_time_and_space
+     2.19%  giong-0  [kernel.kallsyms]  [k] _copy_from_iter
+     2.06%  giong-0  qe-new             [.] ring::aead::aes_gcm::seal
+     1.99%  giong-0  qe-new             [.] <quinn_proto::connection::Connection>::on_packet_acked
+     1.86%  giong-0  qe-new             [.] <alloc::collections::btree::map::BTreeMap<u64, quinn_proto::connection::spaces::SentPacket>>::remove::<u64>
+     1.51%  giong-0  qe-new             [.] <alloc::collections::btree::map::BTreeMap<u64, u64>>::range::<u64, (core::ops::range::Bound<u64>, core::ops::range::Bound<u64>)>
+     1.37%  giong-0  qe-new             [.] <quinn_proto::connection::Connection>::on_ack_received
+     1.07%  giong-0  qe-new             [.] <alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, u64, quinn_proto::connection::spaces::SentPacket, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::KV>>::remove_leaf_kv::<<alloc::collections::btree::map::entry::OccupiedEntry<u64, quinn_proto::connection::spaces::SentPacket>>::remove_kv::{closure#0}, alloc::alloc::Global>
+     1.06%  giong-0  qe-new             [.] ring_core_0_17_14__gcm_ghash_vpclmulqdq_avx2_1
+     1.02%  giong-0  qe-new             [.] <quinn_proto::connection::packet_builder::PacketBuilder>::finish
+     1.02%  giong-0  qe-new             [.] <quinn_proto::connection::spaces::Retransmits>::is_empty
+     1.00%  giong-0  qe-new             [.] core::ptr::drop_glue::<tracing::span::EnteredSpan>
+before 20 out/in datagrams before: 363485232 399745049  after 4 s: 363599203 400441834
+== before 20 ms: req_s=471.66 gbit_s=15.862301 p50_us=31062 p99_us=45303 p999_us=47125 max_us=47968 mean_us=33833 srv_cpu_pct=0.0 srv_us_per_req=0.00 srv_ns_per_kib=0.0 cli_cpu_pct=126.2 errors=0 cli_lost_packets=0 cli_congestion_events=0 cli_max_rtt_us=20879 srv_dgrams_per_req=3037.923 srv_acks_per_req=2.008 unfinished=0
+ Performance counter stats for process id '43217':
+            31,556      syscalls:sys_enter_io_uring_enter
+                 0      syscalls:sys_enter_getsockopt
+                 0      syscalls:sys_enter_ioctl
+            11,760      context-switches
+    48,087,485,926      instructions
+    19,748,821,029      cycles
+       163,501,138      cache-misses
+       4.000593693 seconds time elapsed
+    18.22%  giong-0  qe-before          [.] ring_core_0_17_14__aes_gcm_enc_update_vaes_avx2
+     8.29%  giong-0  qe-before          [.] <giong_quic::native::conn::Connection>::build_packet
+     5.13%  giong-0  qe-before          [.] <giong_quic::native::conn::Connection>::handle_payload
+     3.17%  giong-0  [kernel.kallsyms]  [k] kernel_init_pages
+     2.59%  giong-0  qe-before          [.] ring_core_0_17_14__aes_hw_ctr32_encrypt_blocks
+     2.56%  giong-0  qe-before          [.] <giong_quic::native::ranges::RangeSet>::remove_below
+     2.33%  giong-0  qe-before          [.] giong_quic::native::packet::seal
+     2.24%  giong-0  qe-before          [.] <giong_quic::native::conn::Connection>::poll_transmit_to
+     2.18%  giong-0  [kernel.kallsyms]  [k] netem_dequeue
+     2.05%  giong-0  qe-before          [.] ring::aead::aes_gcm::seal
+     1.78%  giong-0  [kernel.kallsyms]  [k] _copy_from_iter
+     1.35%  giong-0  qe-before          [.] <rustls::crypto::ring::quic::HeaderProtectionKey>::xor_in_place
+     1.25%  giong-0  [kernel.kallsyms]  [k] read_tsc
+     1.20%  giong-0  qe-before          [.] <giong_quic::drive::State>::process_one
+     1.20%  giong-0  qe-before          [.] ring_core_0_17_14__gcm_ghash_vpclmulqdq_avx2_1
+     1.07%  giong-0  qe-before          [.] <giong_quic::native::stream::SendQueue>::any::<<giong_quic::native::conn::Connection>::frames_to_send::{closure#0}>
+     1.07%  giong-0  [kernel.kallsyms]  [k] amdv1_map_range
+after 20 out/in datagrams before: 364038270 403197637  after 4 s: 364127951 403843113
+== after 20 ms: req_s=486.28 gbit_s=16.348591 p50_us=32701 p99_us=37297 p999_us=46575 max_us=48974 mean_us=32829 srv_cpu_pct=0.0 srv_us_per_req=0.00 srv_ns_per_kib=0.0 cli_cpu_pct=128.5 errors=0 cli_lost_packets=0 cli_congestion_events=0 cli_max_rtt_us=20594 srv_dgrams_per_req=3036.876 srv_acks_per_req=2.006 unfinished=0
+ Performance counter stats for process id '43438':
+            21,437      syscalls:sys_enter_io_uring_enter
+                 0      syscalls:sys_enter_getsockopt
+                 0      syscalls:sys_enter_ioctl
+             8,945      context-switches
+    49,828,033,206      instructions
+    19,984,674,212      cycles
+       187,260,058      cache-misses
+       4.000550436 seconds time elapsed
+    19.49%  giong-0  qe-new             [.] ring_core_0_17_14__aes_gcm_enc_update_vaes_avx2
+     8.54%  giong-0  qe-new             [.] <giong_quic::native::conn::Connection>::build_packet
+     5.00%  giong-0  qe-new             [.] <giong_quic::native::conn::Connection>::handle_payload
+     3.72%  giong-0  [kernel.kallsyms]  [k] kernel_init_pages
+     2.36%  giong-0  [kernel.kallsyms]  [k] _copy_from_iter
+     2.28%  giong-0  qe-new             [.] ring_core_0_17_14__aes_hw_ctr32_encrypt_blocks
+     2.27%  giong-0  qe-new             [.] <giong_quic::native::conn::Connection>::poll_transmit_to
+     2.17%  giong-0  qe-new             [.] giong_quic::native::packet::seal
+     2.08%  giong-0  [kernel.kallsyms]  [k] netem_dequeue
+     1.94%  giong-0  qe-new             [.] ring::aead::aes_gcm::seal
+     1.93%  giong-0  qe-new             [.] <giong_quic::native::ranges::RangeSet>::remove_below
+     1.47%  giong-0  qe-new             [.] <giong_quic::drive::State>::process_one
+     1.07%  giong-0  qe-new             [.] <rustls::crypto::ring::quic::HeaderProtectionKey>::xor_in_place
+     1.07%  giong-0  qe-new             [.] ring_core_0_17_14__gcm_ghash_vpclmulqdq_avx2_1
+     1.05%  giong-0  [kernel.kallsyms]  [k] amdv1_map_range
+api 20 out/in datagrams before: 364517732 406422462  after 4 s: 364611720 406991767
+== api 20 ms: req_s=456.16 gbit_s=15.344508 p50_us=34878 p99_us=42278 p999_us=48003 max_us=50802 mean_us=34986 srv_cpu_pct=0.0 srv_us_per_req=0.00 srv_ns_per_kib=0.0 cli_cpu_pct=116.5 errors=0 cli_lost_packets=0 cli_congestion_events=0 cli_max_rtt_us=21138 srv_dgrams_per_req=3036.566 srv_acks_per_req=2.007 unfinished=0
+ Performance counter stats for process id '43667':
+            11,443      syscalls:sys_enter_io_uring_enter
+                 0      syscalls:sys_enter_getsockopt
+                 0      syscalls:sys_enter_ioctl
+             4,857      context-switches
+    53,353,838,508      instructions
+    20,902,880,223      cycles
+       165,548,246      cache-misses
+       4.000547726 seconds time elapsed
+    18.21%  giong-0  qe-new             [.] ring_core_0_17_14__aes_gcm_enc_update_vaes_avx2
+     6.10%  giong-0  qe-new             [.] <quinn_proto::connection::Connection>::populate_packet
+     4.52%  giong-0  qe-new             [.] <giong_quic::proto::State>::process_one
+     4.51%  giong-0  qe-new             [.] <quinn_proto::connection::packet_builder::PacketBuilder>::finish_and_track
+     3.04%  giong-0  [kernel.kallsyms]  [k] kernel_init_pages
+     2.69%  giong-0  qe-new             [.] ring_core_0_17_14__aes_hw_ctr32_encrypt_blocks
+     2.33%  giong-0  qe-new             [.] <alloc::collections::btree::map::BTreeMap<u64, quinn_proto::connection::spaces::SentPacket>>::remove::<u64>
+     2.18%  giong-0  [kernel.kallsyms]  [k] _copy_from_iter
+     1.82%  giong-0  qe-new             [.] <quinn_proto::connection::Connection>::on_packet_acked
+     1.78%  giong-0  qe-new             [.] <quinn_proto::connection::Connection>::pto_time_and_space
+     1.76%  giong-0  qe-new             [.] ring::aead::aes_gcm::seal
+     1.75%  giong-0  [kernel.kallsyms]  [k] netem_dequeue
+     1.71%  giong-0  qe-new             [.] <quinn_proto::connection::packet_builder::PacketBuilder>::new
+     1.24%  giong-0  qe-new             [.] core::ptr::drop_glue::<tracing::span::EnteredSpan>
+     1.22%  giong-0  qe-new             [.] ring_core_0_17_14__gcm_ghash_vpclmulqdq_avx2_1
+     1.21%  giong-0  qe-new             [.] <quinn_proto::connection::spaces::Retransmits>::is_empty
+     1.20%  giong-0  qe-new             [.] <alloc::collections::btree::map::BTreeMap<u64, u64>>::range::<u64, (core::ops::range::Bound<u64>, core::ops::range::Bound<u64>)>
+     1.06%  giong-0  qe-new             [.] <alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, u64, quinn_proto::connection::spaces::SentPacket, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::KV>>::remove_leaf_kv::<<alloc::collections::btree::map::entry::OccupiedEntry<u64, quinn_proto::connection::spaces::SentPacket>>::remove_kv::{closure#0}, alloc::alloc::Global>
+     1.01%  giong-0  qe-new             [.] <quinn_proto::connection::Connection>::on_ack_received

@@ -49,6 +49,9 @@ fn endpoint(addr: SocketAddr) -> quinn::Endpoint {
     let kind = socket2::Domain::for_address(addr);
     let socket = socket2::Socket::new(kind, socket2::Type::DGRAM, None).unwrap();
     socket.set_reuse_port(true).unwrap();
+    // What giong-quic asks for by itself. quinn leaves it to the program;
+    // with Linux's default the kernel drops datagrams of 128 connections.
+    let _ = socket.set_recv_buffer_size(2 << 20);
     socket.bind(&addr.into()).unwrap();
     quinn::Endpoint::new(
         quinn::EndpointConfig::default(),

@@ -834,6 +834,9 @@ pub struct Pacer {
     tokens: u64,
     /// Beside those: see [`waited`](Self::waited).
     due: u64,
+    /// The bucket ran empty, and nothing goes before a [`batch`](Self::batch)
+    /// is in it.
+    empty: bool,
     last: Option<Instant>,
 }
 
@@ -841,6 +844,12 @@ pub struct Pacer {
 /// millisecond timer. One tick's worth is lost to every timer that fires a
 /// little late, which holds a fast path below its window.
 const PACING_INTERVAL: Duration = Duration::from_millis(2);
+/// What it lets out at once after it was empty, as time at the pacing rate:
+/// half the bucket, so that a timer that fires late loses nothing.
+const PACING_BATCH: Duration = Duration::from_millis(1);
+/// And no more than this part of a round trip: on a path of 5 ms a wait of
+/// one would lengthen a transfer by 3%.
+const PACING_BATCH_RTT: u32 = 32;
 /// The smallest burst the pacer lets out at once, in datagrams.
 pub const PACING_BURST: u64 = 10;
 /// The largest, in datagrams.
@@ -854,9 +863,11 @@ impl Pacer {
         let Pacer {
             tokens,
             due: _,
+            empty,
             last,
         } = self;
         p.u64(tokens);
+        p.flags([empty]);
         p.option_instant(last);
     }
 
@@ -864,6 +875,7 @@ impl Pacer {
         Pacer {
             tokens: 0,
             due: 0,
+            empty: false,
             last: None,
         }
     }
@@ -893,6 +905,17 @@ impl Pacer {
         }
     }
 
+    /// What goes at once after the bucket was empty: the datagrams of `size`
+    /// that the rate sends in `PACING_BATCH` or the 32nd part of a round
+    /// trip, and at least one. A timer for each datagram of a fast path would
+    /// cost a wake-up and a system call for each.
+    fn batch(size: u64, window: u64, rtt: Duration, max_datagram: u64) -> u64 {
+        let wait = PACING_BATCH.min(rtt / PACING_BATCH_RTT);
+        let sent = window as u128 * 5 * wait.as_nanos() / (4 * rtt.as_nanos());
+        let most = Pacer::capacity(window, rtt, max_datagram);
+        ((sent.min(most as u128) as u64) / size * size).max(size)
+    }
+
     /// When a datagram of `size` may go: `None` now, else the time.
     pub fn delay(
         &mut self,
@@ -904,15 +927,21 @@ impl Pacer {
     ) -> Option<Instant> {
         // Enough left: no need for the refill's divisions (the bucket is
         // capped, so refilling later gives the same tokens).
-        if (self.tokens >= size || self.due >= size) && self.last.is_some() {
+        if (self.tokens >= size && !self.empty || self.due >= size) && self.last.is_some() {
             return None;
         }
         self.refill(now, window, rtt, max_datagram);
-        if self.tokens >= size {
+        let rtt = rtt.max(PACING_MIN_RTT);
+        let enough = if self.empty || self.tokens < size {
+            Pacer::batch(size, window, rtt, max_datagram)
+        } else {
+            size
+        };
+        self.empty = self.tokens < enough;
+        if !self.empty {
             return None;
         }
-        let missing = (size - self.tokens) as u128;
-        let rtt = rtt.max(PACING_MIN_RTT);
+        let missing = (enough - self.tokens) as u128;
         let nanos = (missing * 4 * rtt.as_nanos()).div_ceil(window.max(1) as u128 * 5);
         Some(now + Duration::from_nanos(nanos.min(u64::MAX as u128) as u64))
     }
@@ -1571,6 +1600,44 @@ mod tests {
         assert!(p.delay(later, d, w, rtt, d).is_some());
         p.waited(Duration::MAX, w, Duration::ZERO);
         assert_eq!(p.due, w);
+    }
+
+    /// 200 Mbit/s over 100 ms: a datagram every 58 us. A sender woken for each
+    /// makes a system call for each, and so does one that lets what has come
+    /// together go whenever an ACK arrives.
+    #[test]
+    fn a_fast_path_is_paced_in_batches() {
+        let t0 = Instant::now();
+        let mut p = Pacer::new();
+        let (w, rtt, d) = (2_000_000, 100 * MS, 1200);
+        let mut burst = |now| {
+            let mut n = 0;
+            loop {
+                match p.delay(now, d, w, rtt, d) {
+                    None => p.on_sent(d),
+                    Some(t) => return (n, t),
+                }
+                n += 1;
+            }
+        };
+        let (n, next) = burst(t0);
+        assert_eq!(n, 40_000 / d);
+        // 25 bytes in a microsecond: 20 datagrams in 0.96 ms, less the 400
+        // bytes that are left.
+        assert_eq!(next - t0, Duration::from_micros(944));
+        // An ACK before that lets nothing out and moves nothing.
+        assert_eq!(burst(t0 + MS / 2), (0, next));
+        assert_eq!(burst(next).0, 20);
+        // The rate is what it was.
+        let (mut now, mut sent) = (next, 0);
+        while now < next + rtt {
+            let (n, t) = burst(now);
+            (now, sent) = (t, sent + n);
+        }
+        assert!(
+            (w * 122 / 100..w * 128 / 100).contains(&(sent * d)),
+            "{sent}"
+        );
     }
 
     fn counts(ect0: u64, ce: u64) -> Option<Ecn> {

@@ -8026,20 +8026,23 @@ pub(crate) mod tests {
         let mut p = addressed_pair();
         let window = p.server.cc.window();
         let old_cid = p.server.remote_cid;
-        let moved = std::cell::Cell::new(false);
+        // A NAT gives another port to a datagram that goes out: from the first
+        // the client sends after 300,000 bytes on. Until then the server's
+        // reach it at the old one.
+        let moves = std::cell::Cell::new(u64::MAX);
         send_at(
             &mut p,
             1 << 20,
-            |_| {
-                if moved.get() {
+            |c| {
+                if c.spaces[2].next_pn() > moves.get() {
                     at("198.51.100.7:61000")
                 } else {
                     at(CLIENT_AT)
                 }
             },
-            |_, _, got| {
-                if got > 300_000 {
-                    moved.set(true);
+            |c, _, got| {
+                if got > 300_000 && moves.get() == u64::MAX {
+                    moves.set(c.spaces[2].next_pn());
                 }
             },
         );

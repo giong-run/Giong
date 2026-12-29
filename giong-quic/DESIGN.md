@@ -482,6 +482,15 @@ then its fix. By area, what the native engine did wrong or slowly:
 - **Speed.** An ACK cost a pass over everything in flight, and a frame a
   search through the stream's writes from the start: at 1 Gbit/s and 100 ms
   the sender spent most of its time there. Received data was copied twice.
+- **On two machines** (25 Gbit/s, December 2026), which showed what loopback
+  had not. An endpoint kept Linux's receive buffer of 212,992 bytes, and with
+  128 busy connections on a worker more than that comes in one turn of its
+  driver: both engines dropped 7 to 14 times what quinn did. Both ask for 2 MiB
+  now (`common::room_to_receive`). And the pacer, once empty, let a datagram go
+  as soon as there was enough for one, after 32 us at 200 Mbit/s and 100 ms, so
+  that nearly each had a wake-up and a system call: 4,530 cycles for a KiB where
+  quinn-proto took 2,820. It waits for what the rate sends in 1 ms or a 32nd of
+  the round trip: 2,620.
 - **Small requests.** A stream was looked up some twenty times for a request
   of one packet, in a B-tree by the engine and in a SipHash map by the
   driver; it is a hash map with a one-multiply hasher now, asked less often.
