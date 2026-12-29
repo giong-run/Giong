@@ -71,42 +71,99 @@ fn recv_is_cancel_safe_and_loses_no_data() {
     });
 }
 
+/// A buffer that tells when it is freed.
+struct Buf(Vec<u8>, Arc<AtomicBool>);
+
+// SAFETY: the bytes are the `Vec`'s, on the heap, and only change through an
+// operation that owns the buffer.
+unsafe impl giong::IoBuf for Buf {
+    fn as_ptr(&self) -> *const u8 {
+        self.0.as_ptr()
+    }
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+// SAFETY: as above.
+unsafe impl giong::IoBufMut for Buf {
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.0.as_mut_ptr()
+    }
+    fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+    unsafe fn set_init(&mut self, n: usize) {
+        // SAFETY: the caller's promise.
+        unsafe { self.0.set_len(n) }
+    }
+}
+
+impl Drop for Buf {
+    fn drop(&mut self) {
+        self.1.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Lets the worker sleep for two seconds, and tells whether `freed` was set
+/// half a second into that. From another thread: a look of the worker's own
+/// would be a turn, and frees what is left.
+async fn freed_in_a_sleep(freed: Arc<AtomicBool>) -> bool {
+    let look = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        freed.load(Ordering::Relaxed)
+    });
+    sleep(Duration::from_secs(2)).await;
+    look.join().unwrap()
+}
+
 /// What a dropped write held is freed before the worker sleeps, and not when
 /// something wakes it next: a server that gave up its last clients would keep
 /// their answers until then.
 #[test]
 fn a_sleeping_worker_keeps_no_buffer_of_a_dropped_write() {
-    /// Tells when it is freed.
-    struct Buf(Vec<u8>, Arc<AtomicBool>);
-    // SAFETY: the bytes are the `Vec`'s, on the heap, and never change.
-    unsafe impl giong::IoBuf for Buf {
-        fn as_ptr(&self) -> *const u8 {
-            self.0.as_ptr()
-        }
-        fn len(&self) -> usize {
-            self.0.len()
-        }
-    }
-    impl Drop for Buf {
-        fn drop(&mut self) {
-            self.1.store(true, Ordering::Relaxed);
-        }
-    }
-
     giong::block_on(async {
-        let (c, _s) = pair().await;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (mut s, _) = l.accept().unwrap();
         let freed = Arc::new(AtomicBool::new(false));
         // More than the sockets take, so that the write waits.
         let buf = Buf(vec![0; 16 << 20], freed.clone());
         let write = timeout(Duration::from_millis(50), c.write_all(buf));
         assert!(write.await.is_err(), "the sockets took it all");
-        // From another thread: a look of the worker's own would be a turn.
-        let look = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(500));
-            freed.load(Ordering::Relaxed)
-        });
-        sleep(Duration::from_secs(2)).await;
-        assert!(look.join().unwrap(), "the driver kept the buffer");
+        // Windows ends a connection whose send is cancelled, so the driver
+        // lets a send run to its end there: the kernel has the buffer until
+        // the peer has read.
+        if cfg!(windows) {
+            s.set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            // Until nothing more comes: the connection stays open.
+            let end = std::io::copy(&mut s, &mut std::io::sink()).unwrap_err();
+            use std::io::ErrorKind::{TimedOut, WouldBlock};
+            assert!(matches!(end.kind(), TimedOut | WouldBlock), "{end}");
+        }
+        assert!(freed_in_a_sleep(freed).await, "the driver kept the buffer");
+    });
+}
+
+/// The same for a read that was over when it was dropped: the driver has
+/// nothing to wait for, on any platform.
+#[test]
+fn a_sleeping_worker_keeps_no_buffer_of_a_read_that_nobody_asked() {
+    giong::block_on(async {
+        let (c, s) = pair().await;
+        let freed = Arc::new(AtomicBool::new(false));
+        let mut read = Box::pin(s.read(Buf(Vec::with_capacity(64), freed.clone())));
+        std::future::poll_fn(|cx| {
+            assert!(read.as_mut().poll(cx).is_pending(), "nothing was sent");
+            std::task::Poll::Ready(())
+        })
+        .await;
+        c.write_all(&b"hello"[..]).await.0.unwrap();
+        sleep(Duration::from_millis(50)).await;
+        assert!(!freed.load(Ordering::Relaxed));
+        drop(read);
+        assert!(freed_in_a_sleep(freed).await, "the driver kept the buffer");
     });
 }
 
