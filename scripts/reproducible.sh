@@ -23,7 +23,11 @@ work=$(cd "$(mktemp -d)" && pwd -P)
 trap 'rm -rf "$work"' EXIT
 second="$work/another-path/giong"
 mkdir -p "$second"
-git ls-files -z | tar --null -T - -cf - | tar -xf - -C "$second"
+# By way of a file: with a pipe between the two, a reader that ends early, for
+# whatever reason, shows only as the writer's "tar: Write error".
+git ls-files -z | tar --null -T - -cf "$work/sources.tar"
+tar -xf "$work/sources.tar" -C "$second"
+rm "$work/sources.tar"
 first=$(pwd)
 home="$work/cargo-home"
 if [ -n "${REPRODUCIBLE_CARGO_HOME:-}" ]; then
