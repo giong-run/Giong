@@ -495,11 +495,14 @@ pub(crate) mod slow {
         Duration::from_nanos(bytes as u64 * 1_000_000_000 / RATE)
     }
 
-    /// When the socket will be empty, if it is this one.
-    fn busy(sock: &giong::net::UdpSocket) -> Option<Instant> {
+    /// How long the socket still takes from `now` on until it is empty, if it is
+    /// this one. The clock is read once for all that is asked: a thread may be
+    /// kept from its processor between two looks.
+    fn busy(sock: &giong::net::UdpSocket, now: Instant) -> Option<Duration> {
         let (port, busy) = BUSY.get()?;
-        let busy = STANDS.get().map_or(busy, |left| Instant::now() + left);
-        (sock.local_addr().unwrap().port() == port).then_some(busy)
+        let left = STANDS.get();
+        let left = left.unwrap_or_else(|| busy.saturating_duration_since(now));
+        (sock.local_addr().unwrap().port() == port).then_some(left)
     }
 
     pub(crate) fn says(bytes: usize) {
@@ -508,7 +511,7 @@ pub(crate) mod slow {
 
     /// What is still in it.
     pub(crate) fn queued(sock: &giong::net::UdpSocket) -> Option<usize> {
-        let left = leaves(busy(sock)?.saturating_duration_since(Instant::now()));
+        let left = leaves(busy(sock, Instant::now())?);
         Some(SAYS.get().unwrap_or(left))
     }
 
@@ -519,7 +522,7 @@ pub(crate) mod slow {
 
     /// It holds `bytes` from now on.
     pub(crate) fn resize(sock: &giong::net::UdpSocket, bytes: usize) {
-        if busy(sock).is_some() {
+        if busy(sock, Instant::now()).is_some() {
             HOLDS_NOW.set(bytes);
             HELD_LEAST.set(bytes.min(held_least()));
             HELD_MOST.set(bytes.max(held_most()));
@@ -530,12 +533,13 @@ pub(crate) mod slow {
     /// asks first when there is some gets it.
     pub(crate) async fn room(sock: &giong::net::UdpSocket, len: usize) {
         let mut waits = false;
-        while let Some(until) = busy(sock) {
+        loop {
             let now = Instant::now();
-            let (left, full) = (until.saturating_duration_since(now), time(holds()));
+            let Some(left) = busy(sock, now) else { break };
+            let full = time(holds());
             if left < full {
                 let port = sock.local_addr().unwrap().port();
-                BUSY.set(Some((port, until.max(now) + time(len))));
+                BUSY.set(Some((port, now + left + time(len))));
                 break;
             }
             if !waits {
