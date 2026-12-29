@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "giong-grpc-build"
-version = "1.6.41"
+version = "1.6.42"
 dependencies = [
  "prost",
  "prost-types",
