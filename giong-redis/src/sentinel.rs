@@ -541,6 +541,7 @@ pub(crate) async fn watch(
         epoch: Cell::new(0),
         told: all.iter().map(|_| Cell::new(None)).collect(),
         begun: Cell::new(false),
+        unsure: Cell::new(false),
         changed: Cell::new(false),
         primary_is: RefCell::new(primary_is),
         sentinels: &sentinels,
@@ -572,6 +573,10 @@ pub(crate) async fn watch(
 /// sentinels that were set up anew, and a sentinel announces only what is
 /// newer than what it knew: an event is news whatever its epoch, unless a
 /// sentinel that is there knows better.
+///
+/// An event does not tell the epoch either, so the sentinel is asked for it.
+/// Until it answers, the watch only knows a lower bound, which another one
+/// that has not heard of the failover may be above: its answer waits.
 struct Known<'a, F> {
     /// Of the newest configuration that a sentinel told of.
     epoch: Cell<u64>,
@@ -580,6 +585,9 @@ struct Known<'a, F> {
     told: Vec<Cell<Option<u64>>>,
     /// Whether the first sentinel has answered, or could not.
     begun: Cell<bool>,
+    /// Whether a sentinel that announced a failover is being asked for its
+    /// epoch.
+    unsure: Cell<bool>,
     /// Whether any of this changed.
     changed: Cell<bool>,
     primary_is: RefCell<F>,
@@ -645,8 +653,16 @@ impl<F: FnMut((String, u16))> Known<'_, F> {
     }
 
     /// Asks the sentinel, in memory that is there only meanwhile: the watch
-    /// is idle for days.
+    /// is idle for days. The answer can be compared with `epoch`, which takes
+    /// as long as the sentinels that announced a failover need to tell it, at
+    /// most the connect timeout.
     async fn ask(&self, at: &Config) -> Result<Option<Named>, Error> {
+        let named = self.ask_at_once(at).await;
+        self.once(|| !self.unsure.get()).await;
+        named
+    }
+
+    async fn ask_at_once(&self, at: &Config) -> Result<Option<Named>, Error> {
         Box::pin(ask_with_epoch(at, &self.sentinels.master)).await
     }
 
@@ -687,12 +703,19 @@ impl<F: FnMut((String, u16))> Known<'_, F> {
         self.told[i].set(Some(self.epoch.get()));
         self.changed.set(true);
         self.believe(i, primary);
-        if let Ok(Some(Named { epoch: Some(e), .. })) = self.ask(at).await {
-            self.told[i].set(Some(e));
-            if e > self.epoch.get() || !self.is_known_by_another(i) {
-                self.epoch.set(e);
+        // Not by `ask`: the others wait for this answer. So nothing else has
+        // been learnt when it comes, and all of it counts: the primary may
+        // have changed again since the event.
+        self.unsure.set(true);
+        let answer = self.ask_at_once(at).await;
+        self.unsure.set(false);
+        self.changed.set(true);
+        if let Ok(Some(named)) = answer {
+            if let Some(epoch) = named.epoch {
+                self.epoch.set(epoch);
+                self.told[i].set(Some(epoch));
             }
-            self.changed.set(true);
+            self.believe(i, named.primary);
         }
     }
 
