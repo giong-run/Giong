@@ -3333,9 +3333,13 @@ fn a_build_that_dies_before_all_its_listeners_accept_has_not_started() {
         let _stop = StopOnDrop(&dir);
         let port = free_port();
         known_address(&dir, port);
-        // One of a few: a machine that stands still lets the build live past
-        // the 200 ms, and it counts as started then, rightly.
+        // One of a few: on a slow machine a build is still there after the
+        // 200 ms, and it counts as started then, rightly. So each one dies
+        // sooner than the one before, but not within the 30 ms that a build
+        // has whose listeners all accept.
+        let mut late = Vec::new();
         let caught = (0..6).any(|round| {
+            let lives = [100, 90, 80, 70, 60, 60][round];
             dir.write(
                 "src/main.rs",
                 &format!(
@@ -3347,7 +3351,9 @@ fn main() {{
     let fd = fd.split('=').next().unwrap().parse().unwrap();
     let mut ready = unsafe {{ std::os::unix::net::UnixStream::from_raw_fd(fd) }};
     ready.write_all(b"{signs}").unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    std::thread::sleep(std::time::Duration::from_millis({lives}));
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
+    std::fs::write("target/died", now.to_string()).unwrap();
     std::process::exit(3);
 }}
 "#
@@ -3364,9 +3370,17 @@ fn main() {{
             // Every one before it was ready, and died after that.
             let ready = round + usize::from(!caught);
             assert_eq!(events(&dir, "ready"), ready, "{tag}: {v:#}");
+            if !caught {
+                let died = std::fs::read_to_string(dir.join("target/died")).unwrap();
+                let died: i64 = died.parse().unwrap();
+                late.push(event_time(&dir, "ready", round) as i64 - died);
+            }
             caught
         });
-        assert!(caught, "{tag}: every build that died was ready before");
+        assert!(
+            caught,
+            "{tag}: every build was ready before it died, {late:?} ms after its last word"
+        );
     }
 }
 
