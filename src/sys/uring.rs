@@ -89,6 +89,8 @@ pub(crate) mod op {
 const RECV_MULTISHOT: u16 = 1 << 1;
 /// `IORING_RECVSEND_BUNDLE`, in `ioprio` of a receive.
 const RECVSEND_BUNDLE: u16 = 1 << 4;
+/// `IORING_POLL_ADD_MULTI`, in `len` of a poll request.
+const POLL_ADD_MULTI: u32 = 1 << 0;
 /// `IORING_ACCEPT_MULTISHOT`, in `ioprio` of an accept.
 const ACCEPT_MULTISHOT: u16 = 1 << 0;
 /// `IORING_FSYNC_DATASYNC`.
@@ -349,6 +351,17 @@ impl Sqe {
         Self {
             op_flags: events,
             ..Self::new(op::POLL_ADD, fd)
+        }
+    }
+
+    /// [`Sqe::poll_add`] that goes on (`IORING_POLL_ADD_MULTI`): a completion
+    /// for what there is at once, then one each time the file wakes those
+    /// that poll it.
+    #[inline]
+    pub(crate) fn poll_add_multi(fd: RawFd, events: u32) -> Self {
+        Self {
+            len: POLL_ADD_MULTI,
+            ..Self::poll_add(fd, events)
         }
     }
 
@@ -1194,6 +1207,13 @@ mod tests {
                 "poll out",
                 opcode::PollAdd::new(fdt, libc::POLLOUT as u32).build(),
                 Sqe::poll_add(fd, libc::POLLOUT as u32),
+            ),
+            (
+                "poll out multi",
+                opcode::PollAdd::new(fdt, libc::POLLOUT as u32)
+                    .multi(true)
+                    .build(),
+                Sqe::poll_add_multi(fd, libc::POLLOUT as u32),
             ),
             (
                 "connect",

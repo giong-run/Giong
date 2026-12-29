@@ -85,6 +85,8 @@ use crate::driver::{Driver, Io, MultiIo, MultiKind, MultiPoll, RecvKind, ZeroCop
 use crate::error::{raise, Code};
 use crate::executor::KeptWaker;
 use crate::kbox::KernelBox;
+#[cfg(unix)]
+use crate::op::writable;
 use crate::op::Op;
 use crate::runtime::{self, Worker};
 #[cfg(windows)]
@@ -211,6 +213,43 @@ pub(crate) fn send_err(res: i32) -> io::Error {
         return nobufs::exhausted(os_err(res));
     }
     os_err(res)
+}
+
+/// The waits for room of a loop that sends with system calls of its own
+/// (`sendfile`, `splice`), since it last sent something.
+#[cfg(unix)]
+#[derive(Default)]
+struct Refused {
+    /// How often the ring said that there is room, yet the socket took
+    /// nothing.
+    misled: u32,
+}
+
+#[cfg(unix)]
+impl Refused {
+    /// Waits after `EAGAIN` until it is worth another try.
+    ///
+    /// A socket can be writable and refuse all the same: Linux judges the
+    /// first by the socket's own buffer, but at its limit for the memory of
+    /// all TCP sockets it takes nothing more for one whose buffer has a fixed
+    /// size (`SO_SNDBUF`). From the third time in a row on, a pause of 1 ms
+    /// goes by first, doubling up to 32 ms, as the kernel itself pauses in a
+    /// send that blocks.
+    async fn wait(&mut self, fd: RawFd) -> io::Result<()> {
+        let res = writable(fd).await;
+        if res < 0 {
+            return Err(os_err(res));
+        }
+        // The other drivers say 0, and wait for the event.
+        if res > 0 {
+            self.misled += 1;
+            if self.misled > 2 {
+                let pause = Duration::from_millis(1 << (self.misled - 3).min(5));
+                crate::time::sleep(pause).await;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The net layer's part in waiting out a shortage of network buffers on
@@ -1689,6 +1728,7 @@ impl StreamSocket {
         let (mut offset, mut left) = (offset, len);
         let mut since_yield = 0;
         let mut waited = false;
+        let mut refused = Refused::default();
         #[cfg(any(target_os = "macos", giong_inject_enobufs))]
         let mut backoff: Option<nobufs::Backoff> = None;
         while left > 0 {
@@ -1703,6 +1743,7 @@ impl StreamSocket {
                     {
                         backoff = None;
                     }
+                    refused = Refused::default();
                     if std::mem::take(&mut waited) {
                         runtime::with_worker(|w| w.driver.borrow_mut().count_sent_late(fd));
                     }
@@ -1747,11 +1788,7 @@ impl StreamSocket {
                             }
                         }
                         Some(crate::sys::errno::EAGAIN) => {
-                            // SAFETY: the operation has no pointers.
-                            let (res, _, ()) = unsafe { Op::new(Io::Writable { fd }, ()) }.await;
-                            if res < 0 {
-                                return Err(os_err(res));
-                            }
+                            refused.wait(fd).await?;
                             waited = true;
                         }
                         _ => return Err(err),
@@ -1840,7 +1877,8 @@ impl StreamSocket {
     }
 
     /// Sets `O_NONBLOCK`, once. io_uring does not need it for its own
-    /// operations, and stays correct with it (see [`Op`]).
+    /// operations. With it a send gives up if the peer has closed its sending
+    /// side, and [`Op`] then waits for room itself.
     fn set_nonblocking(&self) -> io::Result<()> {
         if !self.nonblocking.get() {
             self.sock.set_nonblocking(true)?;

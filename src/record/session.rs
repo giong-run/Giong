@@ -22,6 +22,8 @@ use super::format::*;
 use crate::buf::RecvBuf;
 use crate::driver::{Driver, Io, MultiIo, MultiKind, MultiPoll, Start, ZeroCopyHold};
 use crate::error::{Code, Error};
+#[cfg(target_os = "linux")]
+use crate::sys::RawSock;
 
 const OFF: u8 = 0;
 const RECORDING: u8 = 1;
@@ -1470,10 +1472,23 @@ fn foreign_slow(what: u8) {
 #[cold]
 #[inline(never)]
 pub(crate) fn start(d: &mut Driver, io: &Io, waker: &Waker) -> Start {
+    start_by(d, io, |d| d.start_now(io, waker))
+}
+
+/// [`start`] for [`Driver::start_room`], which a recording takes for the wait
+/// that it goes on with.
+#[cfg(target_os = "linux")]
+pub(crate) fn start_room(d: &mut Driver, fd: RawSock, for_send: bool, waker: &Waker) -> Start {
+    start_by(d, &Io::Writable { fd }, |d| {
+        d.start_room_now(fd, for_send, waker)
+    })
+}
+
+fn start_by(d: &mut Driver, io: &Io, now: impl FnOnce(&mut Driver) -> Start) -> Start {
     match mode() {
         RECORDING => {
             quiet(1);
-            let start = d.start_now(io, waker);
+            let start = now(d);
             quiet(-1);
             with_rec(|r| r.started(io, &start));
             start

@@ -16,6 +16,8 @@ use giong_http::Server;
 
 use crate::attack::{KIB, MIB};
 use crate::Target;
+#[cfg(target_os = "linux")]
+use crate::LARGE_FILE_LEN;
 
 const MS: Duration = Duration::from_millis(1);
 
@@ -293,6 +295,53 @@ fn pipelined_requests_from_a_client_that_does_not_read() {
     // About 1 KB of answer per 38-byte request: 500 MB if queued.
     target.heap_within(&mark, 2 * MIB, "unread pipelined requests");
     target.cpu_within(&mark, 2_000 * MS, "unread pipelined requests");
+}
+
+/// Clients that ask for a large file, or for a small one and then a large
+/// answer from memory, close their sending side and read nothing. io_uring
+/// reported the closed side at once, each time, room or not (up to Linux
+/// 7.3.4): until December 2026 the server tried again without a pause, one
+/// client took a whole CPU, and as each try counted as a sign of life,
+/// `write_timeout` never ended it.
+#[cfg(target_os = "linux")]
+#[test]
+fn files_for_clients_that_close_their_side_and_do_not_read() {
+    let target = Target::start(Server::new().write_timeout(Duration::from_millis(500)));
+    let large_file = "GET /large HTTP/1.1\r\nHost: x\r\n\r\n".to_owned();
+    let after_a_file = format!(
+        "GET /file?o=0&n=1000 HTTP/1.1\r\nHost: x\r\n\r\n\
+         GET /bytes?n={LARGE_FILE_LEN} HTTP/1.1\r\nHost: x\r\n\r\n"
+    );
+    let client = |requests: &str| {
+        let mut s = target.connect();
+        s.write_all(requests.as_bytes()).unwrap();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        s
+    };
+    for (what, requests, clients, heap) in [
+        ("files not read after a half-close", large_file, 8, MIB),
+        (
+            "an answer behind a file, not read after a half-close",
+            after_a_file,
+            1,
+            LARGE_FILE_LEN + MIB,
+        ),
+    ] {
+        // What the server needs once, for the files and the driver.
+        let _ = read_all(&mut client(&requests), 200 * MS);
+        let mark = target.measure();
+        let mut clients: Vec<_> = (0..clients).map(|_| client(&requests)).collect();
+        std::thread::sleep(Duration::from_secs(2));
+        target.heap_within(&mark, heap, what);
+        // To fill the sockets takes most of it, on an emulated machine 100 ms.
+        target.cpu_within(&mark, 400 * MS, what);
+        for s in &mut clients {
+            let (got, closed) = read_all(s, Duration::from_secs(5));
+            assert!(closed, "{what}: open after the write timeout");
+            let got = got.len() as u64;
+            assert!(got < LARGE_FILE_LEN, "{what}: not given up, {got} B");
+        }
+    }
 }
 
 /// Heads made of many fields, or one huge one: refused with 431 at

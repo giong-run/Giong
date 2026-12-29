@@ -64,8 +64,9 @@ impl Drop for Running {
 /// `/` answers `ok`; `/smuggled` is counted; `/bytes?n=N` answers N
 /// bytes; `/secret?n=N` answers N bytes of [`SECRET`]; `/file?o=O&n=N`
 /// answers N bytes of [`served_file`] from O, whether the file has them
-/// or not, as a handler that trusts a `Range` header would; `/wait` waits
-/// for a minute (as a slow backend would); `/echo` answers with the body.
+/// or not, as a handler that trusts a `Range` header would; `/large`
+/// answers with [`large_file`]; `/wait` waits for a minute (as a slow
+/// backend would); `/echo` answers with the body.
 #[derive(Clone, Default)]
 pub struct App(pub Arc<Seen>);
 
@@ -94,6 +95,10 @@ impl Handler for App {
                 let file = giong::fs::File::open(served_file()).await.unwrap();
                 let (offset, len) = (query_number(&req, "o"), query_number(&req, "n"));
                 Response::new(206).body(giong_http::Body::file_range(file, offset, len))
+            }
+            "/large" => {
+                let file = giong::fs::File::open(large_file()).await.unwrap();
+                Response::new(200).body(giong_http::Body::file_range(file, 0, LARGE_FILE_LEN))
             }
             "/wait" => {
                 giong::time::sleep(Duration::from_secs(60)).await;
@@ -135,6 +140,22 @@ pub fn served_file() -> &'static PathBuf {
         let path = std::env::temp_dir().join(format!("giong-attacks-{}-file", std::process::id()));
         let bytes: Vec<u8> = (0..FILE_LEN).map(file_byte).collect();
         std::fs::write(&path, bytes).unwrap();
+        path
+    })
+}
+
+/// The length of [`large_file`]: more than the sockets of a connection
+/// hold.
+pub const LARGE_FILE_LEN: u64 = 32 << 20;
+
+/// A file of [`LARGE_FILE_LEN`] zeros, all of it a hole, that `/large`
+/// serves.
+pub fn large_file() -> &'static PathBuf {
+    static FILE: OnceLock<PathBuf> = OnceLock::new();
+    FILE.get_or_init(|| {
+        let path = std::env::temp_dir().join(format!("giong-attacks-{}-large", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(LARGE_FILE_LEN).unwrap();
         path
     })
 }
