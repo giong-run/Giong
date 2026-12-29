@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use giong::net::{SendOptions, UdpSocket};
 
+use crate::depth::Depth;
 use crate::engine::wake;
 
 /// Tasks that wait for something, to be woken when it is there.
@@ -160,6 +161,78 @@ impl Line {
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = usize> + '_ {
         self.classes.iter().flatten().map(|&(_, i)| i)
+    }
+}
+
+/// How much a connection has sent at most, since its peer last had
+/// everything, of what goes into a full socket past all that waits: a short
+/// answer whole, or the first of a longer one.
+pub(crate) const SHORT_ANSWER: u64 = 16 << 10;
+
+/// What goes past the batches that wait for a full socket. The kernel says
+/// that there is room only when half of the buffer is, which a short answer
+/// behind such a batch would wait for twice.
+#[derive(Default)]
+pub(crate) struct Past {
+    /// Where the batch goes that waits for room, and how much has gone past it.
+    going: Option<SocketAddr>,
+    gone: usize,
+    /// Bytes that may still go in this turn, as the kernel counts them.
+    room: usize,
+    /// How many could not go at once after all. Nobody follows them.
+    waits: usize,
+}
+
+impl Past {
+    /// The next batch waits, or none does.
+    pub(crate) fn waits_next(&mut self, to: Option<SocketAddr>) {
+        (self.going, self.gone) = (to, 0);
+    }
+
+    /// A turn begins, with the socket full or not.
+    pub(crate) fn turn(&mut self, depth: &Depth, sock: &UdpSocket, full: bool) {
+        let may = full && self.waits == 0;
+        self.room = if may {
+            depth.room_past(sock, self.gone)
+        } else {
+            0
+        };
+    }
+
+    /// So many bytes may go.
+    #[cfg(test)]
+    pub(crate) fn of(room: usize) -> Past {
+        Past {
+            room,
+            ..Past::default()
+        }
+    }
+
+    /// Whether more goes of a connection that has `sent` so much.
+    pub(crate) fn takes(&self, sent: u64) -> bool {
+        self.room > 0 && sent < SHORT_ANSWER
+    }
+
+    /// The same for the first of it, to the peer at `to`: not if some of the
+    /// batches that wait are for the same one, which would take them for lost.
+    pub(crate) fn opens(
+        &self,
+        sent: u64,
+        to: SocketAddr,
+        mut waiting: impl Iterator<Item = SocketAddr>,
+    ) -> bool {
+        self.takes(sent) && self.going != Some(to) && waiting.all(|other| other != to)
+    }
+
+    /// A batch of `bytes` goes.
+    pub(crate) fn took(&mut self, bytes: usize) {
+        self.room = self.room.saturating_sub(made(bytes));
+        self.gone += made(bytes);
+    }
+
+    /// One of them has to wait, or no longer does.
+    pub(crate) fn waits(&mut self, more: bool) {
+        self.waits = if more { self.waits + 1 } else { self.waits - 1 };
     }
 }
 
@@ -346,6 +419,8 @@ pub(crate) mod slow {
         static CHARGED: Cell<bool> = const { Cell::new(false) };
         /// The next send that waits panics.
         static BREAKS: Cell<bool> = const { Cell::new(false) };
+        /// What stays in it, whatever the time is.
+        static STANDS: Cell<Option<Duration>> = const { Cell::new(None) };
     }
 
     /// Says whether it was woken.
@@ -364,6 +439,7 @@ pub(crate) mod slow {
         HELD_LEAST.set(HOLDS);
         HELD_MOST.set(HOLDS);
         SAYS.set(None);
+        STANDS.set(None);
         WAITING.set((0, 0));
         // That is asked for once the test has set the socket free.
         CHARGED.set(CHARGED.get() && port.is_none());
@@ -373,6 +449,13 @@ pub(crate) mod slow {
     pub(crate) fn keeps(bytes: usize, long: Duration) {
         HOLDS_NOW.set(bytes);
         BUSY.set(BUSY.get().map(|(port, _)| (port, Instant::now() + long)));
+    }
+
+    /// It holds only `bytes`, there are `queued` in it, and none leave. What is
+    /// no more than it holds then goes in all the same.
+    pub(crate) fn stands(bytes: usize, queued: usize) {
+        HOLDS_NOW.set(bytes);
+        STANDS.set(Some(time(queued)));
     }
 
     /// Nothing leaves the one on `port`, and nothing goes in.
@@ -409,13 +492,14 @@ pub(crate) mod slow {
         HELD_MOST.get()
     }
 
-    fn time(bytes: usize) -> Duration {
+    pub(crate) fn time(bytes: usize) -> Duration {
         Duration::from_nanos(bytes as u64 * 1_000_000_000 / RATE)
     }
 
     /// When the socket will be empty, if it is this one.
     fn busy(sock: &giong::net::UdpSocket) -> Option<Instant> {
         let (port, busy) = BUSY.get()?;
+        let busy = STANDS.get().map_or(busy, |left| Instant::now() + left);
         (sock.local_addr().unwrap().port() == port).then_some(busy)
     }
 
@@ -562,6 +646,16 @@ mod tests {
         F: Fn(crate::Endpoint, crate::Connection, crate::Connection) -> Fut + Copy + 'static,
         Fut: Future<Output = Result<(), String>>,
     {
+        on_both_with(move |listener, [(ours, theirs)]| f(listener, ours, theirs));
+    }
+
+    /// The same with so many connections, each from a socket of its own.
+    #[cfg(feature = "unstable-native-quic")]
+    fn on_both_with<const N: usize, F, Fut>(f: F)
+    where
+        F: Fn(crate::Endpoint, [(crate::Connection, crate::Connection); N]) -> Fut + Copy + 'static,
+        Fut: Future<Output = Result<(), String>>,
+    {
         use crate::engine::start;
         use crate::{drive, proto, ClientConfig, Endpoint, ServerConfig, TransportConfig};
 
@@ -590,11 +684,14 @@ mod tests {
                 };
                 let listener = bind(Some(&server));
                 let to = listener.local_addr().unwrap();
-                let ep = bind(None);
-                let ours = ep.connect(to, "localhost", &client).await.unwrap();
-                let theirs = listener.accept().await.unwrap();
+                let mut pairs = Vec::new();
+                for _ in 0..N {
+                    let ep = bind(None);
+                    let ours = ep.connect(to, "localhost", &client).await.unwrap();
+                    pairs.push((ours, listener.accept().await.unwrap()));
+                }
                 slow::socket(Some(to.port()));
-                let r = f(listener, ours, theirs).await;
+                let r = f(listener, pairs.try_into().ok().unwrap()).await;
                 assert!(!slow::is_charged());
                 slow::socket(None);
                 r
@@ -866,6 +963,109 @@ mod tests {
             let good = (good || away > 100_000) && most == 1 && built <= 64;
             let what = format!("{most} sends, {built} batches, {holds}, {away}, {stats:?}");
             good.then_some(()).ok_or(what)
+        });
+    }
+
+    /// A short answer does not wait behind what another connection has in
+    /// line for a full socket.
+    #[test]
+    #[cfg(all(feature = "unstable-native-quic", target_os = "linux"))]
+    fn a_short_answer_goes_past_what_waits() {
+        let Some(own) = giong::block_on(async {
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            sock.send_queued().ok()?;
+            sock.send_buffer_size().ok()
+        }) else {
+            return;
+        };
+        on_both_with(
+            move |listener, [(ours, theirs), (other, others)]| async move {
+                // What is left of the handshakes goes first: an answer never
+                // goes past what its own peer is to get.
+                slow::socket(None);
+                giong::time::sleep(Duration::from_millis(60)).await;
+                slow::socket(Some(listener.local_addr().unwrap().port()));
+                // Fuller than full, but by less than such answers may add.
+                slow::stands(80_000, own / 4 * 5);
+                giong::spawn(async move { give(&theirs, 200_000).await });
+                giong::time::sleep(Duration::from_millis(3)).await;
+                let came = std::rc::Rc::new(std::cell::Cell::new(false));
+                let first = giong::spawn({
+                    let came = came.clone();
+                    async move {
+                        let mut rx = ours.accept_uni().await.unwrap();
+                        rx.read().await.unwrap();
+                        came.set(true);
+                        ours
+                    }
+                });
+                giong::spawn(async move { give(&others, 100).await });
+                let short = giong::time::timeout(Duration::from_secs(2), take(&other, 100)).await;
+                let before = short.is_ok() && !came.get();
+                slow::socket(None);
+                first.await.unwrap();
+                before.then_some(()).ok_or(format!("behind it: {short:?}"))
+            },
+        );
+    }
+
+    /// Only the first of an answer, only so much of all, and never past what
+    /// the same peer is to get before.
+    #[test]
+    fn who_goes_past_what_waits() {
+        let at = |n: u16| SocketAddr::from(([203, 0, 113, 1], n));
+        let mut past = Past::of(3_000);
+        past.waits_next(Some(at(1)));
+        let opens = |past: &Past, sent, n| past.opens(sent, at(n), [at(2), at(3)].into_iter());
+        assert!(opens(&past, 0, 4) && opens(&past, SHORT_ANSWER - 1, 4));
+        assert!(!opens(&past, SHORT_ANSWER, 4));
+        assert_eq!([1, 2, 3].map(|n| opens(&past, 0, n)), [false; 3]);
+        past.took(1_200);
+        assert!(past.takes(0));
+        past.took(1_200);
+        assert!(!past.takes(0) && !opens(&past, 0, 4));
+
+        giong::block_on(async {
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            slow::socket(Some(sock.local_addr().unwrap().port()));
+            let depth = Depth::of(100_000, Default::default());
+            for (queued, full, waits, takes) in [
+                (149_999, true, false, true),
+                (150_000, true, false, false),
+                (10_000, true, true, false),
+                (10_000, false, false, false),
+            ] {
+                slow::says(queued);
+                let mut past = Past::default();
+                if waits {
+                    past.waits(true);
+                }
+                past.turn(&depth, &sock, full);
+                assert_eq!(past.takes(0), takes, "{queued} {full} {waits}");
+            }
+            // No batch has more than half of the buffer go past it.
+            slow::says(10_000);
+            let mut past = Past::default();
+            for takes in [true, false] {
+                past.turn(&depth, &sock, true);
+                assert_eq!(past.takes(0), takes);
+                past.took(50_000);
+            }
+            past.waits_next(None);
+            past.turn(&depth, &sock, true);
+            assert!(past.takes(0));
+            // It has room for the time of a send.
+            for (queued, most) in [(99_999, 80_000), (100_000, 200_000)] {
+                slow::socket(Some(sock.local_addr().unwrap().port()));
+                slow::says(queued);
+                if depth.opens(&sock) {
+                    assert_eq!(slow::holds(), 200_000);
+                    depth.is_full_again(&sock);
+                    assert_eq!(slow::holds(), 100_000);
+                }
+                assert_eq!(slow::held_most(), most);
+            }
+            slow::socket(None);
         });
     }
 

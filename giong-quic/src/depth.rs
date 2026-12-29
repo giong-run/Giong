@@ -58,6 +58,18 @@ const LOOK: Duration = Duration::from_millis(100);
 /// Twice as long each time that was too little, and at most `CALM_MOST`.
 const CALM: Duration = Duration::from_secs(1);
 const CALM_MOST: Duration = Duration::from_secs(64);
+/// A socket that is found empty now and then is no reason to hold more, since
+/// all the others' datagrams wait longer for that. It is if all of them were
+/// empty at once, and the interface had nothing to send, for more than this
+/// part of the time; or if one is so often that its worker gets less of the
+/// interface than the others. That is not worth more than the kernel's
+/// buffers, though. So much time may be lost at once if none was for long.
+const IDLE: u32 = 50;
+const BEHIND: u32 = 4;
+const NO_MATTER: Duration = Duration::from_millis(16);
+/// One that is out so many times as soon as it should be has too little: the
+/// interface has become faster.
+const FASTER: u32 = 4;
 /// How long the kernel's buffers stay once more has gone out with [`TIMES`] as
 /// much. Twice as long if that is found again soon after, and at most
 /// `OWN_MOST`.
@@ -161,8 +173,16 @@ struct State {
     changed: Option<Instant>,
     lowered: bool,
     calm: Duration,
-    /// Whether a socket was found empty since they held as little as can be.
+    /// Whether the interface had nothing to send since they held as little as
+    /// can be.
     dry: bool,
+    /// When the last sockets that were found empty all were, how many that is,
+    /// and which time this is; and how much more of that is no matter, as of
+    /// when.
+    empty: Option<(Instant, Instant, usize)>,
+    times: u64,
+    idle: Credit,
+    earned: Option<Instant>,
     phase: Phase,
     /// How many more looks have to find nothing wrong until one that finds
     /// larger buffers better is the first again.
@@ -210,6 +230,10 @@ impl Default for Pool {
                 lowered: false,
                 calm: CALM,
                 dry: false,
+                empty: None,
+                times: 0,
+                idle: Credit::default(),
+                earned: None,
                 phase: Phase::Compare { less: None },
                 doubt: 0,
                 own: OWN,
@@ -217,6 +241,33 @@ impl Default for Pool {
             }),
         }
     }
+}
+
+/// Time that may be lost before it matters.
+#[derive(Clone, Copy, Debug, Default)]
+struct Credit(Duration);
+
+impl Credit {
+    /// One in `part` of that time, in which nothing was lost.
+    fn earns(&mut self, long: Duration, part: u32) {
+        self.0 = (self.0 + long / part).min(NO_MATTER);
+    }
+
+    /// Returns whether so much is too much.
+    fn is_short(&mut self, long: Duration) -> bool {
+        let left = self.0.checked_sub(long);
+        self.0 = left.unwrap_or_default();
+        left.is_none()
+    }
+}
+
+/// What a socket that was found empty says.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ran {
+    /// The interface has nothing to send too often.
+    Idle,
+    /// This socket gets less of it than the others.
+    Behind,
 }
 
 /// One socket's part.
@@ -245,8 +296,13 @@ pub(crate) struct Depth {
     /// was left in the socket. That says nothing the first time after its
     /// buffer became smaller: what it held then went in by larger batches,
     /// and the last goes out as a whole.
-    empty: Option<Instant>,
+    empty: Option<(Instant, Instant)>,
     fresh: bool,
+    /// The last of [`State::times`] this one was empty at, whether it is so too
+    /// often, and how much more is no matter.
+    times: u64,
+    is_behind: bool,
+    behind: Credit,
     /// Bytes the pool counts as gone though the socket may still hold them,
     /// and those that went in since this was last looked at.
     told: i64,
@@ -343,6 +399,9 @@ impl Depth {
             left: 0,
             empty: None,
             fresh: false,
+            times: 0,
+            is_behind: false,
+            behind: Credit::default(),
             told: 0,
             put: 0,
             holds: 0,
@@ -484,11 +543,41 @@ impl Depth {
     pub(crate) fn took(&mut self, sock: &UdpSocket, bytes: usize, datagrams: usize) {
         self.tell(bytes);
         if let Some(waits) = self.waits.take().filter(|_| self.by_pool) {
-            self.found(queued(sock), bytes + datagrams * BESIDE, waits);
+            let queued = queued(sock);
+            self.found(queued, bytes + datagrams * BESIDE, waits, Instant::now());
         }
     }
 
-    fn tell(&mut self, bytes: usize) {
+    /// How much may go into the socket past the batch that waits for room in
+    /// it, when so much has `gone`: half as much as it holds, or that batch
+    /// would wait for as long as others have something to send, and until it
+    /// holds half more than it should. Nothing where it is left alone.
+    pub(crate) fn room_past(&self, sock: &UdpSocket, gone: usize) -> usize {
+        if self.most == 0 {
+            return 0;
+        }
+        let half = self.size / 2;
+        let left = (self.size + half).saturating_sub(queued(sock));
+        left.min(half.saturating_sub(gone))
+    }
+
+    /// The kernel takes more from now on if the socket is full. Who waits for
+    /// room hears nothing of that, as less than half is free. Returns whether
+    /// it is, and [`Depth::is_full_again`] has to be said.
+    pub(crate) fn opens(&self, sock: &UdpSocket) -> bool {
+        let full = queued(sock) >= self.size;
+        if full {
+            resize(sock, 2 * self.size);
+        }
+        full
+    }
+
+    pub(crate) fn is_full_again(&self, sock: &UdpSocket) {
+        resize(sock, self.size);
+    }
+
+    /// The socket took `bytes` in a batch.
+    pub(crate) fn tell(&mut self, bytes: usize) {
         self.holds += bytes as i64;
         self.counts += (bytes + HEAD) as i64;
         self.put += bytes as i64;
@@ -509,10 +598,15 @@ impl Depth {
     }
 
     /// There was room again, and the socket holds `queued` with the batch
-    /// that waited for it `since` then, which counts for `batch` at most.
-    fn found(&mut self, queued: usize, batch: usize, since: Instant) {
-        if queued <= batch && !std::mem::take(&mut self.fresh) {
-            self.empty = Some(since);
+    /// that waited for it `since` then, `until` now, which counts for `batch`
+    /// at most.
+    fn found(&mut self, queued: usize, batch: usize, since: Instant, until: Instant) {
+        let long = until.saturating_duration_since(since);
+        if queued > batch {
+            self.behind.earns(long, BEHIND);
+        } else if !std::mem::take(&mut self.fresh) {
+            self.empty = Some((since, until));
+            self.is_behind |= self.behind.is_short(long);
         }
     }
 
@@ -611,6 +705,29 @@ impl Depth {
         self.pool.holds.fetch_sub(out, Ordering::Relaxed);
     }
 
+    /// Whether that matters that the socket was found empty, and since when a
+    /// batch waited for room in it.
+    fn ran_empty(&mut self, state: &mut State, line: Line) -> Option<(Instant, Ran)> {
+        let (since, until) = self.empty.take()?;
+        let is_behind = std::mem::take(&mut self.is_behind);
+        // One that waited before the last change says nothing about it: all of
+        // them run empty at once when the machine or the interface stands still
+        // for a while.
+        if state.changed.is_some_and(|at| since < at) {
+            return None;
+        }
+        // It should have been out after this long, as all of them hold as much.
+        let holds = self.size * line.parts / self.sized.max(1);
+        let usual = holds as f64 / state.known().max(1) as f64;
+        let long = until.saturating_duration_since(since);
+        let is_faster = long.as_secs_f64() < usual / f64::from(FASTER);
+        let is_idle = state.were_empty(since, until, line.socks, &mut self.times);
+        if is_faster || is_idle {
+            return Some((since, Ran::Idle));
+        }
+        is_behind.then_some((since, Ran::Behind))
+    }
+
     /// What the socket's buffer is to be from now on, if that changes; the
     /// kernel still counts `queued` bytes in it.
     fn next(&mut self, now: Instant, queued: usize, short: bool) -> Option<usize> {
@@ -649,7 +766,9 @@ impl Depth {
         if let Some(mut state) = state {
             let gone = pool.gone.load(Ordering::Relaxed);
             let own = (self.most, self.sized);
-            let (size, limit) = state.look(now, gone, pool.line(), self.empty, own);
+            let line = pool.line();
+            let ran = self.ran_empty(&mut state, line);
+            let (size, limit) = state.look(now, gone, line, ran, own);
             pool.size.store(size, Ordering::Relaxed);
             pool.limit.store(limit, Ordering::Relaxed);
         }
@@ -788,31 +907,57 @@ impl State {
         if rested.unwrap_or(QUIET) >= QUIET {
             self.others = (others, others);
         }
+        if let (Some(rested), Some(earned)) = (rested, &mut self.earned) {
+            *earned += rested;
+        }
         if let (Some(rested), Some((since, gone, ..))) = (rested, &mut self.since) {
             *since += rested;
             *gone -= queued;
         }
     }
 
+    /// A socket was found empty, one of so many in line, `socks`, and has been
+    /// for a time between these. `times` is the last time it said so. Returns
+    /// whether all of them were, for longer than is no matter.
+    fn were_empty(&mut self, a: Instant, b: Instant, socks: usize, times: &mut u64) -> bool {
+        let both = self.empty.filter(|_| *times != self.times);
+        let both = both.map(|(since, until, n)| (since.max(a), until.min(b), n + 1));
+        let (a, b, n) = both.filter(|(a, b, _)| a < b).unwrap_or_else(|| {
+            self.times += 1;
+            (a, b, 1)
+        });
+        (*times, self.empty) = (self.times, Some((a, b, n)));
+        if n < socks {
+            return false;
+        }
+        self.empty = None;
+        self.idle.is_short(b.saturating_duration_since(a))
+    }
+
     /// What [`Pool::size`] and [`Pool::limit`] are to be. `gone` bytes have
-    /// gone out by now, `empty` says a socket had nothing left, and since when
-    /// a batch waited for room in it; `most` is its own buffer, and it counts
-    /// for so many parts, `sized`.
+    /// gone out by now, `ran` says what a socket had nothing left for, and
+    /// since when a batch waited for room in it; `most` is its own buffer, and
+    /// it counts for so many parts, `sized`.
     fn look(
         &mut self,
         now: Instant,
         gone: i64,
         line: Line,
-        empty: Option<Instant>,
+        ran: Option<(Instant, Ran)>,
         (most, sized): (usize, usize),
     ) -> (usize, usize) {
         let parts = line.parts;
-        if let Some(since) = empty {
+        let last = self.earned.replace(now).unwrap_or(now);
+        self.idle.earns(now.saturating_duration_since(last), IDLE);
+        if let Some((since, ran)) = ran {
             // What it cannot get would only have the others hold more.
-            let limit = up_to(self.share(HOLD_MORE, parts), sized, most);
+            let limit = match ran {
+                Ran::Idle => up_to(self.share(HOLD_MORE, parts), sized, most),
+                Ran::Behind => most,
+            };
             let has = up_to(self.limit(parts), sized, most);
             if self.size(parts).saturating_mul(sized).min(has) < limit {
-                self.dry |= self.more(now, since);
+                self.dry |= self.more(now, since) && ran == Ran::Idle;
             }
         }
         if self.hold > HOLD && self.after(now) >= self.calm {
@@ -901,6 +1046,7 @@ impl State {
         }
         self.hold = (self.hold * 2).min(HOLD_MOST);
         self.changed = Some(now);
+        self.idle = Credit::default();
         true
     }
 
@@ -1154,7 +1300,7 @@ mod tests {
                     let waits = s.depth.waits.take();
                     if let Some(waits) = waits.filter(|_| s.depth.by_pool) {
                         let counts = batch + batch.div_ceil(DATAGRAM) * BESIDE;
-                        s.depth.found(s.queued, counts, waits);
+                        s.depth.found(s.queued, counts, waits, now);
                     }
                 }
                 // Of its turns, which follow at once, this many in a step.
@@ -1438,6 +1584,89 @@ mod tests {
         i.sender(&Arc::default(), |_| AT_ONCE);
         i.run(15.0);
         assert_eq!(i.sizes(), [OWN_SIZE]);
+    }
+
+    /// One of several workers that is late now and then finds its socket empty,
+    /// but the interface has the others' to send: they hold no more for that,
+    /// which would only be a longer way for all that is sent. Not if all are,
+    /// or if it is one that is late most of the time.
+    #[test]
+    fn a_socket_empty_now_and_then_is_no_reason_to_hold_more() {
+        for (n, mbit) in cases([(4, 1_000.0), (4, 5_000.0), (8, 1_000.0)]) {
+            let runs = both(2.0, 8.0, |i, pool| {
+                i.rate = Box::new(move |_| mbit * MBIT);
+                for k in 0..n {
+                    // One after the other: 6 ms every 0.5 s.
+                    let begins = 0.5 * f64::from(k) / f64::from(n);
+                    let late = move |t: f64| (6e-3 - (t - begins).rem_euclid(0.5)).max(AT_ONCE);
+                    i.sender(pool, late);
+                }
+            });
+            let what = format!("{n} at {mbit} Mbit/s");
+            no_less(&what, &runs);
+            let [_, mut i] = runs;
+            let soon = (mbit * MBIT * HOLD.as_secs_f64()) as usize / n as usize;
+            let most = soon.clamp(LEAST, OWN_SIZE) * 11 / 10;
+            for _ in 0..150 {
+                i.run(0.02);
+                assert!(
+                    i.sizes().iter().all(|s| *s <= most),
+                    "{what}: {:?}",
+                    i.sizes()
+                );
+            }
+        }
+    }
+
+    /// The interface has nothing to send only while all of them are empty.
+    #[test]
+    fn all_have_to_be_empty_at_once() {
+        let (start, pool) = (Instant::now(), Pool::default());
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut state = pool.state();
+        let mut told = [0; 3];
+        let mut empty = |state: &mut State, i: usize, a, b, socks| {
+            state.were_empty(at(a), at(b), socks, &mut told[i])
+        };
+        // One alone, and the same one twice.
+        assert!(empty(&mut state, 0, 0, 5, 1));
+        assert!(!empty(&mut state, 0, 10, 20, 2));
+        assert!(!empty(&mut state, 0, 21, 30, 2));
+        // The other one before that, and then during it.
+        assert!(!empty(&mut state, 1, 12, 21, 2));
+        assert!(!empty(&mut state, 0, 40, 50, 2));
+        assert!(empty(&mut state, 1, 49, 60, 2));
+        // Three, with a time in common or none.
+        for (last, all) in [((74, 90), true), ((76, 90), false)] {
+            assert!(!empty(&mut state, 0, 70, 80, 3));
+            assert!(!empty(&mut state, 1, 65, 75, 3));
+            assert_eq!(empty(&mut state, 2, last.0, last.1, 3), all);
+        }
+        // So much in so long is no matter.
+        state.idle.earns(IDLE * Duration::from_millis(3), IDLE);
+        assert!(!empty(&mut state, 0, 100, 102, 1));
+        assert!(!empty(&mut state, 0, 110, 111, 1));
+        assert!(empty(&mut state, 0, 120, 121, 1));
+    }
+
+    /// For a socket that gets less than the others no more than the kernel's
+    /// buffer is worth it; for an interface with nothing to send it is.
+    #[test]
+    fn only_an_idle_interface_is_worth_more_than_the_kernels_buffer() {
+        for (ran, sizes) in [(Ran::Behind, [2, 4, 8, 8]), (Ran::Idle, [2, 4, 8, 16])] {
+            let (mut now, pool) = (Instant::now(), Pool::default());
+            let mut state = pool.state();
+            (state.phase, state.best) = (Phase::Little, 25_000_000);
+            for times in sizes {
+                now += Duration::from_millis(1);
+                state.since = None;
+                let own = (8 * 100_000, 1);
+                let (size, limit) = state.look(now, 0, line(1, 1), Some((now, ran)), own);
+                let size = size.min(up_to(limit, 1, own.0));
+                let most = up_to(state.share(HOLD_MORE, 1), 1, own.0);
+                assert_eq!(size, (times * 100_000).min(most), "{ran:?} {times}");
+            }
+        }
     }
 
     /// Whoever has more in a queue shared with others gets more of it: the
@@ -1914,7 +2143,7 @@ mod tests {
         // Each turn follows on a batch that waited so long and then went in.
         let mut turn = |i: usize, since, now, ran_empty: bool| {
             let queued = if ran_empty { 2_000 } else { 9_000 };
-            two[i].found(queued, 5_000, at(since));
+            two[i].found(queued, 5_000, at(since), at(now));
             two[i].next(at(now), queued, false);
             pool.state().hold.as_millis()
         };
@@ -2440,7 +2669,13 @@ mod tests {
         let hold = |state: &mut State, now, empty: bool| {
             // This is not about the rate.
             state.since = None;
-            state.look(now, 0, line(1, 1), empty.then_some(now), (OWN_SIZE, 1));
+            state.look(
+                now,
+                0,
+                line(1, 1),
+                empty.then_some((now, Ran::Idle)),
+                (OWN_SIZE, 1),
+            );
             (state.hold / HOLD.as_millis() as u32, state.calm)
         };
         for times in [2, 4, 8, 16] {
@@ -2478,13 +2713,25 @@ mod tests {
         for times in [2, 4, 4, 4] {
             now += ms;
             state.since = None;
-            state.look(now, 0, line(1, SHORT), Some(now), (OWN_SIZE, SHORT));
+            state.look(
+                now,
+                0,
+                line(1, SHORT),
+                Some((now, Ran::Idle)),
+                (OWN_SIZE, SHORT),
+            );
             assert_eq!(state.hold, times * HOLD);
         }
         // One that waited before all that says nothing about it.
         (state.dry, state.hold) = (false, HOLD);
         state.changed = Some(now + ms);
-        state.look(now + 2 * ms, 0, line(1, 1), Some(now), (OWN_SIZE, 1));
+        state.look(
+            now + 2 * ms,
+            0,
+            line(1, 1),
+            Some((now, Ran::Idle)),
+            (OWN_SIZE, 1),
+        );
         assert!(!state.dry && state.hold == HOLD);
         // What was too soon at one rate need not be at a higher one, and what
         // it held for that is less time now.

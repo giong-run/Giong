@@ -485,6 +485,71 @@ Such an interface does not make a small answer wait behind the downloads of othe
 own socket did, on either engine. The native engine's median is 5 ms instead of 4 beside 20 downloads,
 within the spread of its rounds, and its longest answer 21 ms instead of 514.
 
+### Short answers past what waits
+
+2026-12-29, `base` / `fix`: commit `b482779c` and the one after it, on which a short answer does not
+wait behind the batch that waits for room and one socket that is empty now and then no longer has all
+of them hold twice as much. The first run on [two machines](../two-machines-2026-12/README.md) had
+shown both. `busy` is `BUSY=3000`; medians of 4 rounds, 14 where it says so, the lowest and highest in
+brackets ([`short-answers.txt`](full-socket/short-answers.txt)).
+
+| | Mbit/s | workers | engine | answer, median ms | answer, longest ms | longest connect, ms |
+|---|---|---|---|---|---|---|
+| small | 50 | 1 | quinn-proto | 4 (4-4) / 3 (3-3) | 7 (6-7) / 5 (5-6) | 40 (32-57) / 40 (34-46) |
+| small | 50 | 1 | native | 3 (3-3) / 3 (3-3) | 6 (5-6) / 4 (4-4) | 40 (34-47) / 32 (31-40) |
+| small | 50 | 4 | quinn-proto | 11 (7-16) / 4 (4-4) | 40 (17-48) / 12 (9-25) | 68 (50-89) / 56 (42-70) |
+| small | 50 | 4 | native | 10 (8-11) / 4 (4-4) | 16 (15-22) / 12 (10-12) | 70 (64-75) / 52 (43-72) |
+| small | 200 | 4 | quinn-proto | 9 (8-9) / 3 (2-4) | 17 (10-41) / 6 (5-7) | 56 (46-82) / 26 (19-30) |
+| small | 200 | 4 | native | 17 (16-28) / 2 (2-3) | 51 (26-74) / 5 (3-6) | 66 (27-73) / 24 (15-43) |
+| small | 200 | 1, busy | quinn-proto | 25 (25-26) / 20 (19-21) | 40 (36-44) / 29 (27-31) | 42 (22-42) / 40 (38-42) |
+| small | 200 | 1, busy | native | 26 (24-28) / 20 (18-21) | 38 (35-41) / 31 (30-32) | 32 (26-39) / 36 (35-38) |
+| small | 200 | 4, busy | quinn-proto | 67 (66-67) / 42 (42-42) | 98 (98-99) / 53 (49-59) | 52 (36-70) / 38 (34-41) |
+| small | 200 | 4, busy | native | 66 (65-66) / 42 (36-43) | 101 (101-103) / 52 (48-70) | 56 (36-90) / 34 (27-37) |
+| mid20 | 50 | 1 | quinn-proto | 798 (796-799) / 805 (804-806) | 808 (798-813) / 808 (806-809) | 106 (106-108) / 107 (107-110) |
+| mid20 | 50 | 1 | native | 809 (809-812) / 796 (796-797) | 812 (812-814) / 798 (798-801) | 107 (106-107) / 106 (106-109) |
+| mid20 | 50 | 4 | quinn-proto | 940 (933-960) / 934 (934-937) | 962 (940-1,188) / 943 (941-946) | 126 (122-159) / 111 (110-114) |
+| mid20 | 50 | 4 | native | 962 (955-962) / 932 (931-971) | 978 (966-1,104) / 936 (935-1,207) | 132 (126-134) / 116 (114-136) |
+| mid20 (14) | 200 | 4 | quinn-proto | 901 (846-1,014) / 852 (808-921) | 1,034 (880-2,511) / 884 (820-3,669) | 133 (122-150) / 118 (114-123) |
+| mid20 | 200 | 4 | native | 856 (846-858) / 820 (793-848) | 863 (856-939) / 844 (801-870) | 123 (119-133) / 114 (113-120) |
+| mid20 | 200 | 1, busy | quinn-proto | 910 (905-918) / 908 (892-926) | 954 (929-961) / 953 (901-1,014) | 136 (134-139) / 136 (135-140) |
+| mid20 | 200 | 1, busy | native | 880 (878-891) / 882 (873-887) | 906 (891-917) / 895 (890-904) | 134 (132-137) / 135 (129-136) |
+| mid20 | 200 | 4, busy | quinn-proto | 1,234 (1,227-1,246) / 1,190 (1,151-1,212) | 1,268 (1,261-1,328) / 1,237 (1,211-1,260) | 176 (163-195) / 161 (141-164) |
+| mid20 | 200 | 4, busy | native | 1,188 (1,180-1,240) / 1,166 (1,159-1,190) | 1,248 (1,189-1,297) / 1,212 (1,196-1,246) | 174 (165-188) / 161 (152-163) |
+| mid3 (14) | 50 | 4 | quinn-proto | 828 (804-1,078) / 840 (803-883) | 852 (808-1,408) / 863 (815-893) | 114 (110-194) / 110 (108-114) |
+| mid3 | 50 | 4 | native | 838 (799-888) / 826 (821-829) | 853 (805-892) / 834 (825-836) | 110 (107-114) / 110 (106-110) |
+
+The downloads got the same within the spread of the rounds, 1.1% at most. What is slower: `mid20` at
+50 Mbit/s with one worker on quinn-proto by 7 ms, and `mid3` on it by 12 ms in the median, with less
+spread. Of the 84 answers of 1 MB on quinn-proto at 200 Mbit/s with four workers four took more than
+1.7 s, up to 3.7 s, and five did before, up to 2.5 s: on the veth packets overtake each other, and
+quinn-proto takes them for lost.
+
+With another rate every 20 s, 10 minutes on each engine
+([`short-answers-rates.txt`](full-socket/short-answers-rates.txt)):
+
+| Mbit/s | downloads | phases | 100 bytes, median ms | longest ms | longest connect, ms | 1 MB, longest ms |
+|---|---|---|---|---|---|---|
+| 5 | 1 | 4 | 44 / 42 | 318 / 139 | 231 / 121 | - |
+| 5 | 3 | 4 | 36 / 34 | 507 / 603 | 462 / 461 | - |
+| 5 | 20 | 6 | 146 / 134 | 1,783 / 670 | 1,561 / 696 | 13,818 / 13,710 |
+| 20 | 1 | 2 | 48 / 3 | 162 / 89 | 59 / 50 | 1,007 / 790 |
+| 20 | 3 | 2 | 14 / 5 | 30 / 6 | 18 / 15 | - |
+| 50 | 3 | 4 | 25 / 3 | 216 / 5 | 155 / 6 | - |
+| 50 | 20 | 6 | 30 / 4 | 106 / 21 | 82 / 45 | 3,086 / 2,547 |
+| 100 | 3 | 2 | 26 / 3 | 50 / 6 | 43 / 4 | - |
+| 100 | 20 | 6 | 16 / 3 | 59 / 14 | 72 / 37 | 368 / 299 |
+| 200 | 1 | 8 | 6 / 3 | 48 / 6 | 16 / 6 | 143 / 74 |
+| 200 | 20 | 2 | 10 / 3 | 19 / 7 | 28 / 20 | 164 / 128 |
+
+The median small answer was faster in 41 of the 46 phases with downloads and the same in 3. Two were
+slower, both at 5 Mbit/s beside three downloads: 44 ms instead of 24, and 275 instead of 39. There one
+datagram takes 2.4 ms, and it matters most which of the four workers the connections get.
+
+On an interface that takes turns by connection (`FAIR=1`, four workers, 50 Mbit/s, 3 rounds, at the
+end of `short-answers.txt`) the median small answer beside 20 downloads takes 1 to 4 ms instead of 5
+to 14 on quinn-proto, and 1 instead of 6 to 14 on the native engine; `mid3` is the same within the
+spread of its rounds.
+
 ## Paths that reorder
 
 `path --reorder` holds a share of the datagrams back, in both directions, until 1 to 20 later ones
