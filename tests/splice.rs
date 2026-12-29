@@ -322,3 +322,91 @@ fn repeated_calls_reuse_pipes() {
         assert!(open_fds() <= before.unwrap() + 2, "pipes were not reused");
     });
 }
+
+/// CPU time of this thread.
+#[cfg(target_os = "linux")]
+fn cpu_time() -> Duration {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: writes the timespec it is given.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+}
+
+/// A peer that has closed its sending side, as a client that has asked for
+/// all it wants, and does not read: the file or the stream sent to it waits
+/// without keeping a CPU busy, and arrives whole once the peer reads. So does
+/// what follows a file, which leaves the socket non-blocking: the ring's own
+/// sends then give up as well.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_full_peer_that_has_closed_its_side_costs_no_cpu_time() {
+    const LEN: usize = 16 << 20;
+    let data = payload(LEN, 9);
+    let path =
+        std::env::temp_dir().join(format!("giong-splice-{}-half-closed", std::process::id()));
+    std::fs::write(&path, &data).unwrap();
+    let on_disk = std::fs::File::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    giong::block_on(async {
+        for how in [
+            "send_file",
+            "write_all_vectored after send_file",
+            "splice_to",
+            "splice_to a Unix stream",
+        ] {
+            let (to, peer) = tcp_pair().await;
+            peer.shutdown(Shutdown::Write).unwrap();
+            let (unix, unix_peer) = UnixStream::pair().unwrap();
+            unix_peer.shutdown(Shutdown::Write).unwrap();
+            let (source, from) = tcp_pair().await;
+            let file = giong::fs::File::from_std(on_disk.try_clone().unwrap());
+
+            let whole = LEN as u64;
+            let feed = how.starts_with("splice_to").then(|| {
+                let data = data.clone();
+                giong::spawn(async move { source.write_all(data).await.0 })
+            });
+            let rest = vec![data[1000..5000].to_vec(), data[5000..].to_vec()];
+            let sending = giong::spawn(async move {
+                match how {
+                    "send_file" => to.send_file(&file, 0, whole).await.map(|()| whole),
+                    "write_all_vectored after send_file" => {
+                        to.send_file(&file, 0, 1000).await?;
+                        to.write_all_vectored(rest).await.0.map(|()| whole)
+                    }
+                    "splice_to" => from.splice_to(&to, whole).await,
+                    _ => from.splice_to(&unix, whole).await,
+                }
+            });
+            // Until the sockets hold all they take.
+            sleep(Duration::from_millis(100)).await;
+            let before = cpu_time();
+            sleep(Duration::from_millis(200)).await;
+            let used = cpu_time() - before;
+            assert!(!sending.is_finished(), "{how}: it had not to wait");
+            assert!(
+                used < Duration::from_millis(100),
+                "{how}: {used:?} of CPU time in a wait of 200 ms"
+            );
+
+            let mut got = Vec::with_capacity(LEN);
+            while got.len() < LEN {
+                let buf = Vec::with_capacity(64 * 1024);
+                let (n, buf) = match how {
+                    "splice_to a Unix stream" => unix_peer.read(buf).await,
+                    _ => peer.read(buf).await,
+                };
+                assert_ne!(n.unwrap(), 0, "{how}: cut after {} bytes", got.len());
+                got.extend_from_slice(&buf);
+            }
+            assert!(got == data, "{how}");
+            assert_eq!(sending.await.unwrap().unwrap(), whole);
+            if let Some(feed) = feed {
+                feed.await.unwrap().unwrap();
+            }
+        }
+    });
+}
