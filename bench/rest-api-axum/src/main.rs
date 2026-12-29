@@ -344,6 +344,7 @@ fn main() {
         .block_on(serve());
 }
 
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 async fn serve() {
     let url = var("DATABASE_URL").expect("DATABASE_URL");
     let pg: tokio_postgres::Config = url.parse().expect("DATABASE_URL");

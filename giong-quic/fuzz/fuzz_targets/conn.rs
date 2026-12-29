@@ -52,6 +52,7 @@ const QUEUE: usize = 256;
 /// Fresh configurations for each run, so that a run never depends on the
 /// TLS sessions an earlier one left in a cache (libFuzzer needs every input
 /// to replay alike); the warm-up connection makes resumption part of a run.
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let cert = rustls::pki_types::CertificateDer::from(CERT.to_vec());

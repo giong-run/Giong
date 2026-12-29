@@ -39,6 +39,7 @@ pub fn addr() -> SocketAddr {
     format!("{host}:3012").parse().expect("BENCH_HOST")
 }
 
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

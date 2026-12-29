@@ -115,7 +115,7 @@ impl Native {
     fn new(client: bool, other: SocketAddr, window: u64, work: Work, now: Instant) -> Native {
         let config = native_config(window);
         let tls = (!client).then(|| Arc::new(bench_quic::server_tls()));
-        let mut ep = NEndpoint::new(NConfig::new(config, tls, 0));
+        let mut ep = NEndpoint::new(NConfig::new(config, tls.map(Into::into), 0));
         let conn = client.then(|| {
             ep.connect(
                 now,

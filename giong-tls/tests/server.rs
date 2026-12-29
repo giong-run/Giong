@@ -220,6 +220,7 @@ fn a_requested_client_certificate_may_be_missing() {
 }
 
 #[test]
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn client_certificates_need_an_acceptor_giong_built() {
     use giong_tls::rustls;
     use rustls::pki_types::pem::PemObject;

@@ -125,7 +125,7 @@ fn ring_agrees() {
 
 /// *ring* with this crate's algorithms, whatever the features.
 fn ring_with_ours() -> CryptoProvider {
-    crate::pq::post_quantum(rustls::crypto::ring::default_provider())
+    crate::pq::post_quantum(crate::ring_provider())
 }
 
 /// A P-384 root and a P-384 leaf for `localhost` signed by it.
@@ -437,7 +437,7 @@ fn the_provider_has_our_secp384r1() {
 
 /// *ring* alone with secp384r1 as its only group.
 fn ring_on_p384() -> Arc<CryptoProvider> {
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = crate::ring_provider();
     provider.kx_groups = vec![rustls::crypto::ring::kx_group::SECP384R1];
     Arc::new(provider)
 }

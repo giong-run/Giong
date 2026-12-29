@@ -28,6 +28,7 @@ use super::recovery::EcnCodepoint;
 use super::stream::IdHasher;
 use super::token::{self, ResetKey, TokenKey, TokenLog};
 use super::waiting::{Stage, Waiting};
+use crate::config::ServerTls;
 
 /// What an endpoint is configured with.
 #[derive(Clone, Debug)]
@@ -35,7 +36,7 @@ pub struct EndpointConfig {
     /// For each connection; its `reset_key` is the endpoint's.
     pub conn: Config,
     /// A server's TLS configuration; `None` for a client endpoint.
-    pub server: Option<Arc<rustls::ServerConfig>>,
+    pub server: Option<ServerTls>,
     /// Where the endpoint is, named in its connection IDs: its worker, and
     /// its place among the endpoints that worker has at the address.
     pub home: cid::Home,
@@ -71,7 +72,7 @@ pub struct EndpointConfig {
 
 impl EndpointConfig {
     /// A client endpoint's configuration, or a server's with `server`.
-    pub fn new(conn: Config, server: Option<Arc<rustls::ServerConfig>>, worker: u16) -> Self {
+    pub fn new(conn: Config, server: Option<ServerTls>, worker: u16) -> Self {
         EndpointConfig {
             conn,
             server,
@@ -1285,7 +1286,7 @@ mod tests {
         (sc, cc): (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>),
         tweak: impl FnOnce(&mut EndpointConfig),
     ) -> (Net, Arc<rustls::ClientConfig>) {
-        let mut config = EndpointConfig::new(Config::default(), Some(sc), 1);
+        let mut config = EndpointConfig::new(Config::default(), Some(sc.into()), 1);
         tweak(&mut config);
         let net = Net {
             server: Endpoint::new(config),
@@ -2042,7 +2043,7 @@ mod tests {
 
         let mut names = vec!["localhost".to_string()];
         names.extend((0..100).map(|i| format!("a-long-name-of-a-host-{i:04}.example.com")));
-        let ring = Arc::new(rustls::crypto::ring::default_provider());
+        let ring = Arc::new(crate::config::ring_provider());
         let (mut n, cc) = net_with(configs_with(ring, &names), |_| {});
         // Full handshakes each time: a resumed one sends no certificate.
         let mut full = (*cc).clone();
@@ -2826,7 +2827,7 @@ mod tests {
         let (mut n, cc) = net_with((sc.clone(), cc), |_| {});
         let c = n.connect(cc.clone());
         n.established(c);
-        n.server = Endpoint::new(EndpointConfig::new(Config::default(), Some(sc), 1));
+        n.server = Endpoint::new(EndpointConfig::new(Config::default(), Some(sc.into()), 1));
 
         let c = n.connect(cc);
         let id = n.client.conn(c).open(Dir::Uni).unwrap();

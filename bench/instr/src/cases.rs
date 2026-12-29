@@ -823,6 +823,7 @@ async fn idle(name: &'static str, n: usize, proto: Proto) {
 /// (each with one request but for `http1`), [`IDLE_BATCH`] at a time, each
 /// batch after a line on stdin, prints `done`, and keeps them open until
 /// stdin closes.
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 pub fn idle_client(args: &[String]) {
     use std::io::{BufRead, Write};
     use std::sync::Arc;
@@ -839,13 +840,20 @@ pub fn idle_client(args: &[String]) {
         roots
             .add(rustls::pki_types::CertificateDer::from(der))
             .expect("the test root");
-        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("TLS versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let mut provider = rustls::crypto::ring::default_provider();
+        // As OpenSSL lists them. rustls has secp384r1 first since 0.23.48, for
+        // which the server makes a table of 117 KB once: 59 bytes of each of
+        // the 2,000 connections.
+        provider.kx_groups = vec![
+            rustls::crypto::ring::kx_group::X25519,
+            rustls::crypto::ring::kx_group::SECP256R1,
+            rustls::crypto::ring::kx_group::SECP384R1,
+        ];
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .expect("TLS versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         config.resumption = rustls::client::Resumption::disabled();
         config.alpn_protocols = if proto == "h2-tls" {
             vec![b"h2".to_vec()]

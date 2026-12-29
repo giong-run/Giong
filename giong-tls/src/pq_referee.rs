@@ -188,12 +188,14 @@ mod handshakes {
     }
 
     /// What giong-tls itself builds for a server and for a client.
-    fn giong_server(pki: &Pki) -> Arc<ServerConfig> {
+    fn giong_acceptor(pki: &Pki) -> TlsAcceptor {
         let certificates =
             Certificates::from_pem(pki.cert_pem.as_bytes(), pki.key_pem.as_bytes()).unwrap();
-        TlsAcceptor::with_certificates(&certificates)
-            .unwrap()
-            .config
+        TlsAcceptor::with_certificates(&certificates).unwrap()
+    }
+
+    fn giong_server(pki: &Pki) -> Arc<ServerConfig> {
+        giong_acceptor(pki).config
     }
 
     fn giong_client(pki: &Pki) -> Arc<ClientConfig> {
@@ -294,7 +296,7 @@ mod handshakes {
     }
 
     fn ring_alone() -> CryptoProvider {
-        rustls::crypto::ring::default_provider()
+        crate::ring_provider()
     }
 
     /// *ring* with this crate's group first, whatever the features: the
@@ -318,15 +320,25 @@ mod handshakes {
     }
 
     /// A peer without the group gets X25519 as before, with no extra round
-    /// trip either way.
+    /// trip either way. As OpenSSL before 3.5: rustls since 0.23.48 lists
+    /// secp384r1 first, and its servers since 0.23.49 take it from everyone.
     #[test]
     fn a_classical_peer_gets_x25519_in_one_round_trip() {
+        use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
         let pki = pki();
-        let to_classical = handshake(&giong_client(&pki), &other_server(&pki, ring_alone()));
+        let mut classical = ring_alone();
+        classical.kx_groups = vec![X25519, SECP256R1];
+        let to_classical = handshake(&giong_client(&pki), &other_server(&pki, classical.clone()));
         assert_eq!(to_classical.group, NamedGroup::X25519);
         assert_eq!(to_classical.client_flights, 2);
 
-        let from_classical = handshake(&other_client(&pki, ring_alone()), &giong_server(&pki));
+        classical.kx_groups.push(SECP384R1);
+        let client = other_client(&pki, classical);
+        let mut hello = Vec::new();
+        let name = ServerName::try_from("localhost").unwrap();
+        let mut first = ClientConnection::new(client.clone(), name).unwrap();
+        first.write_tls(&mut hello).unwrap();
+        let from_classical = handshake(&client, &giong_acceptor(&pki).config_for(&hello));
         assert_eq!(from_classical.group, NamedGroup::X25519);
         assert_eq!(from_classical.client_flights, 2);
         assert!(from_classical.hello < 600, "{}", from_classical.hello);
@@ -561,11 +573,11 @@ mod handshakes {
         };
         for _ in 0..20 {
             let outcome = handshake(&other_client(&pki, ours()), &other_server(&pki, aws()));
-            assert_eq!(outcome.group, crate::pq::secp384r1_mlkem1024());
+            assert_eq!(outcome.group, rustls::NamedGroup::secp384r1MLKEM1024);
             assert_eq!(outcome.client_flights, 2);
             assert!(outcome.hello > 1665, "{}", outcome.hello);
             let outcome = handshake(&other_client(&pki, aws()), &other_server(&pki, ours()));
-            assert_eq!(outcome.group, crate::pq::secp384r1_mlkem1024());
+            assert_eq!(outcome.group, rustls::NamedGroup::secp384r1MLKEM1024);
             assert_eq!(outcome.client_flights, 2);
         }
     }
@@ -584,7 +596,7 @@ mod handshakes {
             rustls::crypto::ring::kx_group::X25519,
         ];
         let outcome = handshake(&other_client(&pki, provider), &giong_server(&pki));
-        assert_eq!(outcome.group, crate::pq::secp384r1_mlkem1024());
+        assert_eq!(outcome.group, rustls::NamedGroup::secp384r1MLKEM1024);
         assert_eq!(outcome.client_flights, 2);
         // And the other way: a server that has only this group asks a
         // giong client for its share once (HelloRetryRequest), then
@@ -592,7 +604,7 @@ mod handshakes {
         let mut provider = ring_alone();
         provider.kx_groups = vec![&crate::pq::SECP384R1MLKEM1024];
         let outcome = handshake(&giong_client(&pki), &other_server(&pki, provider));
-        assert_eq!(outcome.group, crate::pq::secp384r1_mlkem1024());
+        assert_eq!(outcome.group, rustls::NamedGroup::secp384r1MLKEM1024);
         assert_eq!(outcome.client_flights, 3);
     }
 }

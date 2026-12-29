@@ -17,6 +17,7 @@ use super::qpack::{self, Encoder};
 use crate::h2::hpack::Index;
 use crate::{Body, Handler, Request, Response, Server, Version};
 
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

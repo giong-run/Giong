@@ -530,12 +530,23 @@ pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 
 #[cfg(not(feature = "post-quantum"))]
 fn base_provider() -> rustls::crypto::CryptoProvider {
-    pq::post_quantum(rustls::crypto::ring::default_provider())
+    pq::post_quantum(ring_provider())
+}
+
+/// *ring*'s algorithms, all of them classical.
+///
+/// rustls calls the function deprecated because of that and has no other way
+/// to its list of signature algorithms; [`pq`] adds the post-quantum ones.
+#[cfg(any(test, not(feature = "post-quantum")))]
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 #[cfg(feature = "post-quantum")]
 fn base_provider() -> rustls::crypto::CryptoProvider {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    pq::fastest_first(&mut provider.kx_groups);
     if pq::kx() == pq::Kx::PostQuantumOnly {
         provider
             .kx_groups
@@ -618,15 +629,70 @@ fn prefers_chacha(hello: &[u8]) -> bool {
     false
 }
 
-/// The two configurations of a [`TlsAcceptor`] built from `certificates`:
-/// the server's cipher suite order (AES-128-GCM first), and a copy in the
-/// client's order, for clients that list ChaCha20 first (see
-/// [`prefers_chacha`]).
+/// [`pq::wants_fast_curve`], of what [`prefers_chacha`] is told.
+fn wants_fast_curve(hello: &[u8]) -> bool {
+    // The record header: handshake(22), the version, the length.
+    let &[22, _, _, a, b, ref message @ ..] = hello else {
+        return false;
+    };
+    let len = usize::from(u16::from_be_bytes([a, b]));
+    pq::wants_fast_curve(&message[..len.min(message.len())])
+}
+
+/// `true` while [`which_config`] may not have seen enough: the client's first
+/// record is not whole. A receive ends anywhere in it, at the end of a segment
+/// or of a receive buffer.
+///
+/// `false` for a client that spreads its ClientHello over several records on
+/// purpose: that takes one look a receive, however many there are, and any of
+/// the configurations suits it.
+fn hello_goes_on(received: &[u8]) -> bool {
+    match received {
+        [22, _, _, a, b, record @ ..] => {
+            // client_hello(1), and no longer than a record may be.
+            let len = usize::from(u16::from_be_bytes([*a, *b]));
+            record.len() < len && len <= 1 << 14 && *record.first().unwrap_or(&1) == 1
+        }
+        short => short.len() < 5 && short.first() == Some(&22),
+    }
+}
+
+/// The configurations of a [`TlsAcceptor`] built from `certificates`, one of
+/// which answers a client by what its ClientHello says ([`which_config`]).
+type ByHello = [Arc<ServerConfig>; 4];
+
+/// Which of [`ByHello`] answers a client whose ClientHello starts with
+/// `hello`.
+fn which_config(hello: &[u8]) -> usize {
+    usize::from(prefers_chacha(hello)) | usize::from(wants_fast_curve(hello)) << 1
+}
+
+/// The configurations [`which_config`] chooses among: the server's cipher
+/// suite order (AES-128-GCM first), a copy in the client's order, for clients
+/// that list ChaCha20 first, and both once more with the fast curves alone.
+/// They share their sessions.
 fn server_configs(
     certificates: Arc<dyn ResolvesServerCert>,
     verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
-) -> io::Result<(ServerConfig, ServerConfig)> {
-    let mut config = ServerConfig::builder_with_provider(provider_aes128_first())
+) -> io::Result<[ServerConfig; 4]> {
+    let provider = provider_aes128_first();
+    let curves = Arc::new(pq::fast_curves_alone(&provider));
+    let [config, chacha] = both_orders(provider, certificates.clone(), verifier.clone())?;
+    let mut others = both_orders(curves, certificates, verifier)?;
+    for other in &mut others {
+        other.session_storage = config.session_storage.clone();
+    }
+    let [other, other_chacha] = others;
+    Ok([config, chacha, other, other_chacha])
+}
+
+/// A configuration in the server's cipher suite order, and in the client's.
+fn both_orders(
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    certificates: Arc<dyn ResolvesServerCert>,
+    verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+) -> io::Result<[ServerConfig; 2]> {
+    let mut config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(tls_error)?
         .with_client_cert_verifier(verifier)
@@ -637,7 +703,7 @@ fn server_configs(
     records::capture::Catcher::install(&mut config);
     let chacha = config.clone();
     config.ignore_client_order = true;
-    Ok((config, chacha))
+    Ok([config, chacha])
 }
 
 /// Turns accepted TCP connections into TLS connections.
@@ -646,11 +712,9 @@ fn server_configs(
 #[derive(Clone)]
 pub struct TlsAcceptor {
     config: Arc<ServerConfig>,
-    /// From [`with_certificates`](Self::with_certificates): `config` picks the server's
-    /// favourite cipher suite (AES-128-GCM), and this copy of it the
-    /// client's, for clients that list ChaCha20 first (see
-    /// [`prefers_chacha`]).
-    chacha: Option<Arc<ServerConfig>>,
+    /// From [`with_certificates`](Self::with_certificates): what answers a
+    /// client, by its ClientHello. The first is `config`.
+    by_hello: Option<Arc<ByHello>>,
     handshake_timeout: Duration,
     ktls: ktls::Plan,
     vault: KeyVault,
@@ -681,7 +745,7 @@ impl TlsAcceptor {
         }
         Self {
             config,
-            chacha: None,
+            by_hello: None,
             handshake_timeout: HANDSHAKE_TIMEOUT,
             ktls: ktls::Plan::Off,
             vault: KeyVault::Off,
@@ -715,11 +779,12 @@ impl TlsAcceptor {
     /// ```
     pub fn with_certificates(certificates: &Certificates) -> io::Result<Self> {
         let verifier = rustls::server::WebPkiClientVerifier::no_client_auth();
-        let (config, chacha) = server_configs(certificates.resolver(), verifier)?;
+        let by_hello = server_configs(certificates.resolver(), verifier)?.map(Arc::new);
         Ok(Self {
-            chacha: Some(Arc::new(chacha)),
             certificates: Some(certificates.clone()),
-            ..Self::with_config(Arc::new(config))
+            config: by_hello[0].clone(),
+            by_hello: Some(Arc::new(by_hello.clone())),
+            ..Self::with_config(by_hello[0].clone())
         })
     }
 
@@ -770,32 +835,36 @@ impl TlsAcceptor {
             builder.allow_unauthenticated()
         };
         let verifier = builder.build().map_err(bad_certificate_data)?;
-        let (mut config, mut chacha) = server_configs(certificates.resolver(), verifier)?;
-        // What the other builder methods set: ALPN, and kTLS's secrets.
-        for new in [&mut config, &mut chacha] {
+        let by_hello = server_configs(certificates.resolver(), verifier)?.map(|mut new| {
+            // What the other builder methods set: ALPN, and kTLS's secrets.
             new.alpn_protocols = self.config.alpn_protocols.clone();
             new.enable_secret_extraction = self.config.enable_secret_extraction;
-        }
-        self.config = Arc::new(config);
-        self.chacha = Some(Arc::new(chacha));
+            Arc::new(new)
+        });
+        self.config = by_hello[0].clone();
+        self.by_hello = Some(Arc::new(by_hello));
         Ok(self)
     }
 
     /// The configuration for a client whose ClientHello starts with
     /// `hello`.
     fn config_for(&self, hello: &[u8]) -> Arc<ServerConfig> {
-        match &self.chacha {
-            Some(chacha) if prefers_chacha(hello) => chacha.clone(),
-            _ => self.config.clone(),
+        match &self.by_hello {
+            Some(by_hello) => by_hello[which_config(hello)].clone(),
+            None => self.config.clone(),
         }
     }
 
     /// Applies `change` to every configuration this acceptor holds.
     fn change_config(&mut self, change: impl Fn(&mut ServerConfig)) {
-        change(Arc::make_mut(&mut self.config));
-        if let Some(chacha) = &mut self.chacha {
-            change(Arc::make_mut(chacha));
+        let Some(by_hello) = &mut self.by_hello else {
+            return change(Arc::make_mut(&mut self.config));
+        };
+        let by_hello = Arc::make_mut(by_hello);
+        for config in by_hello.iter_mut() {
+            change(Arc::make_mut(config));
         }
+        self.config = by_hello[0].clone();
     }
 
     /// The protocols to accept through ALPN, most preferred first, for
@@ -913,7 +982,7 @@ impl TlsAcceptor {
             ktls::Plan::Off => tcp,
             ktls::Plan::Try { required } => {
                 let start =
-                    ktls::Start::Server(self.config.clone(), self.chacha.clone(), kept.cloned());
+                    ktls::Start::Server(self.config.clone(), self.by_hello.clone(), kept.cloned());
                 match ktls::handshake(tcp, start, self.handshake_timeout).await? {
                     ktls::Outcome::Kernel(tls) => return Ok(*tls),
                     ktls::Outcome::Declined(_, e) if *required => return Err(e),
@@ -928,7 +997,7 @@ impl TlsAcceptor {
                 tcp
             }
         };
-        let Some(_) = &self.chacha else {
+        let Some(_) = &self.by_hello else {
             let records = records::allowed(self.config.enable_secret_extraction);
             let conn = UnbufferedServerConnection::new(self.config.clone())
                 .and_then(|c| User::server(c, records, self.vault.wanted()))
@@ -938,8 +1007,8 @@ impl TlsAcceptor {
                 .await?;
             return vault_checked(stream, self.vault);
         };
-        // The configuration depends on the ClientHello: wait for its start,
-        // within the handshake's time.
+        // The configuration depends on the ClientHello: wait for it, within
+        // the handshake's time.
         let started = std::time::Instant::now();
         let first = match timeout(self.handshake_timeout, tcp.recv()).await {
             Ok(first) => first?,
@@ -948,12 +1017,17 @@ impl TlsAcceptor {
         if first.is_empty() {
             return Err(handshake_eof());
         }
+        let limit = self.handshake_timeout;
         let (check, first) = match kept {
-            None => (None, acme::Start::Received(first)),
+            None => {
+                let enough = |received: &[u8]| !hello_goes_on(received);
+                let first = acme::receive_enough(&tcp, first, started, limit, enough);
+                (None, first.await?)
+            }
             Some(kept) => {
-                let limit = self.handshake_timeout;
-                let (hello, first) = acme::wait_for_hello(&tcp, first, started, limit).await?;
-                (acme::config_for(kept, &hello)?, first)
+                let enough = |r: &[u8]| acme::read_hello(r) != acme::Hello::Incomplete;
+                let first = acme::receive_enough(&tcp, first, started, limit, enough).await?;
+                (acme::config_for(kept, &acme::read_hello(&first))?, first)
             }
         };
         let config = check.unwrap_or_else(|| self.config_for(&first));
@@ -1041,8 +1115,9 @@ impl TlsConnector {
             .map_err(tls_error)?
             .with_root_certificates(roots)
             .with_no_client_auth();
-        // See `server_configs`.
+        // See `both_orders`.
         config.enable_secret_extraction = true;
+        config.kx_selector = &pq::FirstShares;
         Ok(Self::with_config(Arc::new(config)))
     }
 
@@ -1098,8 +1173,9 @@ impl TlsConnector {
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AnyName(webpki)))
             .with_no_client_auth();
-        // See `server_configs`.
+        // See `both_orders`.
         config.enable_secret_extraction = true;
+        config.kx_selector = &pq::FirstShares;
         Ok(Self::with_config(Arc::new(config)))
     }
 
@@ -3457,6 +3533,206 @@ mod tests {
         }
         let at = |name| names.iter().position(|n| *n == name).unwrap();
         assert!(at(rustls::NamedGroup::X25519) < at(rustls::NamedGroup::secp384r1));
+    }
+
+    /// The group a client of rustls agrees on with `acceptor`, and how. The
+    /// last `late` bytes of its ClientHello come after the rest.
+    fn agrees(
+        acceptor: &TlsAcceptor,
+        client: Arc<ClientConfig>,
+        late: usize,
+    ) -> (rustls::NamedGroup, rustls::HandshakeKind) {
+        use std::io::{Read, Write};
+        giong::block_on(async {
+            let listener = giong::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = std::thread::spawn(move || {
+                let mut tcp = std::net::TcpStream::connect(addr).unwrap();
+                let name = "localhost".try_into().unwrap();
+                let mut tls = rustls::ClientConnection::new(client, name).unwrap();
+                if late > 0 {
+                    let mut hello = Vec::new();
+                    while tls.wants_write() {
+                        tls.write_tls(&mut hello).unwrap();
+                    }
+                    let (soon, late) = hello.split_at(hello.len() - late);
+                    tcp.set_nodelay(true).unwrap();
+                    tcp.write_all(soon).unwrap();
+                    std::thread::sleep(Duration::from_millis(20));
+                    tcp.write_all(late).unwrap();
+                }
+                let mut stream = rustls::Stream::new(&mut tls, &mut tcp);
+                stream.write_all(b"hi").unwrap();
+                // The server's tickets come before its answer.
+                stream.read_exact(&mut [0; 2]).unwrap();
+                let group = tls.negotiated_key_exchange_group().unwrap().name();
+                (group, tls.handshake_kind().unwrap())
+            });
+            let tcp = listener.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            assert_eq!(&tls.recv().await.unwrap()[..], b"hi");
+            tls.write_all(b"ho".to_vec()).await.0.unwrap();
+            let _gone = tls.recv().await;
+            client.join().unwrap()
+        })
+    }
+
+    /// Since 0.23.49 rustls' servers take secp384r1 wherever a client without
+    /// a post-quantum group offers it, and ask for a share of it in one more
+    /// round trip. This crate's follow the client's order, as before, in the
+    /// process and with the keys in the kernel.
+    #[test]
+    fn a_client_without_a_hybrid_keeps_the_curve_it_lists_first() {
+        use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
+        use rustls::version::{TLS12, TLS13};
+        use rustls::HandshakeKind::{Full, Resumed};
+        use rustls::{CipherSuite, NamedGroup as G};
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let certs = Certificates::from_pem(
+            key.cert.pem().as_bytes(),
+            key.key_pair.serialize_pem().as_bytes(),
+        )
+        .unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(key.cert.der().clone()).unwrap();
+        let roots = Arc::new(roots);
+        let acceptor = TlsAcceptor::with_certificates(&certs).unwrap();
+        for acceptor in [acceptor.clone(), acceptor.ktls(Ktls::Auto).unwrap()] {
+            for (groups, group) in [
+                (&[X25519, SECP256R1, SECP384R1][..], G::X25519),
+                (&[SECP256R1, SECP384R1, X25519], G::secp256r1),
+                (&[SECP384R1, X25519], G::secp384r1),
+                (&[SECP384R1], G::secp384r1),
+            ] {
+                for (version, chacha) in [(&TLS13, false), (&TLS13, true), (&TLS12, false)] {
+                    let mut provider = base_provider();
+                    provider.kx_groups = groups.to_vec();
+                    if chacha {
+                        let last = |s: &rustls::SupportedCipherSuite| {
+                            s.suite() != CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+                        };
+                        provider.cipher_suites.sort_by_key(last);
+                    }
+                    let client = ClientConfig::builder_with_provider(Arc::new(provider))
+                        .with_protocol_versions(&[version])
+                        .unwrap()
+                        .with_root_certificates(roots.clone())
+                        .with_no_client_auth();
+                    let client = Arc::new(client);
+                    let what = format!("{groups:?} {version:?} {chacha} {acceptor:?}");
+                    // `Full`: without a HelloRetryRequest.
+                    assert_eq!(
+                        agrees(&acceptor, client.clone(), 0),
+                        (group, Full),
+                        "{what}"
+                    );
+                    if version.version == TLS13.version {
+                        assert_eq!(agrees(&acceptor, client, 0), (group, Resumed), "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A receive ends anywhere in a ClientHello, where a receive buffer is full
+    /// for one: the server decides once it is there.
+    #[test]
+    fn a_client_hello_in_two_pieces_is_read_whole() {
+        use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
+        use rustls::{HandshakeKind::Full, NamedGroup};
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let pem = (key.cert.pem(), key.key_pair.serialize_pem());
+        let certs = Certificates::from_pem(pem.0.as_bytes(), pem.1.as_bytes()).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(key.cert.der().clone()).unwrap();
+        let mut provider = base_provider();
+        provider.kx_groups = vec![X25519, SECP256R1, SECP384R1];
+        let mut client = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client.resumption = rustls::client::Resumption::disabled();
+        let client = Arc::new(client);
+        let name = "localhost".try_into().unwrap();
+        let mut hello = Vec::new();
+        let mut tls = rustls::ClientConnection::new(client.clone(), name).unwrap();
+        tls.write_tls(&mut hello).unwrap();
+        let len = hello.len();
+        let acceptor = TlsAcceptor::with_certificates(&certs).unwrap();
+        for acceptor in [acceptor.clone(), acceptor.ktls(Ktls::Auto).unwrap()] {
+            for late in [1, len / 2, len - 60, len - 5, len - 1] {
+                let agreed = agrees(&acceptor, client.clone(), late);
+                assert_eq!(agreed, (NamedGroup::X25519, Full), "{late} {acceptor:?}");
+            }
+        }
+        // What is no ClientHello, or never ends, is not waited for.
+        assert!(hello_goes_on(&hello[..len - 1]) && !hello_goes_on(&hello));
+        for other in [
+            &b"GET /"[..],
+            &[21, 3, 3],
+            &[22, 3, 3, 0xff, 0xff, 1],
+            &[22, 3, 3, 0, 9, 2],
+        ] {
+            assert!(!hello_goes_on(other), "{other:?}");
+        }
+    }
+
+    /// Whichever configuration a ClientHello picks: the same protocols, the
+    /// same sessions, and no way in without the certificate that is asked for.
+    #[test]
+    fn what_a_client_lists_changes_nothing_but_suite_and_curve() {
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let pem = key.cert.pem();
+        let certs = Certificates::from_pem(pem.as_bytes(), key.key_pair.serialize_pem().as_bytes());
+        let acceptor = TlsAcceptor::with_certificates(&certs.unwrap())
+            .unwrap()
+            .alpn(&[b"a"])
+            .require_client_cert(pem.as_bytes())
+            .unwrap();
+        for acceptor in [acceptor.clone(), acceptor.alpn(&[b"b", b"a"])] {
+            let by_hello = acceptor.by_hello.as_deref().unwrap();
+            assert!(Arc::ptr_eq(&acceptor.config, &by_hello[0]));
+            for (n, config) in by_hello.iter().enumerate() {
+                assert_eq!(config.alpn_protocols, acceptor.config.alpn_protocols);
+                let sessions = &acceptor.config.session_storage;
+                assert!(Arc::ptr_eq(sessions, &config.session_storage), "{n}");
+                assert!(config.enable_secret_extraction, "{n}");
+                assert_eq!(config.ignore_client_order, n & 1 == 0, "{n}");
+                let p384 = |g: &&dyn rustls::crypto::SupportedKxGroup| {
+                    g.name() == rustls::NamedGroup::secp384r1
+                };
+                let has = config.crypto_provider().kx_groups.iter().any(p384);
+                assert_eq!(
+                    has,
+                    n & 2 == 0 && pq::kx() != pq::Kx::PostQuantumOnly,
+                    "{n}"
+                );
+
+                let connector = TlsConnector::with_root_pem(pem.as_bytes()).unwrap();
+                let name = "localhost".try_into().unwrap();
+                let mut client = rustls::ClientConnection::new(connector.config, name).unwrap();
+                let mut server = rustls::ServerConnection::new(config.clone()).unwrap();
+                let refused = loop {
+                    let mut wire = Vec::new();
+                    while client.wants_write() {
+                        client.write_tls(&mut wire).unwrap();
+                    }
+                    server.read_tls(&mut &wire[..]).unwrap();
+                    if let Err(e) = server.process_new_packets() {
+                        break e;
+                    }
+                    assert!(server.is_handshaking(), "{n}: let in without a certificate");
+                    wire.clear();
+                    while server.wants_write() {
+                        server.write_tls(&mut wire).unwrap();
+                    }
+                    client.read_tls(&mut &wire[..]).unwrap();
+                    client.process_new_packets().unwrap();
+                };
+                assert_eq!(refused, rustls::Error::NoCertificatesPresented, "{n}");
+            }
+        }
     }
 
     #[cfg(feature = "unstable-grants")]

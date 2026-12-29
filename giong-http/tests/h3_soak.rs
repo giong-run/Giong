@@ -34,6 +34,7 @@ use giong_quic::{ClientConfig, Endpoint, ServerConfig};
 /// Client tasks.
 const CLIENTS: usize = 32;
 
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn tls() -> (rustls::ServerConfig, rustls::ClientConfig) {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();

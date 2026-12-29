@@ -16,6 +16,7 @@ use giong_tls::rustls::pki_types::{CertificateDer, ServerName};
 use giong_tls::rustls::{self, ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use giong_tls::{Certificates, HandoffState, TlsAcceptor, TlsStream};
 
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn setup(
     suites: Option<&'static [rustls::SupportedCipherSuite]>,
 ) -> (TlsAcceptor, Arc<ClientConfig>) {

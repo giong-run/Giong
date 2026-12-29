@@ -96,6 +96,7 @@ fn args() -> Args {
     a
 }
 
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn tls_config(ca: &str, alpn: &[u8]) -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     for cert in CertificateDer::pem_file_iter(ca).expect("--ca") {

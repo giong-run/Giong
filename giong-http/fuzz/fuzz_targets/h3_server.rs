@@ -24,6 +24,7 @@ struct Job {
     done: mpsc::Sender<()>,
 }
 
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn tls() -> (rustls::ServerConfig, rustls::ClientConfig) {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();

@@ -47,6 +47,7 @@ use std::time::Instant;
 #[path = "../../../giong-tls/src/pq/mod.rs"]
 mod pq;
 
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {

@@ -34,6 +34,7 @@ pub fn transport() -> quinn_proto::TransportConfig {
 }
 
 /// The TLS side of [`server_config`].
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 pub fn server_tls() -> rustls::ServerConfig {
     let (certs, key) = certificate();
     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -57,6 +58,7 @@ pub fn server_config() -> quinn_proto::ServerConfig {
 }
 
 /// The client accepts any certificate: this is a benchmark on loopback.
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 pub fn client_tls() -> rustls::ClientConfig {
     #[derive(Debug)]
     struct AnyCert(Arc<rustls::crypto::CryptoProvider>);

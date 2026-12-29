@@ -3652,7 +3652,7 @@ mod tests {
             .unwrap()
             .alpn(&[b"t"]);
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = crate::config::ring_provider();
         let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()

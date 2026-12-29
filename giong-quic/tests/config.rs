@@ -108,6 +108,7 @@ fn unusable_certificates_and_keys_are_refused() {
 /// 1.2 in every build with giong-tls.)
 #[cfg(feature = "unstable-rustls")]
 #[test]
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn a_tls_configuration_that_allows_no_tls_1_3_is_refused() {
     use giong_quic::rustls::{self, version::TLS12};
     let provider = || std::sync::Arc::new(rustls::crypto::ring::default_provider());

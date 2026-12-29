@@ -109,6 +109,7 @@ impl Pki {
     }
 }
 
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn provider(suite: Option<SupportedCipherSuite>) -> Arc<CryptoProvider> {
     let mut provider = rustls::crypto::ring::default_provider();
     if let Some(suite) = suite {
