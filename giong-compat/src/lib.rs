@@ -330,8 +330,8 @@ impl<S: Transport> Compat<S> {
     }
 
     /// Hands buffered writes to the stream when a read is about to wait, and
-    /// drives a send this task started (on the epoll driver a send only
-    /// progresses when polled). A failure is kept for the next write.
+    /// drives a send this task started (one that waited for room goes on only
+    /// when polled). A failure is kept for the next write.
     fn send_for_read(&mut self, cx: &mut Context<'_>) {
         let write = &self.write;
         if !matches!(write.state, WriteStatus::Open) {

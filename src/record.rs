@@ -77,5 +77,5 @@ pub(crate) use format::{
     FOREIGN_JOB, FOREIGN_RUN, VALUE_FILE_LEN,
 };
 #[cfg(target_os = "linux")]
-pub(crate) use format::{FLAG_LOOKOUT, FLAG_ROOM};
+pub(crate) use format::{FLAG_LOOKOUT, FLAG_ROOM, FLAG_UDP};
 pub(crate) use session::*;

@@ -2695,6 +2695,10 @@ impl<P: Poller> Readiness<P> {
         mem::take(&mut self.graveyard)
     }
 
+    pub(crate) fn has_graveyard(&self) -> bool {
+        !self.graveyard.is_empty()
+    }
+
     /// Blocking jobs that have not reported yet.
     pub(crate) fn inflight(&self) -> usize {
         self.blocking

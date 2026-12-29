@@ -295,6 +295,43 @@ impl Target {
         self.meter.cpu_within(&mark.mark, optimised, what)
     }
 
+    /// Waits until the server's worker holds `bytes` more than at `mark` and
+    /// has nothing to do any more. A worker in a loop never gets there.
+    pub fn wait_until_idle_with(&self, mark: &TargetMark, bytes: u64, what: &str) {
+        let start = Instant::now();
+        let used_since = || self.meter.cpu_since(&mark.mark).unwrap_or_default();
+        let mut before = used_since();
+        loop {
+            std::thread::sleep(Duration::from_millis(100));
+            let now = used_since();
+            let used = now - before;
+            before = now;
+            let held = self.held_since(mark);
+            if used < Duration::from_millis(10) && held >= bytes as i64 {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "{what}: the side under attack holds {held} of {bytes} bytes and used {used:?} \
+                 of CPU time in the last 100 ms"
+            );
+        }
+    }
+
+    /// Waits until the server's worker holds less than `bytes` more than at
+    /// `mark`.
+    pub fn wait_until_released(&self, mark: &TargetMark, bytes: u64, what: &str) {
+        let start = Instant::now();
+        while self.held_since(mark) >= bytes as i64 {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "{what}: the side under attack still holds {} bytes",
+                self.held_since(mark)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// The server worker's counters.
     fn worker_stats(&self) -> giong::observe::WorkerStats {
         let (tx, rx) = mpsc::channel();

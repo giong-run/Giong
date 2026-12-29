@@ -708,6 +708,15 @@ pub(crate) fn after(start: Instant, duration: Duration) -> Instant {
         .unwrap_or_else(|| start + Duration::from_secs(86400 * 365 * 30))
 }
 
+/// Wakes `waker` once `pause` has gone by on the worker's clock of this turn.
+/// Nothing takes that back: whoever does not wait for it any more is woken for
+/// nothing, once.
+#[cfg(target_os = "linux")]
+pub(crate) fn wake_after(w: &runtime::Worker, pause: Duration, waker: &Waker) {
+    let (at, waker) = (after(w.clock(), pause), waker.clone());
+    w.timers.borrow_mut().insert(at, waker);
+}
+
 /// Completes at `deadline`.
 pub fn sleep_until(deadline: Instant) -> Sleep {
     Sleep {

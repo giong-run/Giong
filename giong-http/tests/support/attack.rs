@@ -23,6 +23,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -164,6 +165,27 @@ impl Meter {
         let stat = std::fs::read_to_string(format!("/proc/self/task/{tid}/schedstat")).ok()?;
         let ns = stat.split_whitespace().next()?.parse().ok()?;
         Some(Duration::from_nanos(ns))
+    }
+
+    /// How many threads of the kernel's work for one io_uring ring now, at
+    /// most: they count among the threads of the process, and all of one ring
+    /// have one name. That is `iou-wrk-` and the id of the ring's thread, but
+    /// in a container not the id seen there, so this may be the ring of
+    /// another test.
+    pub fn kernel_threads() -> usize {
+        let mut of_ring = HashMap::new();
+        for task in std::fs::read_dir("/proc/self/task").unwrap() {
+            // A thread may end meanwhile.
+            let comm = task.and_then(|t| std::fs::read_to_string(t.path().join("comm")));
+            if let Some(ring) = comm
+                .ok()
+                .as_deref()
+                .and_then(|c| c.strip_prefix("iou-wrk-"))
+            {
+                *of_ring.entry(ring.to_owned()).or_insert(0) += 1;
+            }
+        }
+        of_ring.into_values().max().unwrap_or(0)
     }
 
     /// Asserts that the thread held at most `bytes` above `mark`.

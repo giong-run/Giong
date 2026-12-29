@@ -1887,8 +1887,8 @@ impl StreamSocket {
     }
 
     /// Sets `O_NONBLOCK`, once. io_uring does not need it for its own
-    /// operations. With it a send gives up if the peer has closed its sending
-    /// side, and [`Op`] then waits for room itself.
+    /// operations: a send never waits there with or without it, and [`Op`]
+    /// submits a receive again that gave up.
     fn set_nonblocking(&self) -> io::Result<()> {
         if !self.nonblocking.get() {
             self.sock.set_nonblocking(true)?;
@@ -2783,8 +2783,8 @@ impl TcpStream {
     /// A count that moves (and wraps around) whenever a write that found the
     /// socket full sends something later: also when it is polled again
     /// before the system reports the socket writable, which some do only
-    /// once megabytes have gone. `None` where the system does the sending
-    /// itself (io_uring, Windows), or before the stream's first operation.
+    /// once megabytes have gone. `None` where no poll sends before that
+    /// (io_uring, Windows), or before the stream's first operation.
     ///
     /// Hidden from the documentation and outside the semver promise: it
     /// exists for the write timeout of `giong-http`.

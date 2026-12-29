@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use giong_http::Server;
 
-use crate::attack::{KIB, MIB};
+use crate::attack::{Meter, KIB, MIB};
 use crate::Target;
 #[cfg(target_os = "linux")]
 use crate::LARGE_FILE_LEN;
@@ -341,6 +341,48 @@ fn files_for_clients_that_close_their_side_and_do_not_read() {
             let got = got.len() as u64;
             assert!(got < LARGE_FILE_LEN, "{what}: not given up, {got} B");
         }
+    }
+}
+
+/// Clients that ask for a large answer from memory, close their sending side
+/// and read nothing. With io_uring each such answer waited in a thread of the
+/// kernel's until `write_timeout` (up to Linux 7.3.4, December 2026): they
+/// count among the threads the process may have, and with a limit of 100 it
+/// could start none of its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn answers_for_clients_that_close_their_side_and_do_not_read() {
+    const CLIENTS: u64 = 12;
+    const ANSWER: u64 = 6 * MIB;
+    let what = "answers not read after a half-close";
+    let target = Target::start(Server::new().write_timeout(Duration::from_secs(4)));
+    let requests = format!("GET /bytes?n={ANSWER} HTTP/1.1\r\nHost: x\r\n\r\n");
+    let mark = target.measure();
+    let mut clients: Vec<_> = (0..CLIENTS)
+        .map(|_| {
+            let mut s = target.connect();
+            s.write_all(requests.as_bytes()).unwrap();
+            s.shutdown(std::net::Shutdown::Write).unwrap();
+            s
+        })
+        .collect();
+    // Until the sockets hold all they take.
+    target.wait_until_idle_with(&mark, CLIENTS * ANSWER, what);
+    let threads = Meter::kernel_threads();
+    eprintln!("attack cost: {what}: {threads} kernel threads for {CLIENTS} clients");
+    assert!(
+        threads < CLIENTS as usize,
+        "{what}: {threads} kernel threads"
+    );
+    target.heap_within(&mark, CLIENTS * ANSWER + MIB, what);
+    let waiting = target.measure();
+    target.wait_until_released(&mark, ANSWER, what);
+    target.cpu_within(&waiting, 400 * MS, what);
+    for s in &mut clients {
+        let (got, closed) = read_all(s, Duration::from_secs(5));
+        assert!(closed, "{what}: open after the write timeout");
+        let got = got.len() as u64;
+        assert!(got < ANSWER, "{what}: not given up, {got} B");
     }
 }
 

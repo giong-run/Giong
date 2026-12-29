@@ -6,6 +6,8 @@ use std::marker::PhantomData;
 use std::mem;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
 use crate::budget;
 use crate::driver::{Driver, Io, Start, ZeroCopyHold};
@@ -179,10 +181,32 @@ impl<T: 'static> Op<T> {
     }
 }
 
+/// Whether `fd`, the socket of an operation, is one of UDP.
+#[cfg(target_os = "linux")]
+fn is_udp(fd: RawSock) -> bool {
+    // SAFETY: whoever started the operation keeps its socket open until it is
+    // done.
+    let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+    let udp = crate::sys::socket::SockRef::from(&fd).is_udp();
+    #[cfg(feature = "unstable-record")]
+    let udp = crate::record::flag(crate::record::FLAG_UDP, udp);
+    udp
+}
+
 #[cfg(target_os = "linux")]
 impl<T: 'static> Op<T> {
-    /// After `EAGAIN` with `flags`: starts a wait for room if this is a send.
-    /// `false` if the operation is to go again at once.
+    /// After `EAGAIN` with `flags`: sees to it that this is woken when it is
+    /// to go again, if it is a send. `false` if it is to go again at once.
+    ///
+    /// A socket can be writable and refuse all the same: Linux judges the
+    /// first by the socket's own buffer, but at its limit for the memory of
+    /// all TCP sockets it takes nothing more for one whose buffer has a fixed
+    /// size (`SO_SNDBUF`). From the third refusal in a row on, a pause goes by
+    /// between the news of room and the next try: 1 ms, and twice as long each
+    /// time up to 32 ms, much as the kernel itself pauses in a send that
+    /// blocks. Not so for UDP, which takes a datagram whenever it says that
+    /// there is room: one of many sends on a socket is refused there because
+    /// others were first, and would fall behind those that come later.
     #[cold]
     #[inline(never)]
     fn waits_for_room(
@@ -192,12 +216,26 @@ impl<T: 'static> Op<T> {
         flags: u32,
         waker: &std::task::Waker,
     ) -> bool {
-        let fd = match self.io.and_then(|io| io.sends_when_ready()) {
-            Some(fd) if flags & F_ROOM == 0 => fd,
-            _ => return false,
+        let Some(io) = &mut self.io else {
+            return false;
         };
+        let Some(fd) = io.sends_when_ready() else {
+            return false;
+        };
+        if flags & F_ROOM != 0 {
+            let Some(paused) = io.refusals().checked_sub(3) else {
+                return false;
+            };
+            // Nothing is with the driver meanwhile: whoever polls this next
+            // sends.
+            crate::time::wake_after(w, Duration::from_millis(1 << paused.min(5)), waker);
+            return true;
+        }
         match start_room(w, driver, fd, true, waker) {
             Charged::Submitted(key) => {
+                if io.refusals() < 2 || !is_udp(fd) {
+                    io.count_refusal();
+                }
                 self.key = Some(key);
                 self.worker_uid = w.shared.uid;
                 true
@@ -267,13 +305,14 @@ impl<T: 'static> Future for Op<T> {
                 if res == -crate::sys::errno::EAGAIN
                     && this.io.is_some_and(|io| io.waits_when_not_ready())
                 {
-                    // io_uring on a non-blocking socket: it gave up waiting
-                    // (Linux 6.0 and 6.1 do after a second `EAGAIN`). Nothing
-                    // was transferred; submitting again waits afresh.
+                    // Nothing was transferred. A receive: io_uring gave up
+                    // waiting on a non-blocking socket (Linux 6.0 and 6.1 do
+                    // after a second `EAGAIN`), and submitting it again waits
+                    // afresh.
                     //
-                    // A send gives up at once, each time, if the peer has
-                    // closed its sending side, so it goes again only once
-                    // there is room.
+                    // A send: there is no room. It never waits in the ring
+                    // (see `send_flags` in `driver::uring`), but here, and
+                    // goes again once there is.
                     #[cfg(target_os = "linux")]
                     if this.waits_for_room(w, &mut driver, flags, cx.waker()) {
                         return Poll::Pending;
@@ -354,6 +393,8 @@ impl<T: 'static> Drop for Op<T> {
                         graveyard
                             .into_iter()
                             .for_each(crate::executor::drop_quietly);
+                    } else if driver.has_graveyard() {
+                        w.empty_graveyard_before_sleep();
                     }
                 }
                 // Dropped by code the driver runs (a waker's `wake` or

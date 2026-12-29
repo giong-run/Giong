@@ -399,6 +399,11 @@ pub(crate) const ENDS_WAIT_FOR_ROOM: i32 = (libc::POLLOUT | libc::POLLERR | libc
 #[cfg(target_os = "linux")]
 pub(crate) const F_ROOM: u32 = 1 << 14;
 
+/// The bits in the flags of a send that count its refusals
+/// ([`Io::count_refusal`]). None of the flags giong sends with is among them.
+#[cfg(target_os = "linux")]
+pub(crate) const REFUSALS: u32 = 0xF << 20;
+
 /// How [`Driver::start`] dealt with a single-shot operation.
 pub(crate) enum Start {
     /// Finished at once (epoll): `(result, flags)`.
@@ -624,10 +629,6 @@ pub(crate) trait BlockingJob: Send {
 }
 
 impl Io {
-    /// `true` for the socket transfers that wait until they can proceed, so
-    /// that `EAGAIN` from them is never an answer: io_uring returns it when
-    /// the socket is non-blocking and it stopped waiting (see
-    /// [`Op`](crate::op::Op)), and the epoll driver never does.
     /// `true` for operations whose result, when not negative, is a new
     /// descriptor that whoever collects the result must close. When nobody
     /// does (the future was dropped), the driver closes it.
@@ -687,6 +688,32 @@ impl Io {
         .filter(|_| self.waits_when_not_ready())
     }
 
+    /// How often in a row the kernel refused this send for want of room
+    /// ([`count_refusal`](Self::count_refusal)).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn refusals(&self) -> u8 {
+        let flags = match *self {
+            Io::Send { flags, .. } => flags as u32,
+            Io::SendMsg { flags, .. } => flags,
+            _ => 0,
+        };
+        ((flags & REFUSALS) >> REFUSALS.trailing_zeros()) as u8
+    }
+
+    /// Counts a refusal of a stream's send, up to as many as say something:
+    /// in its flags, so that no operation is larger for it. Only the
+    /// io_uring driver sees these, and leaves the count out of what it
+    /// submits.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn count_refusal(&mut self) {
+        let one = 1 << REFUSALS.trailing_zeros();
+        match self {
+            Io::Send { flags, .. } if *flags as u32 & REFUSALS != REFUSALS => *flags += one,
+            Io::SendMsg { flags, .. } if *flags & REFUSALS != REFUSALS => *flags += one as u32,
+            _ => {}
+        }
+    }
+
     /// `true` for the linked operations that, cut by a deadline, did
     /// nothing and can simply be submitted again: everything in
     /// [`links_deadline`](Self::links_deadline) but `connect`, which leaves
@@ -697,6 +724,11 @@ impl Io {
         self.links_deadline() && !matches!(self, Io::Connect { .. })
     }
 
+    /// `true` for the socket transfers that wait until they can proceed, so
+    /// that `EAGAIN` from them is never an answer: io_uring returns it for a
+    /// send that finds no room, and for a receive when the socket is
+    /// non-blocking and it stopped waiting (see [`Op`](crate::op::Op)); the
+    /// epoll driver never does.
     pub(crate) fn waits_when_not_ready(&self) -> bool {
         match *self {
             Io::Recv { .. } | Io::RecvMsg { .. } => true,
@@ -1278,8 +1310,8 @@ impl Driver {
     /// Starts a wait for room in the buffer of socket `fd`, whose peer may
     /// have closed its sending side. A single-shot poll request of io_uring
     /// says so at once, each time, whether asked or not (`POLLRDHUP`; up to
-    /// Linux 7.3.4), and so do the waits inside its sends; this one goes on
-    /// until there is room, or nothing more can be sent.
+    /// Linux 7.3.4); this one goes on until there is room, or nothing more can
+    /// be sent.
     ///
     /// Completes with the events, or `-errno`. If it stands in for a send
     /// (`for_send`), with `-EAGAIN` and [`F_ROOM`] instead of the events: the
@@ -1558,8 +1590,9 @@ impl Driver {
         }
     }
 
-    /// See `Readiness::sent_late`. `None` where the kernel does the sending
-    /// (io_uring, IOCP): polling a send again tells nothing there.
+    /// See `Readiness::sent_late`. `None` with io_uring and IOCP, where a send
+    /// goes again only once the kernel says that there is room, or not at all:
+    /// polling it before that tells nothing there.
     pub(crate) fn sent_late(&self, fd: RawSock) -> Option<u8> {
         match self {
             #[cfg(target_os = "linux")]
@@ -1995,6 +2028,12 @@ impl Driver {
 
     pub(crate) fn take_graveyard(&mut self) -> Vec<Box<dyn Any>> {
         each!(self, d => d.take_graveyard())
+    }
+
+    /// `true` if [`take_graveyard`](Self::take_graveyard) would return
+    /// something.
+    pub(crate) fn has_graveyard(&self) -> bool {
+        each!(self, d => d.has_graveyard())
     }
 
     /// Operations whose final completion is still outstanding.

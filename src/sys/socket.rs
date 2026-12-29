@@ -572,6 +572,15 @@ impl Socket {
         self.get_int(SOL_SOCKET, SO_TYPE).map(Type)
     }
 
+    /// Whether this is a UDP socket.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_udp(&self) -> bool {
+        self.r#type().is_ok_and(|ty| ty == Type::DGRAM)
+            && self
+                .get_int(SOL_SOCKET, libc::SO_DOMAIN)
+                .is_ok_and(|domain| [libc::AF_INET, libc::AF_INET6].contains(&domain))
+    }
+
     /// `SO_ACCEPTCONN`: whether the socket listens.
     #[cfg_attr(not(any(debug_assertions, feature = "dev", test)), allow(dead_code))]
     #[cfg(target_os = "linux")]
@@ -1140,6 +1149,17 @@ mod tests {
         assert_eq!(borrowed.local_addr().unwrap().as_socket(), Some(addr));
         let dup = borrowed.try_clone().unwrap();
         assert_eq!(dup.local_addr().unwrap().as_socket(), Some(addr));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot read SO_TYPE")]
+    fn a_udp_socket_is_told_from_others() {
+        let is_udp = |domain, ty| Socket::new(domain, ty, None).unwrap().is_udp();
+        assert!(is_udp(Domain::IPV4, Type::DGRAM));
+        assert!(!is_udp(Domain::IPV4, Type::STREAM));
+        assert!(!is_udp(Domain::UNIX, Type::DGRAM));
+        assert!(!is_udp(Domain::UNIX, Type::STREAM));
     }
 
     #[test]
