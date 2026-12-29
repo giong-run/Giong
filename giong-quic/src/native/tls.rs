@@ -461,12 +461,17 @@ impl Handshake {
             check_hello(&mut tls.hello, piece)?;
         }
         let conn = &mut tls.conn;
+        let within = match space {
+            SpaceId::Initial => rustls::quic::Space::Initial,
+            SpaceId::Handshake => rustls::quic::Space::Handshake,
+            SpaceId::Data => rustls::quic::Space::ApplicationData,
+        };
         // The error may be one of the application's, from its verifier: what
         // writes the text of it is the application's code too. A panic leaves
         // the session half way. The error ends the connection: nothing drives
         // it any more.
         quietly(|| {
-            let Err(e) = conn.read_hs(piece) else {
+            let Err(e) = conn.read_hs_in_space(piece, within) else {
                 return Ok(());
             };
             if !conn.is_handshaking() && forbidden_by_quic(&e) {

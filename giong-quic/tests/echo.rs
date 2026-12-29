@@ -227,23 +227,25 @@ fn a_wrong_server_name_fails_with_its_code() {
         .unwrap();
 }
 
-/// ChaCha20 alone, offered by both sides (the interop runner's `chacha20`
+/// A provider with ChaCha20 as its only cipher suite.
+fn chacha20_alone() -> Arc<rustls::crypto::CryptoProvider> {
+    let mut p = rustls::crypto::ring::default_provider();
+    p.cipher_suites
+        .retain(|s| s.suite() == rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
+    Arc::new(p)
+}
+
+/// ChaCha20 alone, offered by the client (the interop runner's `chacha20`
 /// case): Initial packets still take AES-128-GCM, which QUIC prescribes
-/// for them whatever the handshake picks, so such configurations are taken.
+/// for them whatever the handshake picks, so such a configuration is taken.
 #[test]
-fn chacha20_alone_on_both_sides() {
-    let chacha = || {
-        let mut p = rustls::crypto::ring::default_provider();
-        p.cipher_suites
-            .retain(|s| s.suite() == rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
-        Arc::new(p)
-    };
+fn a_client_that_offers_chacha20_alone() {
     giong::Builder::new()
         .block_on(async {
             let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
             let der = cert.cert.der().clone();
             let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-            let mut tls = rustls::ServerConfig::builder_with_provider(chacha())
+            let mut tls = rustls::ServerConfig::builder_with_provider(provider())
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .unwrap()
                 .with_no_client_auth()
@@ -260,7 +262,7 @@ fn chacha20_alone_on_both_sides() {
 
             let mut roots = rustls::RootCertStore::empty();
             roots.add(der).unwrap();
-            let mut tls = rustls::ClientConfig::builder_with_provider(chacha())
+            let mut tls = rustls::ClientConfig::builder_with_provider(chacha20_alone())
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .unwrap()
                 .with_root_certificates(roots)
@@ -279,6 +281,28 @@ fn chacha20_alone_on_both_sides() {
             assert_eq!(got, b"ahcahc");
         })
         .unwrap();
+}
+
+/// A server has to have AES-128-GCM for Initial packets: rustls refuses its
+/// connections otherwise, so its configuration is refused before.
+#[test]
+fn a_server_config_without_aes_128_gcm_is_refused() {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+    let mut tls = rustls::ServerConfig::builder_with_provider(chacha20_alone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.der().clone()], key.into())
+        .unwrap();
+    tls.alpn_protocols = vec![ALPN.to_vec()];
+    let e = ServerConfig::new(tls).err().unwrap();
+    assert_eq!(
+        giong::error::code(&e),
+        Some(giong::error::Code::QuicConfig),
+        "{e}"
+    );
+    assert!(e.to_string().contains("TLS13_AES_128_GCM_SHA256"), "{e}");
 }
 
 #[test]
