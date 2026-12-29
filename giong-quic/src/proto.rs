@@ -2704,7 +2704,8 @@ fn handshake_end(d: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::{
-        datagrams, made, send_now, send_waiting, Depth, Line, Send, Waker, ANSWERS_WAITING,
+        datagrams, made, send, send_now, send_past, send_waiting, Depth, Line, Past, Send, Waker,
+        ANSWERS_WAITING,
     };
     use super::{handshake_end, Arc, Bytes, Future, Ordering, Rc, Shared, SocketAddr};
     use crate::common::{slow, MADE_AT_ONCE};
@@ -3158,6 +3159,13 @@ mod tests {
                 c.c.send_stream(id).write(&[7; 100]).unwrap();
                 c.told.burst.store([0, 0, 0, 1 << 20][h], Ordering::Relaxed);
             }
+            // Of a longer one only the first: two datagrams here.
+            let c = st.conn(4);
+            let id = c.c.streams().open(quinn_proto::Dir::Uni).unwrap();
+            c.c.send_stream(id).write(&[7; 5_000]).unwrap();
+            let mtu = usize::from(c.c.current_mtu());
+            let sent = super::SHORT_ANSWER - mtu as u64 - 1;
+            c.told.burst.store(sent, Ordering::Relaxed);
             (st.full, st.slow, st.past) = (true, true, super::Past::of(50_000));
             st.waiting.push_back(super::Send {
                 data: Vec::new(),
@@ -3167,13 +3175,20 @@ mod tests {
                 src: None,
                 past: false,
             });
-            (1..4).for_each(|h| st.mark(h));
-            let sends: Vec<_> = turn(&mut st).iter().map(|s| (s.to, s.past)).collect();
-            assert_eq!(sends, [(at[1], true)]);
-            assert_eq!(st.line.iter().count(), 2);
+            (1..5).for_each(|h| st.mark(h));
+            let mut sends = turn(&mut st);
+            sends.sort_by_key(|s| s.to);
+            let first = sends[1..].iter().map(|s| s.data.len()).sum::<usize>();
+            assert!(first <= 2 * mtu, "{first}");
+            let mut sends: Vec<_> = sends.iter().map(|s| (s.to, s.past)).collect();
+            sends.dedup();
+            assert_eq!(sends, [(at[1], true), (at[4], true)]);
+            assert_eq!(st.line.iter().count(), 3);
             st.waiting.clear();
             (st.full, st.slow, st.past) = (false, false, super::Past::default());
-            assert_eq!(turn(&mut st).len(), 2);
+            let mut to: Vec<_> = turn(&mut st).iter().map(|s| s.to).collect();
+            to.dedup();
+            assert_eq!(to.len(), 3);
             st.conn(3).told.burst.store(0, Ordering::Relaxed);
             for h in 0..N {
                 let c = &mut st.conn(h).c;
@@ -3577,6 +3592,48 @@ mod tests {
                 giong::time::sleep(Duration::from_millis(5)).await;
             }
             assert_eq!((slow::held_most(), slow::holds()), (2 << 20, 1 << 20));
+            slow::socket(None);
+        });
+    }
+
+    /// A batch that goes past the others leaves the socket no larger than it
+    /// was, and says nothing of the one that waits. Once that has gone too, so
+    /// much may go past the next.
+    #[test]
+    fn what_goes_past_the_others_changes_nothing_for_them() {
+        giong::block_on(async {
+            let (sh, _cc) = server_with(1);
+            let to: SocketAddr = "127.0.0.1:9".parse().unwrap();
+            let batch = |past| Send {
+                data: vec![7; 100],
+                to,
+                segment: 0,
+                ecn: 0,
+                src: None,
+                past,
+            };
+            let sock = sh.sock();
+            slow::socket(Some(sh.local_addr().unwrap().port()));
+            {
+                let mut st = sh.st.borrow_mut();
+                st.depth = Depth::less(100_000, Instant::now());
+                slow::stands(100_000, 120_000);
+                st.depth.waits(&sock, Instant::now());
+            }
+            send_past(&sh, &sock, batch(true));
+            assert_eq!((slow::held_most(), slow::holds()), (200_000, 100_000));
+            slow::stands(100_000, 50_000);
+            send(sh.clone(), sock.clone(), batch(true)).await;
+            assert!(sh.st.borrow().depth.is_waiting());
+            send(sh.clone(), sock.clone(), batch(false)).await;
+            assert!(!sh.st.borrow().depth.is_waiting());
+
+            sh.st.borrow_mut().past = Past::of(50_000);
+            sh.st.borrow_mut().past.waits_next(Some(to));
+            let opens = || sh.st.borrow().past.opens(0, to, [].into_iter());
+            assert!(!opens());
+            send_waiting(sh.clone(), sock, async {}).await;
+            assert!(opens());
             slow::socket(None);
         });
     }

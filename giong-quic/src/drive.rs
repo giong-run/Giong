@@ -2371,6 +2371,48 @@ mod tests {
         });
     }
 
+    /// A batch that goes past the others leaves the socket no larger than it
+    /// was, and says nothing of the one that waits. Once that has gone too, so
+    /// much may go past the next.
+    #[test]
+    fn what_goes_past_the_others_changes_nothing_for_them() {
+        giong::block_on(async {
+            let (sh, _s, _ep, _c) = native_pair().await;
+            let to: SocketAddr = "127.0.0.1:9".parse().unwrap();
+            let batch = |past| Send {
+                data: vec![7; 100],
+                to,
+                segment: 0,
+                ecn: 0,
+                src: None,
+                past,
+            };
+            let sock = sh.sock();
+            slow::socket(Some(sh.local_addr().unwrap().port()));
+            {
+                let mut st = sh.st.borrow_mut();
+                st.depth = Depth::less(100_000, Instant::now());
+                slow::stands(100_000, 120_000);
+                st.depth.waits(&sock, Instant::now());
+            }
+            send_past(&sh, &sock, batch(true));
+            assert_eq!((slow::held_most(), slow::holds()), (200_000, 100_000));
+            slow::stands(100_000, 50_000);
+            send(sh.clone(), sock.clone(), batch(true)).await;
+            assert!(sh.st.borrow().depth.is_waiting());
+            send(sh.clone(), sock.clone(), batch(false)).await;
+            assert!(!sh.st.borrow().depth.is_waiting());
+
+            sh.st.borrow_mut().past = Past::of(50_000);
+            sh.st.borrow_mut().past.waits_next(Some(to));
+            let opens = || sh.st.borrow().past.opens(0, to, [].into_iter());
+            assert!(!opens());
+            send_waiting(sh.clone(), sock, async {}).await;
+            assert!(opens());
+            slow::socket(None);
+        });
+    }
+
     /// A short answer does not wait for all that a full socket holds: that
     /// one is to hold more at once, and not less when it has gone.
     #[test]

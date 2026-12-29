@@ -1649,6 +1649,27 @@ mod tests {
         assert!(empty(&mut state, 0, 120, 121, 1));
     }
 
+    /// What is no matter is a part of the time in which connections wait in
+    /// line, and was one of what the sockets held then.
+    #[test]
+    fn only_time_in_line_counts_and_only_since_the_last_change() {
+        let (mut now, pool) = (Instant::now(), Pool::default());
+        let mut state = pool.state();
+        let look = |state: &mut State, now| state.look(now, 0, line(1, 1), None, (800_000, 1));
+        let ms = Duration::from_millis(1);
+        look(&mut state, now);
+        state.rests(now, 0);
+        now += 200 * ms;
+        state.goes_on(now, 0, 0);
+        look(&mut state, now);
+        assert_eq!(state.idle.0, Duration::ZERO);
+        now += 100 * ms;
+        look(&mut state, now);
+        assert_eq!(state.idle.0, 2 * ms);
+        assert!(state.more(now, now));
+        assert_eq!(state.idle.0, Duration::ZERO);
+    }
+
     /// For a socket that gets less than the others no more than the kernel's
     /// buffer is worth it; for an interface with nothing to send it is.
     #[test]

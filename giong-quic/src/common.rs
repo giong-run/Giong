@@ -453,7 +453,6 @@ pub(crate) mod slow {
 
     /// It holds only `bytes`, there are `queued` in it, and none leave. What is
     /// no more than it holds then goes in all the same.
-    #[cfg(target_os = "linux")] // Its only test needs that.
     pub(crate) fn stands(bytes: usize, queued: usize) {
         HOLDS_NOW.set(bytes);
         STANDS.set(Some(time(queued)));
@@ -1003,9 +1002,12 @@ mod tests {
                 giong::spawn(async move { give(&others, 100).await });
                 let short = giong::time::timeout(Duration::from_secs(2), take(&other, 100)).await;
                 let before = short.is_ok() && !came.get();
+                let holds = (slow::held_most(), slow::holds());
                 slow::socket(None);
                 first.await.unwrap();
-                before.then_some(()).ok_or(format!("behind it: {short:?}"))
+                // It was larger only for the time of the send.
+                let good = before && holds.0 >= 2 * holds.1;
+                good.then_some(()).ok_or(format!("{short:?}, {holds:?}"))
             },
         );
     }
