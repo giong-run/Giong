@@ -295,6 +295,13 @@ pub trait Transport: 'static {
         None
     }
 
+    /// [`taken`](Self::taken) where that is the system's own count of the
+    /// bytes the peer acknowledged. Not part of the API.
+    #[doc(hidden)]
+    fn acknowledged(&self) -> Option<u32> {
+        None
+    }
+
     /// Sends all of `buf` and hands it back.
     fn write_all(&self, buf: Vec<u8>) -> impl Future<Output = (io::Result<()>, Vec<u8>)>;
 
@@ -475,11 +482,13 @@ impl Transport for TcpStream {
     }
 
     fn taken(&self) -> Option<u32> {
-        #[cfg(target_os = "linux")]
-        if let Some(taken) = stall::taken(fd_of(self)) {
-            return Some(taken);
-        }
-        self.sent_late().map(u32::from)
+        let late = || self.sent_late().map(u32::from);
+        self.acknowledged().or_else(late)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn acknowledged(&self) -> Option<u32> {
+        stall::taken(fd_of(self))
     }
 
     fn write_all(&self, buf: Vec<u8>) -> impl Future<Output = (io::Result<()>, Vec<u8>)> {
@@ -583,6 +592,10 @@ impl Transport for giong_tls::TlsStream {
 
     fn taken(&self) -> Option<u32> {
         Transport::taken(self.tcp())
+    }
+
+    fn acknowledged(&self) -> Option<u32> {
+        self.tcp().acknowledged()
     }
 
     fn write_all(&self, buf: Vec<u8>) -> impl Future<Output = (io::Result<()>, Vec<u8>)> {
@@ -2965,19 +2978,21 @@ fn fd_of<S>(_: &S) -> i32 {
 /// A transport's write only completes, so its progress is seen from outside:
 /// a write future that returns `Pending` waits for the socket, and is polled
 /// again when the socket took bytes (a send completed, or the socket became
-/// writable). So every poll after the first that the alarm did not cause is
-/// progress. Something else waking the connection's task counts as progress
-/// too, which can only make the wait longer, by the timeout at most for each
-/// such wake. A client that takes less than the kernel wants gone before it
-/// reports the socket writable is seen by asking the kernel (see
-/// [`Stall`]). A write done at its first poll does not touch the alarm.
+/// writable). So where the kernel does not say what the client took, every
+/// poll after the first that the alarm did not cause is progress. Something
+/// else waking the connection's task counts as progress too, which can only
+/// make the wait longer, by the timeout at most for each such wake. Where the
+/// kernel says it (see [`Stall`]), only that counts: it shows a client that
+/// takes less than the kernel wants gone before it reports the socket
+/// writable, and one that takes nothing, however often the write is polled.
+/// A write done at its first poll does not touch the alarm.
 ///
 /// The wait is on the connection's alarm (the one its reads wait on), not a
 /// timer of its own: a write that waits once, as every write does while a
 /// busy worker batches its sends, then only moves the alarm's deadline
 /// instead of arming a timer and cancelling it. The alarm is left armed
 /// after the write, as after a read (see `recv_until`), and a shutdown wakes
-/// it, which counts as progress here: a write goes on through a shutdown.
+/// it, which does not end the write: it goes on through a shutdown.
 ///
 /// A future of its own, not an `async fn`: it lives in every connection's
 /// future, and an `async fn` would keep the write future twice.
@@ -3017,8 +3032,9 @@ impl<T: Transport, F: Future> Future for UntilStalled<'_, T, F> {
         let now = giong::time::turn_clock();
         let timeout = this.conn.cfg.write_timeout;
         let stall = match &mut this.stall {
-            // The alarm went off: time to look at the socket.
-            Some(stall) if now >= stall.look_at() => stall,
+            // The alarm went off: time to look at the socket. Or it did not,
+            // and what the client takes will tell.
+            Some(stall) if now >= stall.look_at() || stall.counts() => stall,
             // The write waits for the first time, or moved: count from now,
             // which only changes the deadline the alarm keeps.
             stall => stall.insert(Stall::new(now, timeout)),
@@ -3026,7 +3042,7 @@ impl<T: Transport, F: Future> Future for UntilStalled<'_, T, F> {
         let mut alarm = this.conn.alarm.take();
         let mut given_up = false;
         while !given_up && alarm.poll_deadline(stall.look_at(), cx).is_ready() {
-            given_up = stall.given_up(now, timeout, this.conn.stream.taken());
+            given_up = stall.given_up_by(now, timeout, &this.conn.stream);
         }
         this.conn.alarm.set(alarm);
         if given_up {
@@ -5634,6 +5650,43 @@ mod tests {
         assert!(take_buffer().capacity() >= BUFFER_SIZE);
         give_buffer(Vec::with_capacity(BUFFER_SIZE));
         assert_eq!(BUFFERS.with(|pool| pool.borrow().buffers.len()), 1);
+    }
+
+    /// A write that is polled again and again while the client takes nothing,
+    /// as one is that the kernel refuses for want of memory for sockets: the
+    /// kernel's count ends it at the write timeout, not the number of polls.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_write_that_is_only_polled_makes_no_progress() {
+        const TIMEOUT: Duration = Duration::from_millis(200);
+        giong::block_on(async {
+            let listener = giong::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = giong::net::TcpStream::connect(addr).await.unwrap();
+            let stream = listener.accept().await.unwrap();
+            // Before the first byte is acknowledged the count says nothing.
+            stream.write_all(b"x".to_vec()).await.0.unwrap();
+            assert_eq!(client.recv().await.unwrap()[..], b"x"[..]);
+
+            let server = Server::new().write_timeout(TIMEOUT);
+            let conn = Conn::new(stream, shared_config(&server.cfg), None);
+            let polls = Cell::new(0);
+            let write = async {
+                loop {
+                    giong::time::sleep(Duration::from_millis(1)).await;
+                    polls.set(polls.get() + 1);
+                }
+            };
+            let start = Instant::now();
+            let ends = giong::time::timeout(TIMEOUT * 50, until_stalled(&conn, write)).await;
+            assert!(
+                matches!(ends, Ok(None::<()>)),
+                "polled {} times",
+                polls.get()
+            );
+            assert!(start.elapsed() >= TIMEOUT);
+            assert!(polls.get() >= 5, "polled {} times", polls.get());
+        });
     }
 
     /// What the client of a [`Scripted`] transport does next.

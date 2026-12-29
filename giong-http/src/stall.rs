@@ -21,6 +21,8 @@
 
 use std::time::{Duration, Instant};
 
+use crate::server::Transport;
+
 /// How often a write that waits is looked at within its timeout.
 const LOOKS: u8 = 8;
 
@@ -36,6 +38,8 @@ pub(crate) struct Stall {
     /// would make every HTTP/2 connection 8 bytes larger.)
     taken: u32,
     known: bool,
+    /// The write's own news says nothing (see [`Stall::counts`]).
+    counts: bool,
     /// Looks in a row that found the same number; or 1 after a look that found
     /// none.
     still: u8,
@@ -48,6 +52,7 @@ impl Stall {
             look: now + timeout / u32::from(LOOKS),
             taken: 0,
             known: false,
+            counts: true,
             still: 0,
         }
     }
@@ -55,6 +60,31 @@ impl Stall {
     /// When to call [`given_up`](Self::given_up).
     pub(crate) fn look_at(&self) -> Instant {
         self.look
+    }
+
+    /// Whether the kernel's count of what the peer acknowledged decides, as
+    /// far as is known: until the first look, and after one that found it.
+    /// That the write was polled again then says nothing. A write is polled
+    /// for other reasons too, and while the system is short of memory for
+    /// sockets it tries again and again without a byte moving.
+    ///
+    /// The count of late sends does not decide: it stands still while the
+    /// peer takes all there is at once.
+    pub(crate) fn counts(&self) -> bool {
+        self.counts
+    }
+
+    /// [`given_up`](Self::given_up) for a write that is seen from outside
+    /// (see [`counts`](Self::counts)).
+    pub(crate) fn given_up_by<T: Transport>(
+        &mut self,
+        now: Instant,
+        timeout: Duration,
+        stream: &T,
+    ) -> bool {
+        let acknowledged = stream.acknowledged();
+        self.counts = acknowledged.is_some();
+        self.given_up(now, timeout, acknowledged.or_else(|| stream.taken()))
     }
 
     /// The look at `now`: whether the peer took nothing for `timeout`. If
@@ -85,29 +115,45 @@ impl Stall {
 /// where the system does not say, or says 0: gVisor always does, whatever
 /// the peer took. Not what the socket still holds: that is the same again
 /// whenever the write filled it up in between.
+///
+/// Only that it moves means something. Over Multipath TCP (a listener made
+/// with `IPPROTO_MPTCP` and handed over) it is the sum of two counts: that of
+/// the first path, which stands still once the peer goes on over another, and
+/// that of the whole connection.
 #[cfg(target_os = "linux")]
 pub(crate) fn taken(fd: i32) -> Option<u32> {
-    /// Where the kernel's `struct tcp_info` has `tcpi_bytes_acked`, a u64
-    /// (Linux 4.1 and newer). The libc crate's struct ends before it.
-    const AT: usize = 120;
-    let mut info = [0u8; AT + 8];
-    let mut len = info.len() as libc::socklen_t;
-    // SAFETY: the kernel writes at most `len` bytes to `info`, which has
-    // that many. Any descriptor but an open TCP socket only fails the call.
-    let failed = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_INFO,
-            info.as_mut_ptr().cast(),
-            &mut len,
-        )
-    } != 0;
-    if failed || (len as usize) < info.len() {
+    // The kernel's `struct tcp_info` up to `tcpi_bytes_acked` (Linux 4.1 and
+    // newer; the libc crate's struct ends before it), and its `struct
+    // mptcp_info` up to `mptcpi_snd_una`.
+    let first_path = count_of::<128>(fd, libc::IPPROTO_TCP, libc::TCP_INFO)?;
+    if first_path == 0 {
         return None;
     }
-    let acked = u64::from_ne_bytes(info[AT..].try_into().expect("8 bytes"));
-    (acked != 0).then_some(acked as u32)
+    // Any other TCP socket has no such option.
+    let connection = count_of::<32>(fd, SOL_MPTCP, MPTCP_INFO).unwrap_or(0);
+    Some(first_path.wrapping_add(connection) as u32)
+}
+
+/// Not in the libc crate.
+#[cfg(target_os = "linux")]
+const SOL_MPTCP: i32 = 284;
+#[cfg(target_os = "linux")]
+const MPTCP_INFO: i32 = 1;
+
+/// The u64 that ends the first `LEN` bytes of a socket option of `fd`. `None`
+/// if `fd` has no such option, or a shorter one.
+#[cfg(target_os = "linux")]
+fn count_of<const LEN: usize>(fd: i32, level: i32, option: i32) -> Option<u64> {
+    let mut info = [0u8; LEN];
+    let mut len = LEN as libc::socklen_t;
+    // SAFETY: the kernel writes at most `len` bytes to `info`, which has
+    // that many. A descriptor without such an option only fails the call.
+    let failed =
+        unsafe { libc::getsockopt(fd, level, option, info.as_mut_ptr().cast(), &mut len) } != 0;
+    if failed || (len as usize) < LEN {
+        return None;
+    }
+    info.last_chunk().map(|count| u64::from_ne_bytes(*count))
 }
 
 #[cfg(test)]
@@ -202,5 +248,59 @@ mod tests {
         let (unix, _other) = std::os::unix::net::UnixStream::pair().unwrap();
         assert_eq!(taken(unix.as_raw_fd()), None);
         assert_eq!(taken(-1), None);
+    }
+
+    /// The first path's count alone would stand still for a client that lost
+    /// that path and goes on over another.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn over_multipath_tcp_the_count_of_the_whole_connection_moves_it_too() {
+        use std::io::Write;
+        use std::net::{SocketAddr, TcpListener, TcpStream};
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let socket = || {
+            let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+            // SAFETY: takes no pointer, and gives a descriptor of our own.
+            let fd = unsafe { libc::socket(libc::AF_INET, kind, libc::IPPROTO_MPTCP) };
+            // SAFETY: the descriptor is open, and nothing else has it.
+            (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+        };
+        let Some(listener) = socket() else {
+            return eprintln!("skipped: no Multipath TCP");
+        };
+        // SAFETY: takes no pointer. Without an address the kernel picks a port.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
+        let listener = TcpListener::from(listener);
+        let SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+            unreachable!("made with AF_INET")
+        };
+        let to = libc::sockaddr_in {
+            sin_family: libc::AF_INET as _,
+            sin_port: addr.port().to_be(),
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+            },
+            sin_zero: [0; 8],
+        };
+        let ours = socket().unwrap();
+        // SAFETY: `to` is an address of the length given.
+        let connected = unsafe {
+            let len = std::mem::size_of_val(&to) as libc::socklen_t;
+            libc::connect(ours.as_raw_fd(), std::ptr::from_ref(&to).cast(), len)
+        };
+        assert_eq!(connected, 0, "{}", std::io::Error::last_os_error());
+        let ours = TcpStream::from(ours);
+        let _theirs = listener.accept().unwrap();
+        let connection = || count_of::<32>(ours.as_raw_fd(), SOL_MPTCP, MPTCP_INFO).unwrap();
+        let before = (connection(), taken(ours.as_raw_fd()).unwrap());
+        (&ours).write_all(&[7; 3000]).unwrap();
+        // Both counts move by what the peer acknowledged.
+        let start = Instant::now();
+        while connection() != before.0 + 3000
+            || taken(ours.as_raw_fd()).unwrap() != before.1.wrapping_add(6000)
+        {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }

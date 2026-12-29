@@ -862,6 +862,10 @@ impl Transport for Shared {
         Transport::taken(&self.stream)
     }
 
+    fn acknowledged(&self) -> Option<u32> {
+        self.stream.acknowledged()
+    }
+
     fn write_all(&self, buf: Vec<u8>) -> impl Future<Output = (io::Result<()>, Vec<u8>)> {
         self.stream.write_all(buf)
     }
@@ -1019,6 +1023,10 @@ impl Transport for Rescued {
 
     fn taken(&self) -> Option<u32> {
         Transport::taken(self.stream())
+    }
+
+    fn acknowledged(&self) -> Option<u32> {
+        self.stream().acknowledged()
     }
 
     fn write_all(&self, buf: Vec<u8>) -> impl Future<Output = (io::Result<()>, Vec<u8>)> {
