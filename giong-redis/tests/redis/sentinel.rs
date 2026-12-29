@@ -894,6 +894,54 @@ fn a_failover_whose_epoch_is_not_known_yet_is_not_taken_back() {
     });
 }
 
+/// The answer of another sentinel that had to wait for the epoch of an
+/// announced failover is newer than that failover: it counts as soon as the
+/// epoch is known, wherever the two are in the list, with nothing else
+/// happening that would have the watch look again.
+#[test]
+fn an_answer_that_waited_for_an_epoch_counts() {
+    if !crate::nodes::have_redis() {
+        return;
+    }
+    for announcer in [0, 1] {
+        giong::block_on(async {
+            let setup = Setup::two_primaries().await;
+            let (old, new) = (setup.primary, setup.replica);
+            let first = scripted_sentinel(old, old, Some(1));
+            // It knows of a later failover, back to `old`.
+            let ahead = scripted_sentinel(old, old, Some(5));
+            ahead.says.gone.store(true, Ordering::SeqCst);
+            let mut sentinels = [first.addr.as_str(), ahead.addr.as_str()];
+            sentinels.rotate_right(announcer);
+            let pool = Pool::new(Config::new().sentinels(MASTER, &sentinels), 1);
+            assert_eq!(port_of(&pool.take().await.unwrap()).await, old);
+            until("the watch asks the first", || {
+                first.says.asked.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            first.says.ponders.store(true, Ordering::SeqCst);
+            first.says.primary.store(new, Ordering::SeqCst);
+            first
+                .events
+                .send(format!("{MASTER} 127.0.0.1 {old} 127.0.0.1 {new}"))
+                .unwrap();
+            moves(&pool, new).await;
+
+            ahead.says.gone.store(false, Ordering::SeqCst);
+            until("the watch asks the one that is ahead", || {
+                ahead.says.asked.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            // For the answer to be there, and wait.
+            giong::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(port_of(&pool.take().await.unwrap()).await, new);
+            first.says.ponders.store(false, Ordering::SeqCst);
+            moves(&pool, old).await;
+            assert_eq!(pool.stats().opened, 3, "announcer {announcer}");
+        });
+    }
+}
+
 /// The primary changes again before the sentinel that announced a failover has
 /// answered what its epoch is, and no event tells of that: the answer does.
 #[test]
