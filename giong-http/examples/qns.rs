@@ -75,6 +75,9 @@ fn case(name: &str) -> Option<Case> {
     Some(c)
 }
 
+/// With `chacha` a client offers ChaCha20 alone, as the test case asks. A
+/// server has the others too, since one without AES-128-GCM is refused, and
+/// can only take what the client offers.
 fn provider(chacha: bool) -> Arc<CryptoProvider> {
     let mut p = rustls::crypto::ring::default_provider();
     if chacha {
@@ -131,7 +134,7 @@ async fn serve(testcase: &str, c: &Case) -> io::Result<()> {
     let key =
         <PrivateKeyDer as rustls::pki_types::pem::PemObject>::from_pem_file("/certs/priv.key")
             .map_err(io::Error::other)?;
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider(c.chacha))
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider(false))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(io::Error::other)?
         .with_no_client_auth()

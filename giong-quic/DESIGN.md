@@ -689,14 +689,12 @@ shows without sockets (`native/conn/tests/rfc.rs`). That found:
   a `max_datagram_frame_size` of 0 was taken for a limit; an ACK of early
   data the server had refused went by.
 
-Left as they are: a ticket whose `max_early_data_size` is 0 is accepted
-(RFC 9001, 4.6.1), since rustls 0.23.46 lets it through and 0.23.48 does
-not; a burst of the pacer may be longer than the initial window (RFC 9002,
-7.7, a SHOULD), since a millisecond at 1 Gbit/s is ten times that window;
-the initial window stays at 12,000 bytes when larger datagrams are found
-(RFC 9002, 7.2); and the read key before the last goes with the first packet
-after three probe timeouts, not by a timer (RFC 9001, 6.5), which would wake
-idle connections for a key no later one derives from.
+Left as they are: a burst of the pacer may be longer than the initial window
+(RFC 9002, 7.7, a SHOULD), since a millisecond at 1 Gbit/s is ten times that
+window; the initial window stays at 12,000 bytes when larger datagrams are
+found (RFC 9002, 7.2); and the read key before the last goes with the first
+packet after three probe timeouts, not by a timer (RFC 9001, 6.5), which would
+wake idle connections for a key no later one derives from.
 
 Both engines had these, fixed in both: several tasks waiting in `accept`
 (one was woken), many polls that waited piling up wakers, a GSO batch
@@ -1007,11 +1005,20 @@ call in a state nobody tried may hold another:
   waits at least, quinn-proto only once the handshake is over.
 - `TransportConfig::max_streams`: quinn-proto makes room for every stream it
   allows when a connection starts, the native engine for those there are.
-- quinn-proto writes `tracing` events and the native engine none. What a
-  subscriber loses is mostly the packets: a connection that opens, closes or
-  times out shows on quinn-proto at TRACE only (171 events for one that opens,
-  both ends together). A failed handshake is a line at DEBUG with the reason,
-  without the peer's address.
+- Both write `tracing` events, but not the same ones. quinn-proto has one or
+  more for every packet and frame at TRACE (171 for a connection that opens,
+  both ends together), and shows a connection that opens, closes or times out
+  at that level only. The native engine has none for a packet that is as it
+  should be: at DEBUG a connection that is there, moves or ends, with the
+  peer's address and the reason, and the clients turned away; at TRACE what
+  is lost, probed for, does not open or comes from elsewhere
+  (`tests/events.rs`). `conn` names the connection in each: the connection ID
+  the client chose for the server first, which both ends know and which stays
+  when the IDs in use change. Of what the peer chooses the length of, a
+  reason and a list of versions, a line has the start. Where nobody listens a
+  transfer of 16 MiB takes 424.9 M instructions with them and 424.4 M without
+  (both ends, medians of 16 runs that lie 1.9% apart), small requests and
+  handshakes the same to 0.02%.
 - A quinn-proto server also takes the drafts 29 to 34 of QUIC, the native
   one version 1 alone.
 - Seven transport error codes read shorter on the native engine:

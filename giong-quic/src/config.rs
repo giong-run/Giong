@@ -322,7 +322,12 @@ impl ServerConfig {
         // for QUIC starts with it does, before a client is there to see it
         // fail (quinn-proto panics then).
         rustls::quic::ServerConnection::new(cfg.tls.clone(), rustls::quic::Version::V1, Vec::new())
-            .map_err(|_| no_tls13("server"))?;
+            .map_err(
+                |_| match provided_initial_suite(cfg.tls.crypto_provider()) {
+                    Some(_) => no_tls13("server"),
+                    None => no_aes_128_gcm(),
+                },
+            )?;
         Ok(cfg)
     }
 
@@ -593,18 +598,33 @@ impl ClientConfig {
 /// The suite of Initial packets, AES-128-GCM: QUIC protects them with it
 /// whatever the handshake then picks (RFC 9001, 5.2). None for a provider
 /// without any TLS 1.3 suite. One that has others but not this (ChaCha20
-/// alone) gets ring's, and so does giong-tls's aws-lc-rs `post-quantum`
-/// one: Initial keys come from public values, so which library seals those
-/// few packets does not matter, and ring is always there.
+/// alone) gets ring's: Initial keys come from public values, so which library
+/// seals those few packets does not matter, and ring is always there. Only a
+/// client gets as far: rustls refuses such a server (since 0.23.47).
 fn initial_suite(provider: &rustls::crypto::CryptoProvider) -> Option<rustls::quic::Suite> {
-    let mut tls13 = provider.cipher_suites.iter().filter_map(|s| s.tls13());
-    let first = tls13.next()?;
+    provider.cipher_suites.iter().find_map(|s| s.tls13())?;
     let ring = &rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256;
-    std::iter::once(first)
-        .chain(tls13)
-        .find(|s| s.common.suite == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256)
-        .or_else(|| ring.tls13())?
+    provided_initial_suite(provider).or_else(|| ring.tls13()?.quic_suite())
+}
+
+/// The provider's own suite for Initial packets.
+fn provided_initial_suite(
+    provider: &rustls::crypto::CryptoProvider,
+) -> Option<rustls::quic::Suite> {
+    let mut tls13 = provider.cipher_suites.iter().filter_map(|s| s.tls13());
+    tls13
+        .find(|s| s.common.suite == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256)?
         .quic_suite()
+}
+
+#[cfg(any(test, feature = "unstable-rustls"))]
+fn no_aes_128_gcm() -> io::Error {
+    error::config(
+        "the server's TLS configuration cannot carry QUIC: its cipher suites are without \
+         TLS13_AES_128_GCM_SHA256, which protects the first packets of every connection",
+        "keep TLS13_AES_128_GCM_SHA256 in the provider's cipher suites; put the one you want \
+         before it.",
+    )
 }
 
 fn no_tls13(side: &str) -> io::Error {

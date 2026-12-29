@@ -165,6 +165,13 @@ impl PubSub {
         }
     }
 
+    /// Keeps no more memory than the messages need, for a subscription that
+    /// hears little: 16 KiB were for the handshake.
+    #[cfg(feature = "sentinel")]
+    pub(crate) fn hears_little(&mut self) {
+        self.buf.give_back();
+    }
+
     /// Sends a subscription command and waits for its confirmation.
     async fn call(&mut self, command: Cmd, kind: &str) -> Result<(), Error> {
         self.check_open()?;

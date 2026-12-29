@@ -37,20 +37,24 @@ unstable-native-quic = []
 giong = { path = "..", version = "1.6.42", features = ["unstable-udp-offload"] }
 # 0.11.19 fixes RUSTSEC-2026-0523 (a MAX_STREAM_DATA frame naming a high
 # stream opened every stream below it) and RUSTSEC-2026-0524 (an unbounded
-# Retry token); rustls 0.23.46 fixes four issues reported in its release.
+# Retry token); rustls 0.23.46 fixes four issues reported in its release, and
+# 0.23.47 has `read_hs_in_space`.
 quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-ring"] }
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23.47", default-features = false, features = ["ring", "std"] }
 bytes = "1.11.1"
 # `CertificateDer` and `PrivateKeyDer` in the stable API: rustls-pki-types
 # stays at 1.x whatever rustls does.
 rustls-pki-types = { version = "1.12", features = ["std"] }
+# The events of the native engine, as quinn-proto writes its own: already in
+# the tree through it.
+tracing = { version = "0.1.40", default-features = false, features = ["std"] }
 # The stateless reset key (HMAC-SHA256), as quinn-proto takes it. Already in
 # the tree through rustls.
 ring = { version = "0.17.14", default-features = false }
 
 [dev-dependencies]
 # TLS 1.2, as giong-tls has it, for the configurations that are refused.
-rustls = { version = "0.23.46", default-features = false, features = ["tls12"] }
+rustls = { version = "0.23.47", default-features = false, features = ["tls12"] }
 libc = "0.2.172"
 rcgen = "0.13"
 # quinn-proto's events, which a test has a subscriber panic at.

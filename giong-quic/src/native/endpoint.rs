@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 #[cfg(not(test))]
 use giong::release_free_memory;
 use giong::shelf::{Rack, Spares, Spot};
+use tracing::debug;
 
 use super::cid::{self, ConnectionId, Entropy};
 use super::conn::{self, Config, Connection, Cupboard, Event, Rest, TransportError, MIN_INITIAL};
@@ -557,7 +558,7 @@ impl Endpoint {
             return self.on_reset(slot, now, from, datagram);
         }
         match kind {
-            Kind::Short => self.unknown_short(now, datagram, out),
+            Kind::Short => self.unknown_short(now, from, datagram, out),
             Kind::UnknownVersion => {
                 // Answered only where a client's Initial would be big
                 // enough to (RFC 9000, 6.1), so never to a short spoof.
@@ -571,7 +572,10 @@ impl Endpoint {
                     &[packet::V1],
                     random::<1>()[0],
                 ) {
-                    Some(n) => Received::Answer(n),
+                    Some(n) => {
+                        debug!(?from, "a version not spoken here: told which is");
+                        Received::Answer(n)
+                    }
                     None => Received::Dropped,
                 }
             }
@@ -614,30 +618,41 @@ impl Endpoint {
         let Some(tls) = self.config.server.clone() else {
             return Received::Dropped;
         };
+        let dropped = |why| {
+            debug!(?from, why, "an Initial gets no answer");
+            Received::Dropped
+        };
         // RFC 9000, 14.1: a client's Initial comes in 1,200 bytes or more.
         if datagram.len() < MIN_INITIAL {
-            return Received::Dropped;
+            return dropped("less than 1,200 bytes");
         }
         let Ok(h) = packet::parse(datagram, cid::LEN) else {
-            return Received::Dropped;
+            return dropped("not a packet");
         };
         // RFC 9000, 7.2: at least 8 bytes.
         let (Some(dcid), Some(scid)) = (ConnectionId::new(h.dcid), ConnectionId::new(h.scid))
         else {
-            return Received::Dropped;
+            return dropped("a connection ID of more than 20 bytes");
         };
         if dcid.len() < 8 {
-            return Received::Dropped;
+            return dropped("a connection ID of less than 8 bytes");
         }
         let local = self.new_cid();
         // Told at once rather than left to its timeout.
-        let refuse =
-            |out: &mut [u8], error| match conn::write_refusal(out, &dcid, &scid, &local, error) {
+        let refuse = |out: &mut [u8], error, conn, why| {
+            debug!(?conn, ?from, why, "a client is refused");
+            match conn::write_refusal(out, &dcid, &scid, &local, error) {
                 Some(n) => Received::Answer(n),
                 None => Received::Dropped,
-            };
+            }
+        };
         if self.closed {
-            return refuse(out, code::CONNECTION_REFUSED);
+            return refuse(
+                out,
+                code::CONNECTION_REFUSED,
+                dcid,
+                "the endpoint is closed",
+            );
         }
         let peer = Bound::to(&from);
         let clock = token_clock(now);
@@ -667,9 +682,11 @@ impl Endpoint {
             // The token of a Retry, from another address or too late: the
             // client takes no second Retry, so it hears now that it has to
             // start over (RFC 9000, 8.1.2).
-            return refuse(out, code::INVALID_TOKEN);
+            let why = "a Retry token from another address, or too old";
+            return refuse(out, code::INVALID_TOKEN, dcid, why);
         }
         let retry = |out: &mut [u8], local: &ConnectionId| {
+            debug!(conn = ?dcid, ?from, "a client has to prove its address first (Retry)");
             let key = &self.config.token_key;
             let token = key.retry_token(peer.ip_and_port(), &dcid, clock);
             match packet::write_retry(out, &scid, local, &dcid, &token) {
@@ -702,7 +719,8 @@ impl Endpoint {
             })
             .flatten();
         if full && gives_way.is_none() {
-            return refuse(out, code::CONNECTION_REFUSED);
+            let conn = retried.map_or(dcid, |t| t.original);
+            return refuse(out, code::CONNECTION_REFUSED, conn, "no place is free");
         }
         let conn = match retried {
             Some(token) => Connection::accept_retried(
@@ -732,7 +750,7 @@ impl Endpoint {
         conn.handle_from(now, from, datagram, ecn);
         if conn.opened() == 0 {
             // It only looked like an Initial.
-            return Received::Dropped;
+            return dropped("it does not open");
         }
         if conn.has_ended() {
             // Told why, and forgotten.
@@ -794,7 +812,13 @@ impl Endpoint {
     /// A short packet for no connection here: if the ID is laid out as ours
     /// are, a stateless reset for it, which tells a peer whose connection
     /// this endpoint lost (a restart) that it is gone (RFC 9000, 10.3).
-    fn unknown_short(&mut self, now: Instant, datagram: &[u8], out: &mut [u8]) -> Received {
+    fn unknown_short(
+        &mut self,
+        now: Instant,
+        from: SocketAddr,
+        datagram: &[u8],
+        out: &mut [u8],
+    ) -> Received {
         let dcid = &datagram[1..1 + cid::LEN.min(datagram.len() - 1)];
         // One byte less than what came, so that two endpoints that both
         // lost the connection cannot keep resetting each other; and no
@@ -810,7 +834,13 @@ impl Endpoint {
         self.last_reset = Some(now);
         let token = self.config.reset_key.token(dcid);
         match packet::write_stateless_reset(out, len, &token, &random::<64>()) {
-            Some(n) => Received::Answer(n),
+            Some(n) => {
+                debug!(
+                    ?from,
+                    "a packet of a connection not known here: a stateless reset"
+                );
+                Received::Answer(n)
+            }
             None => Received::Dropped,
         }
     }
