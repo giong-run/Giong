@@ -689,14 +689,12 @@ shows without sockets (`native/conn/tests/rfc.rs`). That found:
   a `max_datagram_frame_size` of 0 was taken for a limit; an ACK of early
   data the server had refused went by.
 
-Left as they are: a ticket whose `max_early_data_size` is 0 is accepted
-(RFC 9001, 4.6.1), since rustls 0.23.46 lets it through and 0.23.48 does
-not; a burst of the pacer may be longer than the initial window (RFC 9002,
-7.7, a SHOULD), since a millisecond at 1 Gbit/s is ten times that window;
-the initial window stays at 12,000 bytes when larger datagrams are found
-(RFC 9002, 7.2); and the read key before the last goes with the first packet
-after three probe timeouts, not by a timer (RFC 9001, 6.5), which would wake
-idle connections for a key no later one derives from.
+Left as they are: a burst of the pacer may be longer than the initial window
+(RFC 9002, 7.7, a SHOULD), since a millisecond at 1 Gbit/s is ten times that
+window; the initial window stays at 12,000 bytes when larger datagrams are
+found (RFC 9002, 7.2); and the read key before the last goes with the first
+packet after three probe timeouts, not by a timer (RFC 9001, 6.5), which would
+wake idle connections for a key no later one derives from.
 
 Both engines had these, fixed in both: several tasks waiting in `accept`
 (one was woken), many polls that waited piling up wakers, a GSO batch
