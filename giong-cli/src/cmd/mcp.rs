@@ -3,8 +3,8 @@
 //!
 //! An agent registers it once (`giong ai init` writes the entry:
 //! `{"command": "giong", "args": ["mcp"]}`) and gets one tool per command
-//! that has a policy ([`POLICIES`]; `test`, `new`, `ai` and `dashboard` have none),
-//! built from the command's flags and its named parameters ([`PARAMS`]:
+//! that has a policy ([`POLICIES`]; `test`, `new`, `add` and `ai` are
+//! among those that have none), built from the command's flags and its named parameters ([`PARAMS`]:
 //! `code`, `action`, ...; `words` is their older form), which runs `giong
 //! <command> --json` and answers with its JSON document. `dev` is a tool
 //! for the words that return: `status`, `logs` and `wait` read, and with `--allow-writes`

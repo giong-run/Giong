@@ -559,6 +559,7 @@ impl Socket {
     }
 
     /// A duplicate, closed on exec (not inheritable on Windows).
+    #[cfg_attr(not(any(debug_assertions, feature = "dev", test)), allow(dead_code))]
     pub(crate) fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             inner: self.inner.try_clone()?,
@@ -566,11 +567,13 @@ impl Socket {
     }
 
     /// `SO_TYPE`.
+    #[cfg_attr(not(any(debug_assertions, feature = "dev", test)), allow(dead_code))]
     pub(crate) fn r#type(&self) -> io::Result<Type> {
         self.get_int(SOL_SOCKET, SO_TYPE).map(Type)
     }
 
     /// `SO_ACCEPTCONN`: whether the socket listens.
+    #[cfg_attr(not(any(debug_assertions, feature = "dev", test)), allow(dead_code))]
     #[cfg(target_os = "linux")]
     pub(crate) fn is_listener(&self) -> io::Result<bool> {
         self.get_int(libc::SOL_SOCKET, libc::SO_ACCEPTCONN)
@@ -1024,6 +1027,7 @@ impl From<OwnedSocket> for Socket {
 
 /// A socket borrowed from a descriptor someone else owns: the calls of
 /// [`Socket`] without closing it.
+#[cfg_attr(not(any(debug_assertions, feature = "dev", test)), allow(dead_code))]
 pub(crate) struct SockRef<'a> {
     sock: ManuallyDrop<Socket>,
     _borrow: std::marker::PhantomData<&'a ()>,
