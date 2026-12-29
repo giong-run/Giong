@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::pin::pin;
 use std::rc::Rc;
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use giong::error::{self, Code};
 use giong::net::{TcpListener, UnixDatagram, UnixListener, UnixStream, MAX_FDS};
@@ -827,6 +827,47 @@ fn a_send_that_waits_finds_whoever_takes_the_address() {
             read_queued(&third, queued).await;
             assert_eq!(at_last(late).await.unwrap(), 4, "{way:?}");
             assert_eq!(&third.recv(Vec::with_capacity(64)).await.1[..], b"late");
+        }
+    });
+}
+
+/// The successor may be full as well. The message then waits for room at that
+/// one, not at the first, and hears of it at once: not only when the pause
+/// between two tries is over, which has grown to half a second by then.
+#[test]
+fn a_send_that_waits_listens_to_whoever_takes_the_address() {
+    const WAITS: Duration = Duration::from_millis(600);
+    const AT_ONCE: Duration = Duration::from_millis(200);
+    giong::block_on(async {
+        for closed in [true, false] {
+            let mut took = Vec::new();
+            // A busy machine may be late once, but not each time.
+            while took.len() < 3 && !took.iter().any(|&took| took < AT_ONCE) {
+                let way = Way::SendTo;
+                let path = Rc::new(SocketPath::new("dgram-successor"));
+                let mut first = Some(UnixDatagram::bind(&path.0).unwrap());
+                let sender = way.sender(&path);
+                fill(&path);
+                let late = send_late(way, &sender, &any_file(), &path).await;
+                std::fs::remove_file(&path.0).unwrap();
+                let second = UnixDatagram::bind(&path.0).unwrap();
+                let queued = fill(&path);
+                if closed {
+                    first = None;
+                }
+                sleep(WAITS).await;
+                assert!(!late.is_finished(), "there should be no room");
+                let room = Instant::now();
+                read_queued(&second, queued).await;
+                assert_eq!(at_last(late).await.unwrap(), 4);
+                took.push(room.elapsed());
+                assert_eq!(&second.recv(Vec::with_capacity(64)).await.1[..], b"late");
+                drop(first);
+            }
+            assert!(
+                took.iter().any(|&took| took < AT_ONCE),
+                "the first one closed: {closed}, the message took {took:?}"
+            );
         }
     });
 }
