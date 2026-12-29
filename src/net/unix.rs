@@ -34,7 +34,8 @@ use crate::error::{raise, Code};
 // sockets: Linux only for now.
 #[cfg(target_os = "linux")]
 use {
-    super::fds::{self, PeerCred},
+    super::fds::{self, PeerCred, To},
+    super::room::{self, Lookouts},
     super::{close_socket, os_err, MultiSlot},
     crate::driver::{Io, MultiKind},
     crate::op::Op,
@@ -401,7 +402,7 @@ impl UnixStream {
         buf: B,
         fds: &[BorrowedFd<'_>],
     ) -> (io::Result<usize>, B) {
-        fds::send(self.as_raw_fd(), buf, fds, None).await
+        fds::send(self.as_raw_fd(), buf, fds, To::Stream).await
     }
 
     /// Reads into `buf`, and takes the descriptors that came with those
@@ -632,6 +633,8 @@ pub struct UnixDatagram {
     sock: ManuallyDrop<Socket>,
     /// Never armed: `close_socket` takes one.
     slot: MultiSlot,
+    /// Say when a receiver that is full has room.
+    pub(super) lookouts: Lookouts,
     _not_send: PhantomData<*const ()>,
 }
 
@@ -641,8 +644,13 @@ impl UnixDatagram {
         Self {
             sock: ManuallyDrop::new(sock),
             slot: MultiSlot::new(MultiKind::Recv),
+            lookouts: Lookouts::default(),
             _not_send: PhantomData,
         }
+    }
+
+    pub(super) fn sock(&self) -> &Socket {
+        &self.sock
     }
 
     /// A new socket: non-blocking from the start under epoll (see
@@ -719,19 +727,28 @@ impl UnixDatagram {
     /// Not cancel safe: if the future is dropped, the message may or may
     /// not have been sent.
     pub async fn send<B: IoBuf>(&self, buf: B) -> (io::Result<usize>, B) {
-        let io = Io::Send {
+        // SAFETY: an `IoBuf`'s bytes stay put when it moves.
+        let (res, _, buf) = unsafe { Op::new(self.send_io(&buf), buf) }.await;
+        if res == -libc::EAGAIN {
+            // SAFETY: as above; with `DATAGRAM` it waits for no room.
+            let sent = unsafe {
+                let fd = self.as_raw_fd();
+                room::send(fd, &self.lookouts, None, self.send_io(&buf), buf)
+            };
+            let (res, buf) = sent.await;
+            return (fds::sent_bytes(res), buf);
+        }
+        self.lookouts.close_idle();
+        (fds::sent_bytes(res), buf)
+    }
+
+    fn send_io<B: IoBuf>(&self, buf: &B) -> Io {
+        Io::Send {
             fd: self.as_raw_fd(),
             buf: buf.as_ptr(),
             len: buf.len().min(u32::MAX as usize) as u32,
-            flags: libc::MSG_NOSIGNAL,
+            flags: fds::DATAGRAM,
             zero_copy: false,
-        };
-        // SAFETY: an `IoBuf`'s bytes stay put when it moves.
-        let (res, _, buf) = unsafe { Op::new(io, buf) }.await;
-        if res < 0 {
-            (Err(os_err(res)), buf)
-        } else {
-            (Ok(res as usize), buf)
         }
     }
 
@@ -748,7 +765,7 @@ impl UnixDatagram {
             return (Err(e), buf);
         }
         match SockAddr::unix(path) {
-            Ok(to) => fds::send(self.as_raw_fd(), buf, &[], Some(&to)).await,
+            Ok(to) => fds::send(self.as_raw_fd(), buf, &[], To::Addr(&to, &self.lookouts)).await,
             Err(e) => (Err(e), buf),
         }
     }
@@ -767,7 +784,7 @@ impl UnixDatagram {
             return (Err(e), buf);
         }
         match fds::sock_addr(addr) {
-            Ok(to) => fds::send(self.as_raw_fd(), buf, &[], Some(&to)).await,
+            Ok(to) => fds::send(self.as_raw_fd(), buf, &[], To::Addr(&to, &self.lookouts)).await,
             Err(e) => (Err(e), buf),
         }
     }
@@ -819,7 +836,7 @@ impl UnixDatagram {
         buf: B,
         fds: &[BorrowedFd<'_>],
     ) -> (io::Result<usize>, B) {
-        fds::send(self.as_raw_fd(), buf, fds, None).await
+        fds::send(self.as_raw_fd(), buf, fds, To::Peer(&self.lookouts)).await
     }
 
     /// Sends `buf` as one message to the socket at `path`, together with
@@ -839,7 +856,7 @@ impl UnixDatagram {
             return (Err(e), buf);
         }
         match SockAddr::unix(path) {
-            Ok(to) => fds::send(self.as_raw_fd(), buf, fds, Some(&to)).await,
+            Ok(to) => fds::send(self.as_raw_fd(), buf, fds, To::Addr(&to, &self.lookouts)).await,
             Err(e) => (Err(e), buf),
         }
     }

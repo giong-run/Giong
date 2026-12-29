@@ -38,6 +38,8 @@ mod inherit;
 #[cfg(all(unix, not(any(debug_assertions, feature = "dev"))))]
 #[path = "net/inherit_off.rs"]
 mod inherit;
+#[cfg(target_os = "linux")]
+mod room;
 mod seats;
 mod sendq;
 mod share;
@@ -74,6 +76,8 @@ use std::mem::ManuallyDrop;
 use std::net::{Shutdown, SocketAddr};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
+#[cfg(unix)]
+use std::pin::pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -220,8 +224,7 @@ pub(crate) fn send_err(res: i32) -> io::Error {
 #[cfg(unix)]
 #[derive(Default)]
 struct Refused {
-    /// How often the ring said that there is room, yet the socket took
-    /// nothing.
+    /// How often the socket was writable, yet refused the next byte.
     misled: u32,
 }
 
@@ -236,12 +239,19 @@ impl Refused {
     /// goes by first, doubling up to 32 ms, as the kernel itself pauses in a
     /// send that blocks.
     async fn wait(&mut self, fd: RawFd) -> io::Result<()> {
-        let res = writable(fd).await;
+        let mut room = pin!(writable(fd));
+        let mut polls = 0;
+        let res = poll_fn(|cx| {
+            polls += 1;
+            room.as_mut().poll(cx)
+        })
+        .await;
         if res < 0 {
             return Err(os_err(res));
         }
-        // The other drivers say 0, and wait for the event.
-        if res > 0 {
+        // On kqueue (0) the wait also ends when it is polled for another
+        // reason, which says nothing about the socket.
+        if polls == 1 || res > 0 {
             self.misled += 1;
             if self.misled > 2 {
                 let pause = Duration::from_millis(1 << (self.misled - 3).min(5));
@@ -3204,6 +3214,31 @@ mod tests {
 
     use super::share::check_bound;
     use super::*;
+
+    /// A socket that is writable and refuses all the same is tried again with
+    /// pauses that grow.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no driver to wait with")]
+    fn a_writable_socket_that_refuses_is_tried_with_pauses() {
+        let tries = || async {
+            let (sock, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            sock.set_nonblocking(true).unwrap();
+            let mut refused = Refused::default();
+            let start = std::time::Instant::now();
+            for _ in 0..9 {
+                refused.wait(sock.as_raw_fd()).await.unwrap();
+            }
+            // Two at once, then 1, 2, 4, 8, 16, 32 and 32 ms.
+            assert!(start.elapsed() >= Duration::from_millis(95));
+            assert_eq!(refused.misled, 9);
+        };
+        crate::block_on(tries());
+        runtime::Builder::new()
+            .driver(crate::DriverKind::Epoll)
+            .block_on(tries())
+            .unwrap();
+    }
 
     /// What Linux 6.0.19 leaves behind when its bind(2) returns 1 for a busy
     /// address: a socket without a port, which listen(2) would put on a free
