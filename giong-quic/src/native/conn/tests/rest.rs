@@ -196,6 +196,21 @@ fn what_a_path_taught_is_kept() {
     }
 }
 
+/// The pacer held a datagram back last, and by now all is acknowledged: after
+/// a rest it still waits for a whole batch.
+#[test]
+fn an_empty_pacer_is_as_it_was() {
+    let mut p = silent(Config::default());
+    let (now, s) = (p.now, &mut p.server);
+    let (size, window, rtt) = (s.mtu.current() as u64, s.cc.window(), s.rtt.smoothed);
+    while s.pacer.delay(now, size, window, rtt, size).is_none() {
+        s.pacer.on_sent(size);
+    }
+    let naps = NAPS.get();
+    s.nap();
+    assert_eq!(NAPS.get(), naps + 1);
+}
+
 /// Streams in every state a silent connection may have them in: with a
 /// priority, finished by one side, reset, refused.
 #[test]
@@ -369,7 +384,7 @@ fn leaves(field: &str, told: &str) -> Vec<(String, String)> {
 /// connection at rest has no use for, may be.
 #[test]
 fn every_field_is_kept() {
-    const AS_NEW: [&str; 26] = [
+    const AS_NEW: [&str; 25] = [
         "spaces.early",
         "spaces.data.id",
         "spaces.data.sent",
@@ -381,7 +396,6 @@ fn every_field_is_kept() {
         // Its time is up.
         "reordering.undo",
         "pacer.due",
-        "pacer.empty",
         "flow.max_data_due",
         "bidi.max_streams_due",
         "uni.max_streams_due",

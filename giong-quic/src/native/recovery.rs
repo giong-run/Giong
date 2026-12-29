@@ -863,11 +863,11 @@ impl Pacer {
         let Pacer {
             tokens,
             due: _,
-            // Seen anew by the next `delay`.
-            empty: _,
+            empty,
             last,
         } = self;
         p.u64(tokens);
+        p.flags([empty]);
         p.option_instant(last);
     }
 

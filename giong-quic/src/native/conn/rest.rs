@@ -339,7 +339,7 @@ impl Connection {
         const STREAM: usize = N + 5 * N + 5 * N + 8;
         const LOCAL: usize = N + Pack::CID + 16;
         const REMOTE: usize = N + Pack::CID + 1 + 16;
-        const REST: usize = Raw::MOST + 1621;
+        const REST: usize = Raw::MOST + 1622;
         REST + self.hs.packed()
             + self.spaces[2].received_packed()
             + self.local_cids.len() * LOCAL
