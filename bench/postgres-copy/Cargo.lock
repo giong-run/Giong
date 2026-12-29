@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "giong"
-version = "1.6.42"
+version = "1.6.43"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "giong-postgres"
-version = "1.6.42"
+version = "1.6.43"
 dependencies = [
  "giong",
  "giong-tls",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "giong-tls"
-version = "1.6.42"
+version = "1.6.43"
 dependencies = [
  "giong",
  "libc",

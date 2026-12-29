@@ -6,9 +6,9 @@ Write [MCP](https://modelcontextprotocol.io) servers on the [giong](../README.md
 
 ```toml
 [dependencies]
-giong = "1.6.42"
-giong-http = "1.6.42"
-giong-mcp-server = "1.6.42"
+giong = "1.6.43"
+giong-http = "1.6.43"
+giong-mcp-server = "1.6.43"
 serde = { version = "1", features = ["derive"] }
 ```
 
