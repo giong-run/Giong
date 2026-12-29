@@ -59,6 +59,8 @@ pub(crate) const FLAG_UNREAD: u8 = 4;
 pub(crate) const FLAG_ROOM: u8 = 5;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const FLAG_LOOKOUT: u8 = 6;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const FLAG_UDP: u8 = 7;
 
 /// What a value event is.
 pub(crate) const VALUE_FILE_LEN: u8 = 0;
@@ -91,6 +93,7 @@ pub(crate) fn flag_name(what: u8) -> &'static str {
         FLAG_UNREAD => "whether unread data is left in the pool",
         FLAG_ROOM => "whether a Unix datagram has room",
         FLAG_LOOKOUT => "whether a full Unix datagram socket can be watched",
+        FLAG_UDP => "whether a socket is one of UDP",
         _ => "a flag",
     }
 }

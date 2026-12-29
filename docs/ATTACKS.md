@@ -27,7 +27,8 @@ The measured column is from one release run on a 4-vCPU virtual machine (Linux 6
 Rust 1.100), 2026-12-04; the rows for the attacks published from June to December 2026 (the
 HTTP/2 Bomb, header accordions, RUSTSEC-2026-0676 and 0682) from one on 2026-12-19; the heap and
 packets of a QUIC peer that acknowledges nothing or whose 1-RTT packets come too early from a debug
-build on 2026-12-25; the files nobody reads after a half-close from one on 2026-12-29.
+build on 2026-12-25; the files and the answers from memory that nobody reads after a half-close from
+one on 2026-12-29.
 
 ## Running them
 
@@ -45,7 +46,7 @@ the native one, as CI does too (`native_quic` in `scripts/check.sh`).
 
 ## What they found
 
-Ten weaknesses, all fixed in the same change as their test:
+Eleven weaknesses, all fixed in the same change as their test:
 
 | Where | Attack | Before | After |
 |---|---|---|---|
@@ -59,6 +60,7 @@ Ten weaknesses, all fixed in the same change as their test:
 | giong-quic native | PATH_CHALLENGE frames from a peer that acknowledges nothing: each answer a 1,200-byte datagram outside the congestion window, remembered until acknowledged | 200,000 packets tracked, 10.5 MB, 244 MB sent | 27 tracked, 4.3 KB; answers to another address are not tracked |
 | giong-quic native | ACK frames that acknowledge nothing new, 280 to a packet, each a pass over every packet in flight | 3.5 s CPU for 2,000 packets with 5,967 in flight | under 0.2 s |
 | giong-http HTTP/1.1, giong | A file, or a large answer behind one, asked for by a client that closes its sending side and does not read, on io_uring: each wait for room ended at once, and counted as progress of the write | a whole CPU for as long as the client stayed, past any `write_timeout` | 2.0 ms for 8 clients in 2 s, each given up at the timeout |
+| giong | A large answer from memory, asked for by a client that closes its sending side and does not read, on io_uring: the send waited in a thread of the kernel's, which counts among the threads of the process | one thread for each such client until `write_timeout`: 44 threads with 40 clients. With more clients than `pids.max` allows threads, the process could start none of its own | no thread; the send comes back and waits in the driver |
 
 Also fixed on the way: the native QUIC engine ignored STREAM_DATA_BLOCKED for a stream past the
 limit (now STREAM_LIMIT_ERROR), and a DNS answer of 4,000 records deduplicated its addresses in
@@ -76,6 +78,7 @@ Server: [`giong-http/tests/attacks/h1.rs`](../giong-http/tests/attacks/h1.rs).
 | Slowloris: heads and bodies a byte at a time | Slowloris 2009; CVE-2007-6750 | `slow_heads_and_bodies_slowloris` | closed by `request_timeout` / `min_body_rate`, under 4 s | pass |
 | Pipelined requests from a client that never reads | CVE-2019-9517 pattern on HTTP/1.1 | `pipelined_requests_from_a_client_that_does_not_read` | 2 MiB, 2 s CPU | 166 KB, 1.7 ms |
 | A large file, or a large answer from memory behind a small file, for clients that close their sending side and never read | found here | `files_for_clients_that_close_their_side_and_do_not_read` | each closed by `write_timeout`; 400 ms in 2 s; 1 MiB, beside the answer from memory | 72 KB, 2.0 ms for 8; 14 ms with the answer |
+| Large answers from memory for 12 clients that close their sending side and never read | found here | `answers_for_clients_that_close_their_side_and_do_not_read` | fewer threads of the kernel's than clients; each closed by `write_timeout`; 1 MiB beside the answers; 400 ms from full sockets to there, 4 s later | none; 122 KB; 5.0 ms |
 | Header floods: one 1 MiB head, 6,000 fields | oversized header DoS | `header_floods` | 512 KiB, 50 ms | 131 KB; 71 KB, 0.8 ms |
 | A file range past the end of the file (across it, from exactly its end, beyond it, an end past `u64::MAX`), after a large response on the same connection | IIS2Bleed, CVE-2026-145705 (HTTP.sys, 2026) | `file_ranges_past_the_end_send_only_the_file_over_http1_iis2bleed` ([`files.rs`](../giong-http/tests/attacks/files.rs)) | only the file's own bytes, then the connection closed | pass |
 | A head of 70,000 fields over HTTPS, one TLS record each | CVE-2026-47291 (HTTP.sys, 2026) | `a_head_of_one_field_per_record_http_sys_cve_2026_47291` ([`tests/tls.rs`](../giong-http/tests/tls.rs)) | answered, every field read | pass |

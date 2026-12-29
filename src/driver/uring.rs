@@ -32,7 +32,7 @@ use crate::sys::uring::{self, sqe_flags, Ring, Sqe};
 
 use super::{
     Io, IoUringFeature, KernelWorkaround, MultiIo, MultiKind, MultiPoll, Park, ProbeKind, RecvKind,
-    ZeroCopyHold, ENDS_WAIT_FOR_ROOM, F_BUF_MORE, F_ROOM, ZC_COPIED,
+    ZeroCopyHold, ENDS_WAIT_FOR_ROOM, F_BUF_MORE, F_ROOM, REFUSALS, ZC_COPIED,
 };
 use crate::buf::{BufPool, Received, RecvBuf, RingId};
 use crate::error::{Code, Error};
@@ -1129,6 +1129,22 @@ fn cancel_single<S: SingleSlot>(
     }
 }
 
+/// The flags to submit a send with `flags` with: always `MSG_DONTWAIT`.
+///
+/// Without it the ring polls the socket by itself, and for a peer that has
+/// closed its sending side that ends at once each time ([`Uring::submit_room`]).
+/// After 128 times the send goes to a kernel thread, which it keeps until
+/// there is room: one thread for each such connection, and they count among
+/// the process's threads. So a send that finds no room comes back, and
+/// [`Op`](crate::op::Op) waits before it goes again.
+///
+/// Not for [`Io::SendTo`]: a UDP socket has no peer that closes its side, so
+/// the ring's own wait is right for it.
+#[inline(always)]
+fn send_flags(flags: u32) -> u32 {
+    flags & !REFUSALS | libc::MSG_DONTWAIT as u32
+}
+
 /// The SQE for a single-shot operation. `zero_copy` says whether the ring
 /// uses [`IoUringFeature::ZeroCopySend`].
 fn sqe_for(io: &Io, zero_copy: bool) -> Sqe {
@@ -1142,22 +1158,28 @@ fn sqe_for(io: &Io, zero_copy: bool) -> Sqe {
             len,
             flags,
             zero_copy: true,
-        } if zero_copy => Sqe::send_zc(fd, buf, len, flags, SEND_ZC_REPORT_USAGE),
+        } if zero_copy => Sqe::send_zc(
+            fd,
+            buf,
+            len,
+            send_flags(flags as u32) as i32,
+            SEND_ZC_REPORT_USAGE,
+        ),
         Io::Send {
             fd,
             buf,
             len,
             flags,
             ..
-        } => Sqe::send(fd, buf, len, flags),
+        } => Sqe::send(fd, buf, len, send_flags(flags as u32) as i32),
         Io::Writable { fd } => Sqe::poll_add(fd, libc::POLLOUT as u32),
         Io::SendMsg {
             fd,
             msg,
             flags,
             zero_copy: true,
-        } if zero_copy => Sqe::sendmsg_zc(fd, msg, flags, SEND_ZC_REPORT_USAGE),
-        Io::SendMsg { fd, msg, flags, .. } => Sqe::sendmsg(fd, msg, flags),
+        } if zero_copy => Sqe::sendmsg_zc(fd, msg, send_flags(flags), SEND_ZC_REPORT_USAGE),
+        Io::SendMsg { fd, msg, flags, .. } => Sqe::sendmsg(fd, msg, send_flags(flags)),
         Io::SendTo {
             fd,
             buf,
@@ -1861,6 +1883,10 @@ impl Uring {
     /// done with the first one that says more, and cancelled then. Like a linked
     /// operation it has a `user_data` of its own, since the kernel may still
     /// complete it once its slot has gone to another operation.
+    ///
+    /// A send does not know yet whether its peer has closed its side, and few
+    /// have: its wait begins as a single-shot request, which leaves nothing to
+    /// cancel.
     #[cold]
     #[inline(never)]
     pub(super) fn submit_room(&mut self, fd: RawFd, for_send: bool, waker: &Waker) -> usize {
@@ -1872,7 +1898,11 @@ impl Uring {
             generation,
             fd as u32,
         ));
-        let sqe = Sqe::poll_add_multi(fd, libc::POLLOUT as u32);
+        let sqe = if for_send {
+            Sqe::poll_add(fd, libc::POLLOUT as u32)
+        } else {
+            Sqe::poll_add_multi(fd, libc::POLLOUT as u32)
+        };
         self.push(sqe.user_data(linked_user_data(key, generation)));
         key
     }
@@ -3755,7 +3785,15 @@ impl Uring {
             _ => return,
         };
         let mut res = res;
-        if more && res & ENDS_WAIT_FOR_ROOM == 0 {
+        let says_nothing = res > 0 && res & ENDS_WAIT_FOR_ROOM == 0;
+        if says_nothing && !more && matches!(lc, Lifecycle::Waiting(_)) {
+            // A single-shot request, as a send begins with: the wait goes on
+            // with one that stays.
+            let sqe = Sqe::poll_add_multi(fd, libc::POLLOUT as u32);
+            self.push(sqe.user_data(user_data));
+            return;
+        }
+        if says_nothing && more {
             // The peer has closed its sending side, which is known. Up to
             // Linux 6.0.9 that is all it says even if there was room before
             // this completion was posted, and the socket tells of that once.
@@ -4792,6 +4830,153 @@ mod tests {
             Err(e) if crate::driver::io_uring_unusable(&e) => {
                 eprintln!("skipped: {e}");
             }
+            other => other.unwrap(),
+        }
+    }
+
+    /// The refusals that a send carries in its flags stay out of what the
+    /// kernel gets, and the ring never waits for room itself.
+    #[test]
+    fn a_send_is_submitted_without_its_count_of_refusals() {
+        use crate::driver::Io;
+
+        let nosignal = libc::MSG_NOSIGNAL;
+        let send = |zero_copy| Io::Send {
+            fd: 3,
+            buf: std::ptr::null(),
+            len: 1,
+            flags: nosignal,
+            zero_copy,
+        };
+        let send_msg = |zero_copy| Io::SendMsg {
+            fd: 3,
+            msg: std::ptr::null(),
+            flags: nosignal as u32,
+            zero_copy,
+        };
+        for mut io in [send(false), send(true), send_msg(false), send_msg(true)] {
+            for refusals in (0..20).map(|n: u8| n.min(15)) {
+                assert_eq!(io.refusals(), refusals);
+                let sqe = sqe_for(&io, true);
+                assert_eq!(sqe.op_flags, (nosignal | libc::MSG_DONTWAIT) as u32);
+                io.count_refusal();
+            }
+        }
+    }
+
+    /// A socket that says it is writable and takes nothing, as a TCP socket
+    /// with a fixed buffer does while the system is at its limit for TCP
+    /// memory: a send to it goes again ever more rarely, not in a loop. Here
+    /// it is a datagram socket that has sent nothing yet, and the queue of the
+    /// receiver it sends to is full.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn a_send_refused_by_a_writable_socket_pauses() {
+        use crate::driver::Io;
+        use crate::op::Op;
+        use crate::time::sleep;
+        use std::cell::Cell;
+        use std::future::{poll_fn, Future};
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixDatagram};
+        use std::pin::Pin;
+        use std::time::Instant;
+
+        let run = crate::runtime::Builder::new()
+            .driver(crate::DriverKind::IoUring)
+            .block_on(async {
+                if crate::runtime::driver_kind() != crate::DriverKind::IoUring {
+                    eprintln!("skipped: no io_uring");
+                    return;
+                }
+                let name = format!("giong-op-pauses-{}", std::process::id());
+                let at = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+                let to = UnixDatagram::bind_addr(&at).unwrap();
+                to.set_nonblocking(true).unwrap();
+                let sender = || {
+                    let from = UnixDatagram::unbound().unwrap();
+                    from.set_nonblocking(true).unwrap();
+                    from
+                };
+                // With a long queue (`net.unix.max_dgram_qlen`), the buffer
+                // of one sender is used up before that: the next one goes on.
+                let mut queued = 0;
+                loop {
+                    let (other, before) = (sender(), queued);
+                    let full = loop {
+                        match other.send_to_addr(b"x", &at) {
+                            Ok(_) => queued += 1,
+                            Err(e) => break e,
+                        }
+                    };
+                    assert_eq!(full.kind(), io::ErrorKind::WouldBlock);
+                    if queued == before {
+                        break;
+                    }
+                }
+
+                let from = sender();
+                let polls = Rc::new(Cell::new(0));
+                let sending = {
+                    let (polls, fd) = (polls.clone(), from.as_raw_fd());
+                    crate::spawn(async move {
+                        // SAFETY: all-zero is a valid `sockaddr_un`, and a
+                        // valid `msghdr` below.
+                        let mut addr: libc::sockaddr_un = unsafe { mem::zeroed() };
+                        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+                        for (to, &from) in addr.sun_path[1..].iter_mut().zip(name.as_bytes()) {
+                            *to = from as libc::c_char;
+                        }
+                        let addr_len =
+                            mem::offset_of!(libc::sockaddr_un, sun_path) + 1 + name.len();
+                        let addr = Box::new(addr);
+                        let byte = Box::new(*b"y");
+                        let mut iov = Box::new(crate::sys::io_vec(byte.as_ptr(), 1));
+                        // SAFETY: as above.
+                        let mut msg: Box<libc::msghdr> = Box::new(unsafe { mem::zeroed() });
+                        msg.msg_name = std::ptr::from_ref(&*addr).cast_mut().cast();
+                        msg.msg_namelen = addr_len as libc::socklen_t;
+                        msg.msg_iov = std::ptr::from_mut(&mut *iov).cast();
+                        msg.msg_iovlen = 1;
+                        let io = Io::SendMsg {
+                            fd,
+                            msg: std::ptr::from_ref(&*msg).cast(),
+                            flags: libc::MSG_NOSIGNAL as u32,
+                            zero_copy: false,
+                        };
+                        // SAFETY: what `io` points at is on the heap, and
+                        // moves into the operation as boxes.
+                        let mut op = unsafe { Op::new(io, (addr, byte, iov, msg)) };
+                        poll_fn(|cx| {
+                            polls.set(polls.get() + 1);
+                            Pin::new(&mut op).poll(cx).map(|(res, ..)| res)
+                        })
+                        .await
+                    })
+                };
+                let start = Instant::now();
+                sleep(Duration::from_millis(300)).await;
+                // Pauses, but goes on trying: also where this thread got
+                // little of the CPU so far.
+                while polls.get() < 12 {
+                    assert!(start.elapsed() < Duration::from_secs(30), "no more tries");
+                    sleep(Duration::from_millis(1)).await;
+                }
+                assert!(!sending.is_finished());
+                // About 46 in 300 ms, for 16 tries: three at once, then one
+                // after each pause of 1, 2, 4, 8, 16 and then 32 ms.
+                let (polls, ms) = (polls.get(), start.elapsed().as_millis() as usize);
+                assert!(polls <= 30 + 3 * ms / 32, "polled {polls} times in {ms} ms");
+
+                for _ in 0..queued {
+                    to.recv(&mut [0]).unwrap();
+                }
+                assert_eq!(sending.await.unwrap(), 1);
+                let mut last = [0];
+                assert_eq!((to.recv(&mut last).unwrap(), &last), (1, b"y"));
+            });
+        match run {
+            Err(e) if crate::driver::io_uring_unusable(&e) => eprintln!("skipped: {e}"),
             other => other.unwrap(),
         }
     }
