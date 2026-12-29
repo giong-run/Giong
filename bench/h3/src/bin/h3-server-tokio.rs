@@ -18,7 +18,12 @@ fn main() {
     rt.block_on(async move {
         let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(bench_h3::server_tls()).expect("QUIC TLS");
         let config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-        let endpoint = quinn::Endpoint::server(config, bench_h3::addr()).expect("bind");
+        let socket = std::net::UdpSocket::bind(bench_h3::addr()).expect("bind");
+        // What giong-quic asks for by itself; quinn leaves it to the program.
+        let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(2 << 20);
+        let endpoint =
+            quinn::Endpoint::new(quinn::EndpointConfig::default(), Some(config), socket, Arc::new(quinn::TokioRuntime))
+                .expect("endpoint");
         while let Some(incoming) = endpoint.accept().await {
             let users = users.clone();
             tokio::spawn(async move {

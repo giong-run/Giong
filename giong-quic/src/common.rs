@@ -524,6 +524,25 @@ pub(crate) mod panics {
     }
 }
 
+/// What an endpoint asks for as the receive buffer of its socket. Linux
+/// doubles it for its own bookkeeping, and gives no more than twice
+/// `net.core.rmem_max`.
+const RECEIVE_BUFFER: usize = 2 << 20;
+/// Twice Linux's default of 212,992 bytes. Whoever has set more than this for
+/// the machine (`net.core.rmem_default`) keeps it.
+const SET_BY_HAND: usize = 425_984;
+
+/// Makes room for what comes while the worker is busy. Linux's default holds
+/// 270 small datagrams, less with most network cards, and a worker with 128
+/// busy connections is sent more than that in one turn: the kernel drops the
+/// rest, and each of those requests waits for a timeout of its client.
+/// Without the room the endpoint works, only worse.
+pub(crate) fn room_to_receive(sock: &UdpSocket) {
+    if sock.recv_buffer_size().is_ok_and(|now| now < SET_BY_HAND) {
+        let _ = sock.set_recv_buffer_size(RECEIVE_BUFFER);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -701,6 +720,33 @@ mod tests {
                 let bound = crate::drive::bind(at, None).unwrap();
                 check(bound.0.local_addr().unwrap().port());
             }
+        });
+    }
+
+    /// An endpoint's socket holds what a few hundred clients send at once
+    /// while its worker is busy: more than Linux's default, 212,992 bytes,
+    /// and all of it where `net.core.rmem_max` allows it.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_socket_has_room_for_a_burst() {
+        giong::block_on(async {
+            let at = "127.0.0.1:0".parse().unwrap();
+            let most = std::fs::read_to_string("/proc/sys/net/core/rmem_max")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(212_992);
+            let check = |sock: &UdpSocket| {
+                let got = sock.recv_buffer_size().unwrap();
+                let plain = UdpSocket::bind(at).unwrap().recv_buffer_size().unwrap();
+                assert!(got >= plain, "{got} is less than the default, {plain}");
+                assert!(
+                    got >= 2 * RECEIVE_BUFFER.min(most) || plain >= SET_BY_HAND,
+                    "{got}"
+                );
+            };
+            check(&crate::proto::bind(at, None).unwrap().1);
+            #[cfg(feature = "unstable-native-quic")]
+            check(&crate::drive::bind(at, None).unwrap().1);
         });
     }
 

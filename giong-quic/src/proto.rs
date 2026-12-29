@@ -30,8 +30,8 @@ use quinn_proto::{
 };
 
 use crate::common::{
-    add_waker, datagrams, made, sent, wake_all, IfPanics, Line, Refused, Tokens, Waiters,
-    ANSWERS_WAITING,
+    add_waker, datagrams, made, room_to_receive, sent, wake_all, IfPanics, Line, Refused, Tokens,
+    Waiters, ANSWERS_WAITING,
 };
 use crate::depth::Depth;
 use crate::engine::{quietly, wake, Bound, Driven, Engine, Sid};
@@ -1597,6 +1597,7 @@ pub(crate) fn bind(
     let sock = UdpSocket::bind(addr)?;
     // GRO needs 64 KiB receive buffers; without them datagrams come one by
     // one, which is correct, only slower.
+    room_to_receive(&sock);
     let _ = sock.set_gro(true);
     // No datagram is cut in two on the way (RFC 9000, 14): a probe of the
     // path's MTU that arrived in pieces would prove nothing.
