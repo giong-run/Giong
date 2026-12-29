@@ -354,6 +354,8 @@ impl<T: 'static> Drop for Op<T> {
                         graveyard
                             .into_iter()
                             .for_each(crate::executor::drop_quietly);
+                    } else if driver.has_graveyard() {
+                        w.empty_graveyard_before_sleep();
                     }
                 }
                 // Dropped by code the driver runs (a waker's `wake` or

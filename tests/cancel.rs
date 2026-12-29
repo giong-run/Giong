@@ -10,6 +10,8 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use giong::net::{TcpListener, TcpStream};
@@ -66,6 +68,45 @@ fn recv_is_cancel_safe_and_loses_no_data() {
             .unwrap()
             .unwrap();
         assert_eq!(&*data, b"first");
+    });
+}
+
+/// What a dropped write held is freed before the worker sleeps, and not when
+/// something wakes it next: a server that gave up its last clients would keep
+/// their answers until then.
+#[test]
+fn a_sleeping_worker_keeps_no_buffer_of_a_dropped_write() {
+    /// Tells when it is freed.
+    struct Buf(Vec<u8>, Arc<AtomicBool>);
+    // SAFETY: the bytes are the `Vec`'s, on the heap, and never change.
+    unsafe impl giong::IoBuf for Buf {
+        fn as_ptr(&self) -> *const u8 {
+            self.0.as_ptr()
+        }
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+    }
+    impl Drop for Buf {
+        fn drop(&mut self) {
+            self.1.store(true, Ordering::Relaxed);
+        }
+    }
+
+    giong::block_on(async {
+        let (c, _s) = pair().await;
+        let freed = Arc::new(AtomicBool::new(false));
+        // More than the sockets take, so that the write waits.
+        let buf = Buf(vec![0; 16 << 20], freed.clone());
+        let write = timeout(Duration::from_millis(50), c.write_all(buf));
+        assert!(write.await.is_err(), "the sockets took it all");
+        // From another thread: a look of the worker's own would be a turn.
+        let look = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            freed.load(Ordering::Relaxed)
+        });
+        sleep(Duration::from_secs(2)).await;
+        assert!(look.join().unwrap(), "the driver kept the buffer");
     });
 }
 

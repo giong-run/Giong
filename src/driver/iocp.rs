@@ -2423,6 +2423,10 @@ impl Iocp {
         mem::take(&mut self.graveyard)
     }
 
+    pub(crate) fn has_graveyard(&self) -> bool {
+        !self.graveyard.is_empty()
+    }
+
     /// Operations the kernel has not reported yet.
     pub(crate) fn inflight(&self) -> usize {
         self.inflight

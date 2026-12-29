@@ -834,8 +834,8 @@ pub(crate) struct Worker {
     /// arm ([`PARK_PROBES`]: `probes` is not empty, read in the spin loop
     /// without borrowing it), tables to trim ([`PARK_TRIM`]), memory to
     /// give back after a quiet second ([`PARK_QUIET`]), receives to put at
-    /// rest ([`PARK_REST`]). One flag, so that
-    /// a worker with none reads one byte.
+    /// rest ([`PARK_REST`]), what the driver is to free ([`PARK_GRAVES`]).
+    /// One flag, so that a worker with none reads one byte.
     park_work: Cell<u8>,
     /// When an idle sleep last cut the trims' wait short (see
     /// [`trim_tables`](Self::trim_tables)), on `observe::clock_ns`.
@@ -1024,6 +1024,9 @@ const PARK_OWED: u8 = 8;
 /// A bit of `Worker::park_work`: the driver has had many operations at once,
 /// and receives that wait for long may go to rest (`Driver::rest_long_waits`).
 const PARK_REST: u8 = 16;
+/// A bit of `Worker::park_work`: the driver has something to free (see
+/// `Worker::empty_graveyard_before_sleep`).
+const PARK_GRAVES: u8 = 32;
 
 /// See [`Worker::wake_owed`].
 #[derive(Default)]
@@ -1718,9 +1721,17 @@ impl Worker {
             .set(if left == 0 { work } else { work | PARK_PROBES });
     }
 
+    /// The driver holds what a dropped operation used, and the kernel is done
+    /// with it: a turn frees it when it is over, but the next one may be a
+    /// long sleep.
+    pub(crate) fn empty_graveyard_before_sleep(&self) {
+        self.park_work.set(self.park_work.get() | PARK_GRAVES);
+    }
+
     /// The work of `park_work` before the event loop sleeps: tables to
     /// trim, memory to give back after a quiet second (which may shorten
-    /// `wait`), then probes to arm. `true` if a probe woke a task.
+    /// `wait`), then probes to arm. `true` if there is to be another turn
+    /// first: a probe woke a task, or that turn frees something.
     #[inline(never)]
     fn before_park(&self, wait: &mut Park) -> bool {
         let work = self.park_work.get();
@@ -1743,9 +1754,11 @@ impl Worker {
         if work & PARK_REST != 0 {
             self.rest_long_waits(wait);
         }
+        self.park_work.set(self.park_work.get() & !PARK_GRAVES);
+        let graves = work & PARK_GRAVES != 0 && self.driver.borrow().has_graveyard();
         // Wake-ups to pass on, with nothing left to run: the end of the
         // next turn does it, without a sleep before.
-        (work & PARK_PROBES != 0 && self.fire_probes(true)) || work & PARK_OWED != 0
+        (work & PARK_PROBES != 0 && self.fire_probes(true)) || work & PARK_OWED != 0 || graves
     }
 
     /// Lets the driver put receives at rest that have waited for long, and

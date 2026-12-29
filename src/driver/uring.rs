@@ -3962,6 +3962,10 @@ impl Uring {
         mem::take(&mut self.graveyard)
     }
 
+    pub(crate) fn has_graveyard(&self) -> bool {
+        !self.graveyard.is_empty()
+    }
+
     /// SQEs whose final completion is still outstanding.
     pub(crate) fn inflight(&self) -> usize {
         self.inflight

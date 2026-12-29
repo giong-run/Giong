@@ -1997,6 +1997,12 @@ impl Driver {
         each!(self, d => d.take_graveyard())
     }
 
+    /// `true` if [`take_graveyard`](Self::take_graveyard) would return
+    /// something.
+    pub(crate) fn has_graveyard(&self) -> bool {
+        each!(self, d => d.has_graveyard())
+    }
+
     /// Operations whose final completion is still outstanding.
     pub(crate) fn inflight(&self) -> usize {
         each!(self, d => d.inflight())
