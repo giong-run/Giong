@@ -319,7 +319,13 @@ fn repeated_calls_reuse_pipes() {
                 before = Some(open_fds());
             }
         }
-        assert!(open_fds() <= before.unwrap() + 2, "pipes were not reused");
+        // The other tests of this file have descriptors of their own meanwhile.
+        let start = std::time::Instant::now();
+        while open_fds() > before.unwrap() + 2 {
+            let waited = start.elapsed();
+            assert!(waited < Duration::from_secs(20), "pipes were not reused");
+            sleep(Duration::from_millis(10)).await;
+        }
     });
 }
 
