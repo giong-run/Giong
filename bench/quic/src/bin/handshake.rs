@@ -728,7 +728,8 @@ fn main() {
         let other = if client { server_at } else { client_at };
         match who {
             "native" => {
-                let mut c = NConfig::new(Config::default(), (!client).then(|| st.clone()), 0);
+                let mut c =
+                    NConfig::new(Config::default(), (!client).then(|| st.clone().into()), 0);
                 if kind == "half" {
                     c.retry_above = usize::MAX;
                     c.max_unaccepted = usize::MAX;
@@ -782,7 +783,7 @@ fn main() {
             }
             "tls" => Box::new(Tls {
                 client: client.then(|| ct.clone()),
-                server: (!client).then(|| st.clone()),
+                server: (!client).then(|| st.clone().into()),
                 params: vec![0x40; 90],
                 kept: Vec::new(),
                 conn: None,

@@ -69,7 +69,7 @@ fuzz_target!(|data: &[u8]| {
     let (sc, cc) = configs();
     let mut ops = Ops(data);
     let mode = ops.byte();
-    let mut config = EndpointConfig::new(Config::default(), Some(sc), 1);
+    let mut config = EndpointConfig::new(Config::default(), Some(sc.into()), 1);
     config.retry_above = usize::from(mode & 3);
     config.max_unaccepted = usize::from(mode >> 2 & 7);
     let mut server = Endpoint::new(config);

@@ -88,7 +88,7 @@ impl Native {
             ..Config::default()
         };
         let tls = (!work.client).then(|| Arc::new(bench_quic::server_tls()));
-        let mut ep = NEndpoint::new(NConfig::new(config, tls, 0));
+        let mut ep = NEndpoint::new(NConfig::new(config, tls.map(Into::into), 0));
         let ctls = Arc::new(bench_quic::client_tls());
         let conns = (0..conns)
             .map(|_| NConn {
