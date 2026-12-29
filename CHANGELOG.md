@@ -8,6 +8,79 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.43] - 2026-12-29
+
+### Added
+
+- **giong-quic**: the native engine (`unstable-native-quic`) writes `tracing` events, as quinn-proto
+  does: a connection that is there, moves to another address or ends, with the reason, and the
+  clients the server turns away at `debug`; lost packets, probes and packets that do not open at
+  `trace`. Where nobody listens they cost nothing that shows.
+
+### Changed
+
+- **giong-quic**: an endpoint asks for a receive buffer of 2 MiB (Linux counts it as 4, and gives at
+  most twice `net.core.rmem_max`); a larger default set on the machine is kept. With 256 busy
+  connections on one worker the kernel dropped datagrams, and requests waited for a timeout. On two
+  machines with a 25 Gbit/s link, 1 KiB answers: 320k to 390k requests/s, p99 80 to 3.9 ms, no drops
+  (native engine 432k to 583k, p99 55 to 2.7 ms); uploads 13% and 31% faster. The median grows, 0.7
+  to 2.5 ms and 0.5 to 1.6 ms: requests wait in the buffer in place of being dropped
+  ([measured](https://github.com/giong-run/Giong/tree/main/bench/results/quic/two-machines-2026-12)).
+- **giong-quic**: the native engine paces a fast path in batches of up to a millisecond, not
+  datagram by datagram: 42% less CPU for each byte over 100 ms at 3 Gbit/s.
+- **giong-tls**, **giong-quic**: rustls 0.23.47 is the oldest version they take (0.23.46 before). Up
+  to 0.23.46 a server that takes early data over TCP let a handshake message begin under the keys of
+  the early data and end under the next ones; only a configuration given to `new` with the
+  `unstable-rustls` feature can take early data there.
+- **giong-quic**: `ServerConfig::new` (`unstable-rustls`) says what is missing when the cipher suites
+  are without `TLS13_AES_128_GCM_SHA256`. Since 0.23.47 rustls refuses such a server, one that offers
+  ChaCha20 alone for example. A client may still do so.
+
+### Fixed
+
+- **giong**: with io_uring, `send_file` and `splice_to` took a whole CPU while the system was at its
+  limit for TCP memory, on a socket whose send buffer has a fixed size (`SO_SNDBUF`). They now try
+  again after 1 to 32 ms.
+- **giong**: messages that a `UnixDatagram` sends while its receiver's queue is full are no longer
+  lost. With io_uring, the driver that Gióng picks by itself from Linux 6.0 on, a message that had
+  to wait for room arrived **empty**, and its send returned `Ok(0)`: Linux takes the bytes out of a
+  message before it looks at the queue, and the ring then sent what was left. This concerns
+  `send_to`, `send_to_addr`, `send_with_fds` and `send_to_with_fds` on all of these kernels, and
+  `send` from Linux 6.10 on, in all releases since 1.5.0. (On Linux 6.0 the two that pass
+  descriptors failed with "Bad address" instead, and nothing arrived.) Streams, UDP and the epoll
+  driver lost nothing. A program that saw `Ok(0)` from such a send, or empty messages at the
+  receiver, met this.
+- **giong**: with epoll, a `send_to`, `send_to_addr` or `send_to_with_fds` on a `UnixDatagram` that
+  waited for room took a whole CPU until there was some.
+- **giong**: a `UnixDatagram` that sends to several receivers no longer waits for one that is stuck
+  before it sends to another one, and a send that waits ends when its socket is shut down.
+- **giong**: with epoll, a `send_file` or `splice_to` that found no room could miss the news of room
+  and wait for ever, if its task had used up its share of the turn just then.
+- **giong-redis**: a `Pool` with sentinels follows a failover that the sentinel it listened to
+  says nothing of. It listened to one sentinel at a time, and one that is frozen, or in Redis'
+  TILT mode (30 s without doing anything, after a slow disk held it up for some seconds), keeps
+  its connections open and announces no failover: the pool went on writing to the old primary,
+  and those writes were lost, while the other sentinels had announced the new one. It now
+  listens to all of them, on one connection each, and where they differ believes the one with
+  the newest configuration
+  ([#1334](https://github.com/giong-run/Giong/issues/1334)).
+- **giong-cli**: the calls that the build sandbox refused (`GIONG-E5089`) stand under each other.
+  From the second one on they were indented by two more spaces than the first.
+
+### Security
+
+- **giong**, **giong-http**: with io_uring, a client that asked for a file larger than the sockets
+  hold, closed its sending side (as `nc -N` does) and did not read took a whole CPU of the server,
+  and `Server::write_timeout` never ended it: not one byte moved, but each of the server's tries
+  counted as progress. Up to Linux 7.3.4 the kernel reports the closed side to whoever waits for
+  room, at once and each time, and Gióng tried again without a pause. It now waits until there is
+  room: eight such clients cost 2 ms of CPU time in two seconds, and are given up at the timeout.
+  Affected, where the driver is io_uring (the default from Linux 6.0 on): file bodies over HTTP/1.1,
+  and over HTTPS with kernel TLS; a large answer from memory behind a file on the same connection;
+  `TcpStream::send_file` (since 0.5.0) and `splice_to` (since 1.6.2); and vectored writes to a
+  stream that was used with one of the two before, or made from a non-blocking socket of the
+  standard library. With epoll, and on macOS and Windows, there was no such fault.
+
 ## [1.6.42] - 2026-12-29
 
 ### Added
@@ -9514,7 +9587,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.42...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.43...HEAD
+[1.6.43]: https://github.com/giong-run/Giong/compare/v1.6.42...v1.6.43
 [1.6.42]: https://github.com/giong-run/Giong/compare/v1.6.41...v1.6.42
 [1.6.41]: https://github.com/giong-run/Giong/compare/v1.6.40...v1.6.41
 [1.6.40]: https://github.com/giong-run/Giong/compare/v1.6.39...v1.6.40

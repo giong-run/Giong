@@ -12,7 +12,7 @@ dependencies = [
 
 [[package]]
 name = "giong"
-version = "1.6.42"
+version = "1.6.43"
 dependencies = [
  "libc",
  "windows-sys",
