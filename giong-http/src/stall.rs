@@ -235,7 +235,10 @@ mod tests {
         use std::os::fd::AsRawFd;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut ours = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let _theirs = listener.accept().unwrap();
+        let (theirs, _) = listener.accept().unwrap();
+        // Nothing was sent from this side, so its count is 0. That says
+        // nothing: gVisor's is 0 whatever the peer took.
+        assert_eq!(taken(theirs.as_raw_fd()), None);
         let before = taken(ours.as_raw_fd()).unwrap();
         ours.write_all(&[7; 3000]).unwrap();
         // Acknowledged as soon as the other side's kernel has them.

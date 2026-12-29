@@ -1414,6 +1414,48 @@ mod tests {
         }
     }
 
+    /// `write_timeout` goes by the kernel's count for a connection that others
+    /// can take requests from, and for one that was taken: without it every
+    /// poll of a write would pass for progress.
+    #[test]
+    fn what_the_client_acknowledged_is_known_of_a_shared_connection() {
+        giong::block_on(async {
+            let listener = giong::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client = std::net::TcpStream::connect(addr).unwrap();
+            let stream = listener.accept().await.unwrap();
+            stream.write_all(b"x".to_vec()).await.0.unwrap();
+            std::io::Read::read_exact(&mut client, &mut [0]).unwrap();
+            let count = stream.acknowledged();
+            assert!(count.is_some());
+            let Some(joined) = join(addr, Duration::from_millis(1), Box::new(|_| {})) else {
+                assert!(!giong::net::readable_when_shared());
+                return;
+            };
+            let Ok(shared) = joined.share(stream) else {
+                panic!("the connection is not shared");
+            };
+            assert_eq!(shared.acknowledged(), count);
+            // As `Mine::sweep` takes it.
+            let link = shared.own.link.clone();
+            shared.awaits_request();
+            link.state
+                .compare_exchange(IDLE, RESCUED, SeqCst, SeqCst)
+                .unwrap();
+            let mine = joined.mine.clone();
+            mine.active.set(mine.active.get() + 1);
+            let copy = dup(shared.stream.as_raw_fd()).unwrap();
+            let rescued = Rescued {
+                stream: Some(TcpStream::from_std(copy.into())),
+                link,
+                mine,
+                back: Cell::new(false),
+                answered: Cell::new(false),
+            };
+            assert_eq!(rescued.acknowledged(), count);
+        });
+    }
+
     #[test]
     fn a_connection_is_given_up_before_its_descriptor_closes() {
         for kind in [giong::DriverKind::Epoll, giong::DriverKind::IoUring] {

@@ -5689,6 +5689,60 @@ mod tests {
         });
     }
 
+    /// A transport without a count of what the client acknowledged, as every
+    /// one is on macOS and in gVisor, and a Unix socket. `taken` stands still.
+    struct Uncounted {
+        taken: Option<u32>,
+    }
+
+    impl Transport for Uncounted {
+        type Chunk = Vec<u8>;
+
+        async fn recv(&self) -> io::Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        fn taken(&self) -> Option<u32> {
+            self.taken
+        }
+
+        async fn write_all(&self, buf: Vec<u8>) -> (io::Result<()>, Vec<u8>) {
+            (Ok(()), buf)
+        }
+
+        async fn close_write(&self) {}
+
+        fn peer_addr(&self) -> Option<SocketAddr> {
+            None
+        }
+    }
+
+    /// Where the system does not say what the client acknowledged, a write
+    /// that is polled again moved: a client that takes a long answer slowly
+    /// gets it whole. The count of late sends does not tell otherwise. It
+    /// stands still while the client takes all there is at once.
+    #[test]
+    fn without_a_count_a_write_that_is_polled_makes_progress() {
+        const TIMEOUT: Duration = Duration::from_secs(1);
+        let write_with = |taken| async move {
+            let server = Server::new().write_timeout(TIMEOUT);
+            let conn = Conn::new(Uncounted { taken }, shared_config(&server.cfg), None);
+            let write = async {
+                let start = Instant::now();
+                while start.elapsed() < TIMEOUT * 5 / 2 {
+                    giong::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let ends = until_stalled(&conn, write).await;
+            assert!(ends.is_some(), "given up with {taken:?}");
+        };
+        giong::block_on(async {
+            let late = giong::spawn(write_with(Some(7)));
+            write_with(None).await;
+            late.await.unwrap();
+        });
+    }
+
     /// What the client of a [`Scripted`] transport does next.
     enum Step {
         Sends(Vec<u8>),
