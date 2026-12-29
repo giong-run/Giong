@@ -783,7 +783,7 @@ fn main() {
             }
             "tls" => Box::new(Tls {
                 client: client.then(|| ct.clone()),
-                server: (!client).then(|| st.clone().into()),
+                server: (!client).then(|| st.clone()),
                 params: vec![0x40; 90],
                 kept: Vec::new(),
                 conn: None,
