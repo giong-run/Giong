@@ -160,7 +160,8 @@ fn a_stream_goes_on_where_other_datagrams_just_fit_the_narrower_path() {
         |client, server, now| {
             if now >= next && client.max_datagram_size().is_some_and(|m| m >= 1_410) {
                 client.send_datagram(Bytes::from(vec![1; 1_410])).unwrap();
-                next = now + 5 * MS;
+                // Often: the MTU comes down within some 20 ms.
+                next = now + 2 * MS;
             }
             while let Some(b) = server.read_chunk(id) {
                 got += b.len();
