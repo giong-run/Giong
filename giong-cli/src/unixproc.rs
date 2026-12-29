@@ -353,6 +353,19 @@ pub(crate) fn program(pid: u64) -> Option<std::path::PathBuf> {
     Some(std::ffi::OsString::from_vec(path).into())
 }
 
+/// The CPU time that this thread has used: a pause of the thread is not in it.
+#[cfg(test)]
+pub(crate) fn cpu_time() -> std::time::Duration {
+    let mut used = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: writes the timespec it is given.
+    let done = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut used) };
+    assert_eq!(done, 0);
+    std::time::Duration::new(used.tv_sec as u64, used.tv_nsec as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::process::{CommandExt, ExitStatusExt};

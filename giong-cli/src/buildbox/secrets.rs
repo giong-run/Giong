@@ -660,15 +660,17 @@ mod tests {
     }
 
     /// A long value costs no more than its length: eight times the length is
-    /// eight times the time, and not sixty-four. A machine that does other
-    /// things makes a run longer and never shorter, so the best of each counts.
+    /// eight times the time, and not sixty-four. What the machine does besides
+    /// makes a run longer and never shorter, so the best of each counts, and of
+    /// that only the CPU time: with four programs to a CPU no run of 3 ms is
+    /// left alone.
     #[test]
     fn a_value_of_beginnings_is_read_once() {
         let time = |some: &str, length: usize| {
             let value = format!("x {}", some.repeat(length / some.len()));
-            let begins = std::time::Instant::now();
+            let begins = crate::unixproc::cpu_time();
             assert!(!is_secret("X", &value), "{some}");
-            begins.elapsed()
+            crate::unixproc::cpu_time() - begins
         };
         for some in [
             "sk-",

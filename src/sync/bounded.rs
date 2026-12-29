@@ -662,9 +662,10 @@ mod tests {
                 .unwrap()
         };
         let (short, long) = (cost(1_000), cost(16_000));
-        // Two ticks more: where the clock counts in steps of 10 ms (gVisor),
-        // both may have taken no time at all.
-        let ticks = std::time::Duration::from_millis(20);
+        // Where the clock counts in steps of 10 ms (gVisor), the short line may
+        // take no time at all and the long one a few steps. With a search
+        // through the line it takes two seconds (in a debug build).
+        let ticks = std::time::Duration::from_millis(80);
         assert!(
             long < short * 64 + ticks,
             "1,000 senders: {short:?}, 16,000: {long:?}"
