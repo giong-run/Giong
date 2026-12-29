@@ -369,7 +369,7 @@ fn leaves(field: &str, told: &str) -> Vec<(String, String)> {
 /// connection at rest has no use for, may be.
 #[test]
 fn every_field_is_kept() {
-    const AS_NEW: [&str; 25] = [
+    const AS_NEW: [&str; 26] = [
         "spaces.early",
         "spaces.data.id",
         "spaces.data.sent",
@@ -381,6 +381,7 @@ fn every_field_is_kept() {
         // Its time is up.
         "reordering.undo",
         "pacer.due",
+        "pacer.empty",
         "flow.max_data_due",
         "bidi.max_streams_due",
         "uni.max_streams_due",
