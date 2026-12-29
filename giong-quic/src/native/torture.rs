@@ -184,7 +184,7 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::CryptoProvider {
         kx_groups: vec![&SEEDED],
         secure_random: &SEEDED,
-        ..rustls::crypto::ring::default_provider()
+        ..crate::config::ring_provider()
     })
 }
 
@@ -480,7 +480,7 @@ impl Native {
         client: Option<Arc<rustls::ClientConfig>>,
         secret: u8,
     ) -> Native {
-        let mut config = EndpointConfig::new(Self::config(&limits), server, 1);
+        let mut config = EndpointConfig::new(Self::config(&limits), server.map(Into::into), 1);
         config.reset_key = Arc::new(ResetKey::new(&[secret; 32]));
         config.token_key = Arc::new(TokenKey::new(&[7; 32]));
         config.retry_above = limits.retry_above;

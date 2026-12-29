@@ -17,6 +17,8 @@ use rustls::quic::{self, DirectionalKeys, KeyChange, Keys, Secrets};
 
 use crate::engine::quietly;
 
+use crate::config::ServerTls;
+
 use super::assemble::{Assembler, Refused};
 use super::frame::code;
 use super::keys::{self, Raw};
@@ -199,6 +201,9 @@ pub struct Handshake {
 /// The TLS connection, and its CRYPTO streams.
 struct Tls {
     conn: quic::Connection,
+    /// Server: what answers the client instead of `conn` if its first message
+    /// says so. `None` once that is there.
+    other: Option<Other>,
     /// The space rustls writes into now, and the one it reads from.
     write_space: SpaceId,
     read_space: SpaceId,
@@ -209,6 +214,14 @@ struct Tls {
     /// parameters (see [`super::hello`]); what came of it so far, when it
     /// came in pieces.
     hello: Option<Vec<u8>>,
+}
+
+/// See [`ServerTls::fast_curves`].
+struct Other {
+    config: Arc<rustls::ServerConfig>,
+    version: quic::Version,
+    /// This server's transport parameters.
+    params: Vec<u8>,
 }
 
 /// The `missing_extension` alert (RFC 8446, section 6.2).
@@ -288,19 +301,25 @@ impl Handshake {
     /// a certificate. A panic there would unwind out of the endpoint's driver:
     /// it fails the handshake, as one in [`read`](Self::read).
     pub fn server(
-        config: Arc<rustls::ServerConfig>,
+        config: impl Into<ServerTls>,
         version: quic::Version,
         params: &TransportParams,
     ) -> Result<Handshake, Error> {
+        let ServerTls { all, fast_curves } = config.into();
         let mut p = Vec::with_capacity(PARAMS);
         params.encode(None, &mut p);
-        let Some(conn) = quietly(|| quic::ServerConnection::new(config, version, p)) else {
+        let other = fast_curves.map(|config| Other {
+            config,
+            version,
+            params: p.clone(),
+        });
+        let Some(conn) = server_conn(all, version, p) else {
             return Ok(Handshake::without_tls(true));
         };
-        let conn = conn.map_err(|e| tls_error(None, e))?;
-        let mut h = Handshake::new(quic::Connection::Server(conn), true);
-        if let (quic::Version::V1, Some(tls)) = (version, &mut h.tls) {
-            tls.hello = Some(Vec::new());
+        let mut h = Handshake::new(conn?, true);
+        if let Some(tls) = &mut h.tls {
+            tls.other = other;
+            tls.hello = matches!(version, quic::Version::V1).then(Vec::new);
         }
         Ok(h)
     }
@@ -309,6 +328,7 @@ impl Handshake {
         Handshake {
             tls: Some(Box::new(Tls {
                 conn,
+                other: None,
                 write_space: SpaceId::Initial,
                 read_space: SpaceId::Initial,
                 recv: Default::default(),
@@ -457,6 +477,13 @@ impl Handshake {
         let Some(tls) = &mut self.tls else {
             return Ok(());
         };
+        let other = tls.other.take();
+        if let Some(other) = other.filter(|_| crate::pq::wants_fast_curve(piece)) {
+            let Some(conn) = server_conn(other.config, other.version, other.params) else {
+                return Err(panicked());
+            };
+            tls.conn = conn?;
+        }
         if space == SpaceId::Initial {
             check_hello(&mut tls.hello, piece)?;
         }
@@ -648,6 +675,20 @@ fn forbidden_by_quic(e: &rustls::Error) -> bool {
     )
 }
 
+/// A server's connection; `None` for a panic of the application's code, which
+/// rustls asks whether the client is to show a certificate.
+fn server_conn(
+    config: Arc<rustls::ServerConfig>,
+    version: quic::Version,
+    params: Vec<u8>,
+) -> Option<Result<quic::Connection, Error>> {
+    let conn = quietly(|| quic::ServerConnection::new(config, version, params))?;
+    Some(
+        conn.map(quic::Connection::Server)
+            .map_err(|e| tls_error(None, e)),
+    )
+}
+
 /// The error a connection ends with when code of the TLS configuration
 /// panicked.
 fn panicked() -> Error {
@@ -700,7 +741,7 @@ pub(crate) mod tests {
     }
 
     fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-        with_our_keys(rustls::crypto::ring::default_provider())
+        with_our_keys(crate::config::ring_provider())
     }
 
     /// `provider` with the suites whose keys can be put away, as in the
@@ -724,9 +765,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn post_quantum_provider() -> Arc<rustls::crypto::CryptoProvider> {
-        with_our_keys(crate::pq::post_quantum(
-            rustls::crypto::ring::default_provider(),
-        ))
+        with_our_keys(crate::pq::post_quantum(crate::config::ring_provider()))
     }
 
     /// Configurations on `provider`, the server's certificate naming
@@ -752,6 +791,7 @@ pub(crate) mod tests {
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
+        client.kx_selector = &crate::pq::FirstShares;
         client.alpn_protocols = vec![b"giong".to_vec()];
         (Arc::new(server), Arc::new(client))
     }

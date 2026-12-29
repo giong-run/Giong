@@ -1679,7 +1679,7 @@ pub fn check_records(
 mod tests {
     use std::sync::Arc;
 
-    use rustls::crypto::{ring as ring_provider, CryptoProvider};
+    use rustls::crypto::{ring, CryptoProvider};
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::PrivateKeyDer;
     use rustls::{ClientConfig, RootCertStore, ServerConfig, SupportedCipherSuite};
@@ -1702,7 +1702,7 @@ mod tests {
     ) -> (Arc<ServerConfig>, Arc<ClientConfig>) {
         let provider = Arc::new(CryptoProvider {
             cipher_suites: vec![suite],
-            ..ring_provider::default_provider()
+            ..crate::ring_provider()
         });
         let version = match suite {
             SupportedCipherSuite::Tls12(_) => &rustls::version::TLS12,
@@ -1736,9 +1736,9 @@ mod tests {
     /// rustls' `ring` suites for TLS 1.3.
     fn tls13() -> [SupportedCipherSuite; 3] {
         [
-            ring_provider::cipher_suite::TLS13_AES_128_GCM_SHA256,
-            ring_provider::cipher_suite::TLS13_AES_256_GCM_SHA384,
-            ring_provider::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+            ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
+            ring::cipher_suite::TLS13_AES_256_GCM_SHA384,
+            ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
         ]
     }
 
@@ -1796,7 +1796,7 @@ mod tests {
     #[test]
     fn tls12_stays_with_rustls() {
         let cert = cert();
-        let suite = ring_provider::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256;
+        let suite = ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256;
         let (server, client) = configs(&cert, suite);
         let mut pair = Pair::with(server, client, true, true);
         assert!(pair.client.records_mut().is_none());

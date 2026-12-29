@@ -128,9 +128,10 @@ from the environment, on the native engine and only in a build with
 `--cfg giong_quic_interop`, which `run.sh` makes: `GIONG_QUIC_RETRY=always`
 and `GIONG_QUIC_KEY_UPDATE_AFTER=<packets>`. Other builds do not read them.
 Outside Docker the endpoint passes
-handshake, transfer, retry, resumption, zerortt, http3, multiconnect,
-chacha20 and keyupdate against itself on both engines; it does not take v2
-or connectionmigration (no preferred address yet).
+handshake, transfer, retry, resumption, zerortt, http3, multiconnect
+and keyupdate against itself on both engines; it does not take v2 or
+connectionmigration (no preferred address yet), nor chacha20 as the client
+(rustls takes no QUIC client that offers ChaCha20 alone, since 0.23.49).
 
 Checkpoint (plan, section 11): about four weeks of work on the native
 engine. If by then it does not pass handshake, transfer, retry, resumption

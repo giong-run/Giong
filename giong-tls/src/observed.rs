@@ -63,7 +63,7 @@ fn is_post_quantum(group: NamedGroup) -> bool {
             | NamedGroup::MLKEM512
             | NamedGroup::MLKEM768
             | NamedGroup::MLKEM1024
-    ) || group == crate::pq::secp384r1_mlkem1024()
+    ) || group == rustls::NamedGroup::secp384r1MLKEM1024
 }
 
 /// Counts a completed handshake on this worker by the group it agreed on
@@ -154,13 +154,11 @@ mod tests {
             .add(CertificateDer::from(key.cert.der().to_vec()))
             .unwrap();
         classical.config = Arc::new(
-            rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
+            rustls::ClientConfig::builder_with_provider(Arc::new(crate::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
         );
         giong::block_on(async move {
             let (post_quantum, classic, without) = counted();

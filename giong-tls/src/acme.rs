@@ -237,7 +237,7 @@ pub(crate) fn config_for(
     // Never asks for a client certificate, whatever the acceptor does: the
     // authority has none.
     let verifier = rustls::server::WebPkiClientVerifier::no_client_auth();
-    let (mut config, _) = crate::server_configs(Arc::new(One(Arc::new(key))), verifier)?;
+    let [mut config, ..] = crate::server_configs(Arc::new(One(Arc::new(key))), verifier)?;
     config.alpn_protocols = vec![ALPN.to_vec()];
     config.send_tls13_tickets = 0;
     config.session_storage = Arc::new(NoServerSessionStorage {});

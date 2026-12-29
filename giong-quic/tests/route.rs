@@ -18,6 +18,7 @@ const WORKERS: usize = 4;
 /// the chance that they all hash to the worker of the first is 4^-11.
 const ADDRESSES: usize = 12;
 
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

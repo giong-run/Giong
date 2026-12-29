@@ -823,6 +823,7 @@ async fn idle(name: &'static str, n: usize, proto: Proto) {
 /// (each with one request but for `http1`), [`IDLE_BATCH`] at a time, each
 /// batch after a line on stdin, prints `done`, and keeps them open until
 /// stdin closes.
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 pub fn idle_client(args: &[String]) {
     use std::io::{BufRead, Write};
     use std::sync::Arc;

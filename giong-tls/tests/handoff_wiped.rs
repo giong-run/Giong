@@ -47,6 +47,7 @@ unsafe impl GlobalAlloc for Watching {
 static ALLOCATOR: Watching = Watching;
 
 #[test]
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn no_copy_of_the_secrets_is_freed_unwiped() {
     let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let acceptor = TlsAcceptor::with_certificates(

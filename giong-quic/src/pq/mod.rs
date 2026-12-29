@@ -29,6 +29,7 @@ use std::sync::atomic::{compiler_fence, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use ring::rand::{SecureRandom, SystemRandom};
+use rustls::client::{KeyShareSelection, KeyShareSelector};
 use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::crypto::{
     ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, KeyProvider, SharedSecret,
@@ -208,17 +209,7 @@ pub(crate) fn post_quantum(mut provider: CryptoProvider) -> CryptoProvider {
                 }
             }
             provider.kx_groups.insert(0, &X25519MLKEM768);
-            // Second, as peers have seen it so far. But rustls 0.23.49 sends a
-            // key share of the first group that it does not count as a
-            // post-quantum one, too, and it does not count this one: X25519,
-            // whose share is a part of the first group's, goes before it there.
-            let shared_second = NamedGroup::from(0x11ed) != NamedGroup::Unknown(0x11ed);
-            let x25519 = |g: &&dyn SupportedKxGroup| g.name() == NamedGroup::X25519;
-            let at = match provider.kx_groups.iter().position(x25519) {
-                Some(x25519) if shared_second => x25519 + 1,
-                _ => 1,
-            };
-            provider.kx_groups.insert(at, &SECP384R1MLKEM1024);
+            provider.kx_groups.insert(1, &SECP384R1MLKEM1024);
         }
         Kx::Classical => fastest_first(&mut provider.kx_groups),
         Kx::PostQuantumOnly => provider.kx_groups = vec![&X25519MLKEM768, &SECP384R1MLKEM1024],
@@ -754,17 +745,115 @@ fn with_ml_dsa(algorithms: WebPkiSupportedAlgorithms) -> WebPkiSupportedAlgorith
     }
 }
 
-/// X25519, secp256r1, secp384r1, and what else there is behind them: *ring*'s
-/// order until rustls 0.23.48, which puts secp384r1 first. A client sends a
-/// key share of the first alone, and a server without that group asks for
-/// another in a round trip of its own.
-fn fastest_first(groups: &mut [&'static dyn SupportedKxGroup]) {
+/// The post-quantum groups as they are, then X25519, secp256r1, secp384r1 and
+/// what else there is: rustls' order until 0.23.48, which puts secp384r1
+/// ahead of the other two. A client sends no share of a group further down
+/// ([`FirstShares`]), and a server that wants one asks for it in a round trip
+/// of its own.
+pub(crate) fn fastest_first(groups: &mut [&'static dyn SupportedKxGroup]) {
     groups.sort_by_key(|group| match group.name() {
-        NamedGroup::X25519 => 0,
-        NamedGroup::secp256r1 => 1,
-        NamedGroup::secp384r1 => 2,
-        _ => 3,
+        name if is_hybrid(name) => 0,
+        NamedGroup::X25519 => 1,
+        NamedGroup::secp256r1 => 2,
+        NamedGroup::secp384r1 => 3,
+        _ => 4,
     });
+}
+
+/// Whether a group stands a quantum computer. rustls does not count
+/// SecP384r1MLKEM1024.
+fn is_hybrid(name: NamedGroup) -> bool {
+    name.post_quantum_secure() || name == NamedGroup::secp384r1MLKEM1024
+}
+
+/// Which key shares a client sends first: of the first post-quantum group and
+/// of the first other one, X25519, whose share is a part of the former's and
+/// costs nothing. rustls' own choice counts [`SECP384R1MLKEM1024`] among the
+/// others and would send its share of 1,665 bytes.
+#[derive(Debug)]
+pub(crate) struct FirstShares;
+
+impl KeyShareSelector for FirstShares {
+    fn select_key_shares(
+        &self,
+        hint: Option<usize>,
+        supported: &[&'static dyn SupportedKxGroup],
+    ) -> KeyShareSelection {
+        if let Some(chosen_before) = hint {
+            return KeyShareSelection::new().with(chosen_before);
+        }
+        let first = |hybrid| {
+            supported
+                .iter()
+                .position(|group| is_hybrid(group.name()) == hybrid)
+        };
+        let mut shares = KeyShareSelection::new();
+        for index in [first(true), first(false)].into_iter().flatten() {
+            shares.insert(index);
+        }
+        shares
+    }
+}
+
+/// `provider` with X25519 and secp256r1 as its only groups, for the clients
+/// that [`wants_fast_curve`] tells apart; as it is if it has neither.
+///
+/// Since 0.23.49 a rustls server ranks the groups itself: a post-quantum one,
+/// then secp384r1, then these two, wherever in its list a client has them.
+/// OpenSSL's clients before 3.5 and Java's have no post-quantum group, list
+/// secp384r1 last and send no share of it: they would wait for one more round
+/// trip, and the server would compute on the slower curve.
+pub(crate) fn fast_curves_alone(provider: &CryptoProvider) -> CryptoProvider {
+    let fast = |group: &&dyn SupportedKxGroup| {
+        matches!(group.name(), NamedGroup::X25519 | NamedGroup::secp256r1)
+    };
+    let mut provider = provider.clone();
+    if provider.kx_groups.iter().any(fast) {
+        provider.kx_groups.retain(fast);
+    }
+    provider
+}
+
+/// Whether X25519 or secp256r1 comes first in a client's `supported_groups`,
+/// of the groups this module's servers have: a server then answers it with
+/// [`fast_curves_alone`], so that the client's order decides.
+///
+/// `hello` is the ClientHello from its handshake header on, or the start of
+/// it. `false` where the list is not in there, whatever the reason: the
+/// server then offers all it has, which suits every client.
+pub(crate) fn wants_fast_curve(hello: &[u8]) -> bool {
+    /// Takes a field off `rest`, after its length in `width` bytes.
+    fn field<'a>(rest: &mut &'a [u8], width: usize) -> Option<&'a [u8]> {
+        let len = rest.get(..width)?;
+        let len = len.iter().fold(0, |n, b| n << 8 | usize::from(*b));
+        let field = rest.get(width..width + len)?;
+        *rest = &rest[width + len..];
+        Some(field)
+    }
+    fn groups(hello: &[u8]) -> Option<&[u8]> {
+        // client_hello, the length of the message, version and random.
+        if hello.first() != Some(&1) {
+            return None;
+        }
+        let mut rest = hello.get(4 + 2 + 32..)?;
+        field(&mut rest, 1)?; // session id
+        field(&mut rest, 2)?; // cipher suites
+        field(&mut rest, 1)?; // compression methods
+        rest = rest.get(2..)?; // the length of the extensions
+        loop {
+            let kind = rest.get(..2)?;
+            rest = &rest[2..];
+            let mut body = field(&mut rest, 2)?;
+            if kind == [0, 10] {
+                return field(&mut body, 2);
+            }
+        }
+    }
+    let groups = groups(hello).unwrap_or_default();
+    let fast = |group: &[u8]| matches!(group, [0, 0x17] | [0, 0x1d]);
+    let other = |group: &[u8]| matches!(group, [0, 0x18] | [0x11, 0xec..=0xed]);
+    let ours = groups.chunks_exact(2).find(|g| fast(g) || other(g));
+    ours.is_some_and(fast)
 }
 
 /// `groups` with this module's X25519 in the place of any other.
@@ -933,12 +1022,6 @@ pub(crate) struct HybridP384;
 
 pub(crate) static SECP384R1MLKEM1024: HybridP384 = HybridP384;
 
-/// The codepoint of SecP384r1MLKEM1024. rustls has a name for it since
-/// 0.23.49, and `Unknown` with the same number is not equal to that.
-pub(crate) fn secp384r1_mlkem1024() -> NamedGroup {
-    NamedGroup::from(0x11ed)
-}
-
 /// The secret of SecP384r1MLKEM1024: the ECDH secret (the x coordinate of
 /// the shared point), then ML-KEM's: the curve's half comes first in this
 /// group, unlike X25519MLKEM768.
@@ -988,7 +1071,7 @@ impl SupportedKxGroup for HybridP384 {
     }
 
     fn name(&self) -> NamedGroup {
-        secp384r1_mlkem1024()
+        NamedGroup::secp384r1MLKEM1024
     }
 
     /// TLS 1.3 only: the group is not defined for TLS 1.2.
@@ -1034,7 +1117,7 @@ impl ActiveKeyExchange for ActiveP384 {
     }
 
     fn group(&self) -> NamedGroup {
-        secp384r1_mlkem1024()
+        NamedGroup::secp384r1MLKEM1024
     }
 }
 
@@ -1197,7 +1280,7 @@ fn check_key_shares_1024(input: &[u8]) {
         match SECP384R1MLKEM1024.start_and_complete(share) {
             Ok(done) => {
                 assert!(well_formed, "a server took a malformed key share");
-                assert_eq!(done.group, secp384r1_mlkem1024());
+                assert_eq!(done.group, NamedGroup::secp384r1MLKEM1024);
                 assert_eq!(done.pub_key.len(), SERVER_SHARE_1024);
                 assert_eq!(done.secret.secret_bytes().len(), 80);
             }
@@ -1637,6 +1720,90 @@ mod tests {
             secret.secret_bytes()[32..],
             server.secret.secret_bytes()[32..]
         );
+    }
+
+    /// A ClientHello, from its handshake header on, with this list of groups
+    /// between two other extensions; and where the list ends.
+    fn hello_with(groups: &[u16]) -> (Vec<u8>, usize) {
+        let mut hello = vec![1, 0, 0, 0, 3, 3];
+        hello.extend_from_slice(&[7; 32]);
+        hello.extend_from_slice(&[2, 9, 9]); // session id
+        hello.extend_from_slice(&[0, 2, 0x13, 0x01]); // cipher suites
+        hello.extend_from_slice(&[1, 0]); // compression methods
+        let extensions = hello.len();
+        // The length of all, and supported_versions.
+        hello.extend_from_slice(&[0, 0, 0, 43, 0, 3, 2, 3, 4]);
+        let len = (groups.len() * 2) as u16;
+        hello.extend_from_slice(&[0, 10]);
+        hello.extend_from_slice(&(len + 2).to_be_bytes());
+        hello.extend_from_slice(&len.to_be_bytes());
+        for group in groups {
+            hello.extend_from_slice(&group.to_be_bytes());
+        }
+        let end = hello.len();
+        hello.extend_from_slice(&[0, 23, 0, 0]);
+        let all = (hello.len() - extensions - 2) as u16;
+        hello[extensions..extensions + 2].copy_from_slice(&all.to_be_bytes());
+        let len = (hello.len() - 4) as u16;
+        hello[2..4].copy_from_slice(&len.to_be_bytes());
+        (hello, end)
+    }
+
+    #[test]
+    fn who_wants_a_fast_curve_is_told_by_the_first_group() {
+        const GREASE: u16 = 0x2a2a;
+        for (groups, wanted) in [
+            // OpenSSL 3.0: X25519, secp256r1, X448, secp521r1, secp384r1.
+            (&[0x1d, 0x17, 0x1e, 0x19, 0x18][..], true),
+            // Browsers before the hybrids.
+            (&[GREASE, 0x1d, 0x17, 0x18], true),
+            (&[0x17, 0x18], true),
+            (&[0x1d], true),
+            // The client's order decides against a hybrid, too.
+            (&[0x1d, 0x11ec], true),
+            (&[0x11ec, 0x1d, 0x18], false),
+            (&[0x11ed, 0x17], false),
+            (&[0x18, 0x1d, 0x17], false),
+            (&[0x19, 0x18, 0x17], false),
+            (&[0x18], false),
+            (&[0x19, 0x1e, 0x100], false),
+            (&[], false),
+        ] {
+            let (hello, end) = hello_with(groups);
+            assert_eq!(wants_fast_curve(&hello), wanted, "{groups:x?}");
+            // As much of it as arrived, down to nothing.
+            for cut in 0..hello.len() {
+                let known = wanted && cut >= end;
+                assert_eq!(wants_fast_curve(&hello[..cut]), known, "{groups:x?} {cut}");
+            }
+        }
+        // Another message, and lengths that point past the end.
+        let (mut other, _) = hello_with(&[0x1d]);
+        other[0] = 2;
+        assert!(!wants_fast_curve(&other));
+        for at in 38..other.len() {
+            let (mut broken, _) = hello_with(&[0x1d]);
+            broken[at] = 0xff;
+            wants_fast_curve(&broken);
+        }
+    }
+
+    #[test]
+    fn a_client_sends_the_shares_of_one_hybrid_and_one_curve() {
+        use rustls::crypto::ring::kx_group::{SECP256R1, X25519};
+        let picked = |hint, groups: &[&'static dyn SupportedKxGroup]| {
+            let picked = FirstShares.select_key_shares(hint, groups);
+            let picks = |i: &usize| picked == picked.with(*i);
+            (0..groups.len()).filter(picks).collect::<Vec<_>>()
+        };
+        let all: &[&'static dyn SupportedKxGroup] =
+            &[&X25519MLKEM768, &SECP384R1MLKEM1024, X25519, SECP256R1];
+        assert_eq!(picked(None, all), [0, 2]);
+        assert_eq!(picked(None, &all[1..]), [0, 1]);
+        assert_eq!(picked(None, &all[..2]), [0], "post-quantum-only");
+        assert_eq!(picked(None, &all[2..]), [0], "classical");
+        // What the server chose before, and nothing else.
+        assert_eq!(picked(Some(3), all), [3]);
     }
 
     #[test]

@@ -36,6 +36,7 @@ fn main() {
         .unwrap();
 }
 
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn config() -> giong_quic::ServerConfig {
     let (certs, key) = bench_quic::certificate();
     let mut tls = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(

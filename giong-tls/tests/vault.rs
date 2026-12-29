@@ -35,6 +35,7 @@ fn pki() -> Pki {
 }
 
 /// A blocking rustls client limited to `versions`.
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn client(
     addr: SocketAddr,
     roots: &RootCertStore,

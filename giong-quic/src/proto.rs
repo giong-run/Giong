@@ -2670,7 +2670,7 @@ mod tests {
 
     /// TLS configurations of a server and a client that trusts it.
     fn tls() -> (rustls::ServerConfig, rustls::ClientConfig) {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::config::ring_provider());
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let der = cert.cert.der().clone();
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());

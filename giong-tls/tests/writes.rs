@@ -39,6 +39,7 @@ fn tls12_with_record_limit() -> SupportedCipherSuite {
     SupportedCipherSuite::Tls12(limited)
 }
 
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn configs(suite: SupportedCipherSuite) -> (Arc<ServerConfig>, Arc<ClientConfig>) {
     let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let mut provider = rustls::crypto::ring::default_provider();

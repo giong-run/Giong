@@ -643,6 +643,7 @@ impl rustls::client::ClientSessionStore for Forgets {
     }
 }
 
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn tls_configs(pq: bool, kind: &str) -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
     let early = kind == "early";
     let ring = rustls::crypto::ring::default_provider();

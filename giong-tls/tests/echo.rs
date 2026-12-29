@@ -21,6 +21,7 @@ struct Certs {
     roots: RootCertStore,
 }
 
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn certs(versions: &[&'static rustls::SupportedProtocolVersion]) -> Certs {
     let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let cert_pem = key.cert.pem();
@@ -148,6 +149,7 @@ fn roundtrip(versions: &[&'static rustls::SupportedProtocolVersion]) {
 
 /// A client configuration like `certs`' that offers only `versions` and
 /// lists the cipher suites in the order of `suites`.
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn client_listing(
     c: &Certs,
     versions: &[&'static rustls::SupportedProtocolVersion],
@@ -189,6 +191,7 @@ fn negotiated(
 }
 
 #[test]
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn from_pem_prefers_aes_128_gcm_unless_the_client_lists_chacha20_first() {
     use rustls::CipherSuite as S;
     let tls13 = &[&rustls::version::TLS13][..];
@@ -466,6 +469,7 @@ fn a_recv_dropped_at_its_first_poll_can_still_send() {
 }
 
 #[test]
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn bad_handshakes_fail_without_harming_the_server() {
     let c = certs(rustls::ALL_VERSIONS);
     let acceptor = c.acceptor.handshake_timeout(Duration::from_millis(300));

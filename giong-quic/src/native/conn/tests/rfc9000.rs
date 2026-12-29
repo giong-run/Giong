@@ -2253,7 +2253,11 @@ fn no_connection_starts_in_less_than_1200_bytes() {
     let now = Instant::now();
     let mut buf = vec![0; 65536];
     for (len, taken) in [(MIN_INITIAL - 1, false), (MIN_INITIAL, true)] {
-        let mut server = Endpoint::new(EndpointConfig::new(Config::default(), Some(sc.clone()), 1));
+        let mut server = Endpoint::new(EndpointConfig::new(
+            Config::default(),
+            Some(sc.clone().into()),
+            1,
+        ));
         let ids = (&cid(7)[..], &cid(1)[..]);
         let mut d = made_initial(rustls::Side::Client, &cid(7), ids, b"", 0, &[1; 1_100]);
         d.resize(len, 0);

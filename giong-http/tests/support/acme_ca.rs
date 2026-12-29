@@ -538,6 +538,7 @@ impl ServerCertVerifier for Anyone {
         Ok(HandshakeSignatureValid::assertion())
     }
 
+    #[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         rustls::crypto::ring::default_provider()
             .signature_verification_algorithms
@@ -546,6 +547,7 @@ impl ServerCertVerifier for Anyone {
 }
 
 /// The certificate the server on `port` shows for `name`.
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 pub fn look(port: u16, name: &str, protocols: &[&[u8]]) -> io::Result<Vec<u8>> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = ClientConfig::builder_with_provider(provider)

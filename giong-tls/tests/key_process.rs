@@ -137,6 +137,7 @@ async fn fetch(addr: std::net::SocketAddr, connector: &TlsConnector) -> io::Resu
     }
 }
 
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn tls12_connector(root_pem: &str) -> TlsConnector {
     use giong_tls::rustls;
     use rustls::pki_types::pem::PemObject;

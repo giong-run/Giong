@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use rustls::quic::{self as rq, DirectionalKeys, Keys, PacketKeySet, Secrets};
 
+use crate::config::ServerTls;
+
 use super::cid::{ConnectionId, Issued};
 use super::frame::{self, code, ty, Close, Frame};
 use super::keys::{self, Raw, SpaceKeys};
@@ -1335,7 +1337,7 @@ impl Connection {
     /// `client_scid`. `local_cid` is the ID we pick. The Initial itself is
     /// then passed to [`Connection::handle`].
     pub fn accept(
-        tls: Arc<rustls::ServerConfig>,
+        tls: impl Into<ServerTls>,
         config: impl Into<Rc<Config>>,
         local_cid: ConnectionId,
         client_dcid: ConnectionId,
@@ -1369,7 +1371,7 @@ impl Connection {
     /// what the token says the client's first Initial went to, and the
     /// client's address counts as validated (RFC 9000, 8.1.2).
     pub fn accept_retried(
-        tls: Arc<rustls::ServerConfig>,
+        tls: impl Into<ServerTls>,
         config: impl Into<Rc<Config>>,
         local_cid: ConnectionId,
         client_dcid: ConnectionId,
@@ -6496,7 +6498,7 @@ pub(crate) mod tests {
     fn a_post_quantum_handshake_takes_no_more_round_trips() {
         use crate::native::tls::tests::{configs_with, post_quantum_provider};
 
-        let classical = || Arc::new(rustls::crypto::ring::default_provider());
+        let classical = || Arc::new(crate::config::ring_provider());
         let short = ["localhost".to_string()];
         let (sc, cc) = configs_with(classical(), &short);
         assert_eq!(client_flights(sc, cc), 2);

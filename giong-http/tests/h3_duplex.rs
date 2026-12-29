@@ -15,6 +15,7 @@ use giong_http::client::{Client, ErrorKind};
 use giong_http::{Body, Handler, Request, Response, Server, Trailers, Version};
 use giong_quic::{ClientConfig, Endpoint, ServerConfig, TransportConfig};
 
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

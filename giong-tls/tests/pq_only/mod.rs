@@ -26,6 +26,7 @@ pub fn certificate() -> (String, String) {
 
 /// *ring*'s classical provider, as a peer that has never heard of ML-KEM
 /// uses it.
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 pub fn classical() -> Arc<rustls::crypto::CryptoProvider> {
     let mut provider = rustls::crypto::ring::default_provider();
     provider

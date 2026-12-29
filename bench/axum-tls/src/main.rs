@@ -31,6 +31,7 @@ async fn compute(Query(q): Query<N>) -> Json<serde_json::Value> {
 async fn upload(body: Bytes) -> String { body.len().to_string() }
 
 #[tokio::main]
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 async fn main() {
     let app = Router::new()
         .route("/json", get(json))

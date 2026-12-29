@@ -53,6 +53,7 @@ struct Target {
 }
 
 impl Target {
+    #[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
     fn start(timeout: Duration) -> Self {
         let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let (cert_pem, key_pem) = (key.cert.pem(), key.key_pair.serialize_pem());
