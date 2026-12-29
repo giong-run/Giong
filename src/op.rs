@@ -8,8 +8,12 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use crate::budget;
-use crate::driver::{Io, Start, ZeroCopyHold};
+use crate::driver::{Driver, Io, Start, ZeroCopyHold};
+#[cfg(target_os = "linux")]
+use crate::driver::{ENDS_WAIT_FOR_ROOM, F_ROOM};
 use crate::runtime;
+#[cfg(unix)]
+use crate::sys::RawSock;
 
 /// One operation → one result.
 ///
@@ -32,6 +36,70 @@ pub(crate) struct Op<T: 'static> {
     worker_uid: usize,
     /// Operations are tied to one worker thread.
     _not_send: PhantomData<*const ()>,
+}
+
+/// Waits until socket `fd` can take more, for a caller that writes to it
+/// itself and got `EAGAIN`. Returns a non-negative value when the caller
+/// should try again.
+#[cfg(unix)]
+pub(crate) async fn writable(fd: RawSock) -> i32 {
+    // SAFETY: the operation has no pointers.
+    let (res, _, ()) = unsafe { Op::new(Io::Writable { fd }, ()) }.await;
+    // Not room, but a peer that has closed its sending side, as a client may
+    // that has asked for all it wants: the ring reports that whether asked or
+    // not, and would each time.
+    #[cfg(target_os = "linux")]
+    if res > 0 && res & ENDS_WAIT_FOR_ROOM == 0 {
+        return room(fd).await;
+    }
+    res
+}
+
+/// [`writable`] once it is known that the peer has closed its sending side
+/// ([`Driver::start_room`]).
+#[cfg(target_os = "linux")]
+async fn room(fd: RawSock) -> i32 {
+    // SAFETY: the operation has no pointers.
+    let mut op = unsafe { Op::new(Io::Writable { fd }, ()) };
+    poll_fn(|cx| {
+        if op.key.is_some() {
+            return Pin::new(&mut op).poll(cx).map(|(res, _, ())| res);
+        }
+        runtime::with_worker(|w| {
+            match start_room(w, &mut w.driver.borrow_mut(), fd, false, cx.waker()) {
+                Charged::Done(res, _) => Poll::Ready(res),
+                Charged::Submitted(key) => {
+                    op.key = Some(key);
+                    op.worker_uid = w.shared.uid;
+                    Poll::Pending
+                }
+                Charged::Waiting => Poll::Pending,
+            }
+        })
+    })
+    .await
+}
+
+/// [`Driver::start_room`] under the budget of the task being polled, if any.
+#[cfg(target_os = "linux")]
+#[cold]
+#[inline(never)]
+fn start_room(
+    w: &runtime::Worker,
+    driver: &mut Driver,
+    fd: RawSock,
+    for_send: bool,
+    waker: &std::task::Waker,
+) -> Charged {
+    let budget = w.budget.get();
+    let start = |driver: &mut Driver| driver.start_room(fd, for_send, waker);
+    if !budget.is_null() {
+        return start_charged(w, driver, waker, budget, start);
+    }
+    match start(driver) {
+        Start::Done(res, flags) => Charged::Done(res, flags),
+        Start::Submitted(key) => Charged::Submitted(op_key(key)),
+    }
 }
 
 /// Set in `Op::key` when the operation holds an I/O slot of the budget its
@@ -111,6 +179,35 @@ impl<T: 'static> Op<T> {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl<T: 'static> Op<T> {
+    /// After `EAGAIN` with `flags`: starts a wait for room if this is a send.
+    /// `false` if the operation is to go again at once.
+    #[cold]
+    #[inline(never)]
+    fn waits_for_room(
+        &mut self,
+        w: &runtime::Worker,
+        driver: &mut Driver,
+        flags: u32,
+        waker: &std::task::Waker,
+    ) -> bool {
+        let fd = match self.io.and_then(|io| io.sends_when_ready()) {
+            Some(fd) if flags & F_ROOM == 0 => fd,
+            _ => return false,
+        };
+        match start_room(w, driver, fd, true, waker) {
+            Charged::Submitted(key) => {
+                self.key = Some(key);
+                self.worker_uid = w.shared.uid;
+                true
+            }
+            Charged::Waiting => true,
+            Charged::Done(..) => false,
+        }
+    }
+}
+
 impl<T: 'static> Future for Op<T> {
     /// `(result, completion flags, resources)`.
     type Output = (i32, u32, T);
@@ -127,7 +224,8 @@ impl<T: 'static> Future for Op<T> {
                         if !budget.is_null() {
                             // Inside a budget: out of line, so that code
                             // without budgets pays one test here.
-                            match start_charged(w, &mut driver, &io, cx.waker(), budget) {
+                            let start = |driver: &mut Driver| driver.start(&io, cx.waker());
+                            match start_charged(w, &mut driver, cx.waker(), budget, start) {
                                 Charged::Done(res, flags) => (res, flags),
                                 Charged::Submitted(key) => {
                                     this.key = Some(key);
@@ -172,6 +270,14 @@ impl<T: 'static> Future for Op<T> {
                     // io_uring on a non-blocking socket: it gave up waiting
                     // (Linux 6.0 and 6.1 do after a second `EAGAIN`). Nothing
                     // was transferred; submitting again waits afresh.
+                    //
+                    // A send gives up at once, each time, if the peer has
+                    // closed its sending side, so it goes again only once
+                    // there is room.
+                    #[cfg(target_os = "linux")]
+                    if this.waits_for_room(w, &mut driver, flags, cx.waker()) {
+                        return Poll::Pending;
+                    }
                     continue;
                 }
                 #[cfg(target_os = "linux")]
@@ -294,16 +400,16 @@ enum Charged {
     Done(i32, u32),
 }
 
-/// Starts `io` holding one of the I/O slots of `budget`, the budget of the
-/// task being polled.
+/// Runs `start`, which starts an operation, holding one of the I/O slots of
+/// `budget`, the budget of the task being polled.
 #[cold]
 #[inline(never)]
 fn start_charged(
     w: &runtime::Worker,
-    driver: &mut crate::driver::Driver,
-    io: &Io,
+    driver: &mut Driver,
     waker: &std::task::Waker,
     budget: *const budget::Inner,
+    start: impl FnOnce(&mut Driver) -> Start,
 ) -> Charged {
     if !budget::take_io(budget, waker) {
         return Charged::Waiting;
@@ -318,7 +424,7 @@ fn start_charged(
         }
     }
     let slot = Slot(budget);
-    match driver.start(io, waker) {
+    match start(driver) {
         Start::Done(res, flags) => Charged::Done(res, flags),
         Start::Submitted(key) => {
             let key = op_key(key);

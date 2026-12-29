@@ -389,6 +389,16 @@ pub(crate) enum MultiPoll {
     Pending,
 }
 
+/// The events that end a wait for room: there is some, or the next try says
+/// why there will be none.
+#[cfg(target_os = "linux")]
+pub(crate) const ENDS_WAIT_FOR_ROOM: i32 = (libc::POLLOUT | libc::POLLERR | libc::POLLHUP) as i32;
+
+/// In the completion flags of a wait for room that stood in for a send
+/// ([`Driver::start_room`]): a bit that the kernel does not use.
+#[cfg(target_os = "linux")]
+pub(crate) const F_ROOM: u32 = 1 << 14;
+
 /// How [`Driver::start`] dealt with a single-shot operation.
 pub(crate) enum Start {
     /// Finished at once (epoll): `(result, flags)`.
@@ -665,6 +675,16 @@ impl Io {
                 | Io::Readable { .. }
                 | Io::ReadReady { .. }
         )
+    }
+
+    /// The socket of a send that waits for room by itself.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn sends_when_ready(&self) -> Option<RawSock> {
+        match *self {
+            Io::Send { fd, .. } | Io::SendMsg { fd, .. } | Io::SendTo { fd, .. } => Some(fd),
+            _ => None,
+        }
+        .filter(|_| self.waits_when_not_ready())
     }
 
     /// `true` for the linked operations that, cut by a deadline, did
@@ -1253,6 +1273,40 @@ impl Driver {
             },
             d.start(io, waker)
         )
+    }
+
+    /// Starts a wait for room in the buffer of socket `fd`, whose peer may
+    /// have closed its sending side. A single-shot poll request of io_uring
+    /// says so at once, each time, whether asked or not (`POLLRDHUP`; up to
+    /// Linux 7.3.4), and so do the waits inside its sends; this one goes on
+    /// until there is room, or nothing more can be sent.
+    ///
+    /// Completes with the events, or `-errno`. If it stands in for a send
+    /// (`for_send`), with `-EAGAIN` and [`F_ROOM`] instead of the events: the
+    /// send is to go again.
+    ///
+    /// Apart from [`start`](Self::start), whose other operations then do not
+    /// pay for the question.
+    #[cfg(target_os = "linux")]
+    #[cold]
+    pub(crate) fn start_room(&mut self, fd: RawSock, for_send: bool, waker: &Waker) -> Start {
+        #[cfg(feature = "unstable-record")]
+        if crate::record::on() {
+            return crate::record::start_room(self, fd, for_send, waker);
+        }
+        self.start_room_now(fd, for_send, waker)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn start_room_now(&mut self, fd: RawSock, for_send: bool, waker: &Waker) -> Start {
+        match self {
+            Driver::Uring(d) => Start::Submitted(d.submit_room(fd, for_send, waker)),
+            // Nobody asks here: epoll says nothing of the peer's side, and
+            // the driver waits by itself. The caller tries again.
+            Driver::Epoll(_) => Start::Done(0, 0),
+            #[cfg(giong_libkqueue)]
+            Driver::Kqueue(_) => Start::Done(0, 0),
+        }
     }
 
     /// Polls a single-shot operation, consuming its entry when it is done.

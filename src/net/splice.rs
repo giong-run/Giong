@@ -14,7 +14,7 @@ use std::io;
 
 use super::StreamSocket;
 #[cfg(target_os = "linux")]
-use super::{os_err, unexpected, Stopped};
+use super::{os_err, unexpected, Refused, Stopped};
 #[cfg(target_os = "linux")]
 use crate::driver::Io;
 #[cfg(target_os = "linux")]
@@ -152,6 +152,7 @@ impl StreamSocket {
         let chunk = pipe.capacity;
         let (pipe_read, pipe_write) = (pipe.read.as_raw_fd(), pipe.write.as_raw_fd());
         let mut since_yield = 0u64;
+        let mut refused = Refused::default();
         while moved < limit {
             let want = (limit - moved).min(chunk) as usize;
             let n = match splice(from, pipe_write, want)? {
@@ -175,8 +176,9 @@ impl StreamSocket {
                     Some(m) => {
                         left -= m;
                         moved += m as u64;
+                        refused = Refused::default();
                     }
-                    None => ready(Io::Writable { fd: dest }).await?,
+                    None => refused.wait(dest).await?,
                 }
             }
             since_yield += n as u64;
@@ -366,7 +368,7 @@ fn splice(from: RawFd, to: RawFd, len: usize) -> io::Result<Option<usize>> {
     }
 }
 
-/// Waits for readiness: `Io::Readable` or `Io::Writable`.
+/// Waits for `Io::Readable`. (For room, see [`Refused::wait`].)
 #[cfg(target_os = "linux")]
 async fn ready(io: Io) -> io::Result<()> {
     // SAFETY: the operation has no pointers.

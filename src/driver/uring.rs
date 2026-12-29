@@ -32,7 +32,7 @@ use crate::sys::uring::{self, sqe_flags, Ring, Sqe};
 
 use super::{
     Io, IoUringFeature, KernelWorkaround, MultiIo, MultiKind, MultiPoll, Park, ProbeKind, RecvKind,
-    ZeroCopyHold, F_BUF_MORE, ZC_COPIED,
+    ZeroCopyHold, ENDS_WAIT_FOR_ROOM, F_BUF_MORE, F_ROOM, ZC_COPIED,
 };
 use crate::buf::{BufPool, Received, RecvBuf, RingId};
 use crate::error::{Code, Error};
@@ -85,6 +85,11 @@ const OPS_PREFETCH_MAX: usize = 16;
 /// Bits of the generation in a [`LINKED`] `user_data`: bits 32 to 61, so
 /// that it stays clear of [`LINKED`] and of the `UD_*` values (bit 63).
 const LINK_GEN_MASK: u32 = (1 << 30) - 1;
+/// In the generation of a wait for room ([`Uring::submit_room`]), above the
+/// number.
+const ROOM: u32 = 1 << 29;
+/// Beside [`ROOM`]: the wait stands in for a send.
+const FOR_SEND: u32 = 1 << 28;
 
 /// The `user_data` of a linked operation (see [`LINKED`]); `generation` is
 /// not zero.
@@ -95,7 +100,8 @@ fn linked_user_data(key: usize, generation: u32) -> u64 {
 }
 
 /// The `user_data` the operation in slab slot `key` was submitted with:
-/// `generation` is that of a linked operation, zero for any other.
+/// `generation` is that of a linked operation or of a wait for room, zero for
+/// any other.
 #[inline]
 fn op_user_data(key: usize, generation: u32) -> u64 {
     if generation == 0 {
@@ -543,10 +549,11 @@ impl Starved {
 
 enum OpState {
     /// A single-shot operation, the generation in its `user_data` when
-    /// it was submitted with a linked timeout (zero otherwise; see
-    /// [`LINKED`]), and the submission queue's tail right after its SQE was
-    /// pushed, by which [`Uring::cancel_op`] finds an SQE the kernel has
-    /// not taken yet.
+    /// it was submitted with a linked timeout or waits for room (zero
+    /// otherwise; see [`LINKED`] and [`ROOM`]), and the submission queue's
+    /// tail right after its SQE was pushed, by which [`Uring::cancel_op`]
+    /// finds an SQE the kernel has not taken yet. (A wait for room has its
+    /// descriptor there: its cancel goes out behind its request.)
     Single(Lifecycle, u32, u32),
     Multi(Multi),
 }
@@ -1847,6 +1854,37 @@ impl Uring {
         key
     }
 
+    /// Submits a wait for room
+    /// ([`Driver::start_room`](super::Driver::start_room)), which goes on as a
+    /// single-shot operation does: a multishot poll request, whose first
+    /// completion may only say that the peer has closed its sending side. It is
+    /// done with the first one that says more, and cancelled then. Like a linked
+    /// operation it has a `user_data` of its own, since the kernel may still
+    /// complete it once its slot has gone to another operation.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn submit_room(&mut self, fd: RawFd, for_send: bool, waker: &Waker) -> usize {
+        self.make_room(1);
+        let kind = if for_send { ROOM | FOR_SEND } else { ROOM };
+        let generation = kind | self.next_generation();
+        let key = self.ops.insert(OpState::Single(
+            Lifecycle::Waiting(KeptWaker::new(waker)),
+            generation,
+            fd as u32,
+        ));
+        let sqe = Sqe::poll_add_multi(fd, libc::POLLOUT as u32);
+        self.push(sqe.user_data(linked_user_data(key, generation)));
+        key
+    }
+
+    /// The next number of a linked operation or a wait for room. Never zero,
+    /// which marks an operation that is neither.
+    #[inline]
+    fn next_generation(&mut self) -> u32 {
+        self.link_gen = self.link_gen % (FOR_SEND - 1) + 1;
+        self.link_gen
+    }
+
     /// Submits a single-shot operation followed by an
     /// `IORING_OP_LINK_TIMEOUT` at `deadline` (an absolute `CLOCK_MONOTONIC`
     /// time, see [`crate::task`]): if the operation is still waiting then,
@@ -1865,9 +1903,7 @@ impl Uring {
         if self.link_ts.is_empty() {
             self.link_ts = link_slots(self.ring.sq_capacity());
         }
-        // Never zero, which marks an operation without a linked timeout.
-        self.link_gen = (self.link_gen & LINK_GEN_MASK) % LINK_GEN_MASK + 1;
-        let generation = self.link_gen;
+        let generation = self.next_generation();
         let mark = self.ring.sq_pushed().wrapping_add(1);
         let key = self.ops.insert(OpState::Single(
             Lifecycle::Waiting(KeptWaker::new(waker)),
@@ -3661,6 +3697,7 @@ impl Uring {
             UD_WAKE => self.wake_armed = false,
             UD_CLOSE => self.pending_closes -= 1,
             watch if watch & WATCH != 0 => self.watched((watch & !WATCH) as usize),
+            room if (room >> 32) as u32 & ROOM != 0 => self.dispatch_room(room, res, more),
             linked => self.dispatch_linked(linked, res, flags, more),
         }
     }
@@ -3700,6 +3737,58 @@ impl Uring {
         }
         if let Some(fd) = orphan_fd {
             self.close_fd(fd);
+        }
+    }
+
+    /// [`dispatch_tagged`](Self::dispatch_tagged) for a wait for room (see
+    /// [`submit_room`](Self::submit_room)).
+    #[cold]
+    fn dispatch_room(&mut self, user_data: u64, res: i32, more: bool) {
+        let key = user_data as u32 as usize;
+        let (lc, fd) = match self.ops.get_mut(key) {
+            Some(OpState::Single(lc, generation, fd))
+                if op_user_data(key, *generation) == user_data =>
+            {
+                (lc, *fd as RawFd)
+            }
+            // The last completion of a wait that was over before.
+            _ => return,
+        };
+        let mut res = res;
+        if more && res & ENDS_WAIT_FOR_ROOM == 0 {
+            // The peer has closed its sending side, which is known. Up to
+            // Linux 6.0.9 that is all it says even if there was room before
+            // this completion was posted, and the socket tells of that once.
+            // Whoever finds none here is told of the next.
+            let mut now = libc::pollfd {
+                fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: one valid `pollfd`, and a timeout of zero. The future
+            // that waits keeps the socket open.
+            if !matches!(lc, Lifecycle::Waiting(_)) || unsafe { libc::poll(&mut now, 1, 0) } < 1 {
+                return;
+            }
+            res = i32::from(now.revents);
+        }
+        let waiting = match lc {
+            Lifecycle::Waiting(_) => true,
+            // Dropped, and cancelled then: the slot goes with the last one.
+            Lifecycle::Ignored { .. } if !more => false,
+            // Over, and its future has yet to see it.
+            _ => return,
+        };
+        let for_send = (user_data >> 32) as u32 & FOR_SEND != 0;
+        let (res, flags) = match res {
+            0.. if for_send => (-libc::EAGAIN, F_ROOM),
+            res => (res, 0),
+        };
+        if Self::complete(lc, res, flags, false, &mut self.graveyard) {
+            self.ops.remove(key);
+        }
+        if waiting && more {
+            self.push(Sqe::async_cancel(user_data).user_data(UD_IGNORE));
         }
     }
 
@@ -4561,6 +4650,138 @@ mod tests {
                     let buf = bufs.swap_remove(1);
                     d.cancel_op(reused, Some(buf as Box<dyn Any>), false, false);
                     drop(y);
+                });
+            });
+        match run {
+            Err(e) if crate::driver::io_uring_unusable(&e) => {
+                eprintln!("skipped: {e}");
+            }
+            other => other.unwrap(),
+        }
+    }
+
+    /// A stream whose peer has closed its sending side is waited for all the
+    /// same: until the peer has read enough, or is gone. The poll request
+    /// behind that leaves nothing in the kernel, and its last completion
+    /// means nothing to the operation that has its slot by then.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run io_uring")]
+    fn a_wait_for_room_outlasts_the_hang_up_of_the_peer() {
+        use crate::driver::{Driver, Io, Park};
+        use std::io::{Read, Write};
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+
+        fn turns(d: &mut Uring) {
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(2));
+                d.park(Park::Poll);
+            }
+        }
+        fn done(d: &mut Uring, key: usize) -> i32 {
+            for _ in 0..1000 {
+                if let Poll::Ready((res, _)) = d.poll_op(key, Waker::noop(), &mut None) {
+                    return res;
+                }
+                d.park(Park::Wait(Some(Duration::from_millis(10))));
+            }
+            panic!("it waits for ever");
+        }
+        fn fill(sock: &UnixStream) -> usize {
+            let buf = [0; 4096];
+            let sent = std::iter::from_fn(|| (&*sock).write(&buf).ok());
+            sent.sum()
+        }
+
+        let run = crate::runtime::Builder::new()
+            .driver(crate::DriverKind::IoUring)
+            .block_on(async {
+                if crate::runtime::driver_kind() != crate::DriverKind::IoUring {
+                    eprintln!("skipped: no io_uring");
+                    return;
+                }
+                crate::runtime::with_worker(|w| {
+                    let mut driver = w.driver.borrow_mut();
+                    let Driver::Uring(d) = &mut *driver else {
+                        unreachable!()
+                    };
+                    let waker = Waker::noop();
+                    let (sock, mut peer) = UnixStream::pair().unwrap();
+                    let (full, _quiet_peer) = UnixStream::pair().unwrap();
+                    sock.set_nonblocking(true).unwrap();
+                    full.set_nonblocking(true).unwrap();
+                    let fd = sock.as_raw_fd();
+                    turns(d);
+                    let before = (d.inflight, d.tracked_ops());
+                    let mut held = fill(&sock);
+                    peer.shutdown(Shutdown::Write).unwrap();
+
+                    // What such a wait is there for: the plain one ends. (Not
+                    // from Linux 7.3.5 on, which waits as it should.)
+                    let key = d.submit_op(&Io::Writable { fd }, waker);
+                    turns(d);
+                    match d.poll_op(key, waker, &mut None) {
+                        Poll::Ready((res, _)) => {
+                            assert!(res > 0 && res & ENDS_WAIT_FOR_ROOM == 0, "{res:#x}");
+                        }
+                        Poll::Pending => {
+                            d.cancel_op(key, None, false, false);
+                            turns(d);
+                        }
+                    }
+                    assert_eq!((d.inflight, d.tracked_ops()), before);
+
+                    fill(&full);
+                    for next_is_one_too in [false, true] {
+                        let key = d.submit_room(fd, false, waker);
+                        turns(d);
+                        assert!(d.poll_op(key, waker, &mut None).is_pending());
+                        let mut buf = vec![0; held];
+                        peer.read_exact(&mut buf[..1]).unwrap();
+                        turns(d);
+                        assert!(d.poll_op(key, waker, &mut None).is_pending());
+                        peer.read_exact(&mut buf[1..]).unwrap();
+                        let res = done(d, key);
+                        assert_ne!(res & i32::from(libc::POLLOUT), 0, "{res:#x}");
+
+                        // Its cancel is still to go out: it finds its own
+                        // request, not what has its slot by then.
+                        let next = if next_is_one_too {
+                            d.submit_room(full.as_raw_fd(), false, waker)
+                        } else {
+                            let readable = Io::Readable {
+                                fd: full.as_raw_fd(),
+                                alone: false,
+                            };
+                            d.submit_op(&readable, waker)
+                        };
+                        assert_eq!(next, key, "the slab reuses the slot freed last");
+                        turns(d);
+                        assert!(d.poll_op(next, waker, &mut None).is_pending());
+                        assert_eq!(d.inflight, before.0 + 1);
+                        d.cancel_op(next, None, false, false);
+                        held = fill(&sock);
+                    }
+
+                    // Dropped: once the kernel has it, and before. The slot
+                    // goes, and with it what the kernel might have used.
+                    let key = d.submit_room(fd, false, waker);
+                    turns(d);
+                    d.cancel_op(key, None, false, false);
+                    let key = d.submit_room(fd, false, waker);
+                    d.cancel_op(key, None, false, false);
+                    turns(d);
+                    assert_eq!((d.inflight, d.tracked_ops()), before);
+
+                    // Nobody is left to read.
+                    let key = d.submit_room(fd, false, waker);
+                    turns(d);
+                    assert!(d.poll_op(key, waker, &mut None).is_pending());
+                    drop(peer);
+                    let res = done(d, key);
+                    assert_ne!(res & ENDS_WAIT_FOR_ROOM, 0, "{res:#x}");
+                    turns(d);
+                    assert_eq!((d.inflight, d.tracked_ops()), before);
                 });
             });
         match run {

@@ -8,7 +8,7 @@ use std::process::Stdio;
 use crate::buf::{IoBuf, IoBufMut};
 use crate::driver::Io;
 use crate::net::os_err;
-use crate::op::Op;
+use crate::op::{writable, Op};
 use crate::runtime;
 
 /// Bytes [`PipeReader::read_to_end`] reads at a time.
@@ -43,16 +43,16 @@ impl End {
     /// Waits until the descriptor is ready, after `EAGAIN` from a descriptor
     /// that someone else made non-blocking.
     async fn ready(&self, write: bool) -> io::Result<()> {
-        let io = if write {
-            Io::Writable { fd: self.fd }
+        let res = if write {
+            writable(self.fd).await
         } else {
-            Io::Readable {
+            let io = Io::Readable {
                 fd: self.fd,
                 alone: false,
-            }
+            };
+            // SAFETY: the operation points at no memory.
+            unsafe { Op::new(io, ()) }.await.0
         };
-        // SAFETY: the operation points at no memory.
-        let (res, _, ()) = unsafe { Op::new(io, ()) }.await;
         if res < 0 {
             Err(os_err(res))
         } else {
