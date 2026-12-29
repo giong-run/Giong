@@ -408,10 +408,14 @@ struct Says {
     subscribed: AtomicBool,
     /// It cannot be reached.
     gone: AtomicBool,
+    /// It cannot be from its next answer on.
+    leaves: AtomicBool,
     /// Questions it was asked since the first subscription.
     asked: AtomicUsize,
     /// It takes questions and answers none for now.
     silent: AtomicBool,
+    /// It takes questions for its epoch, and answers none for now.
+    ponders: AtomicBool,
 }
 
 /// A sentinel that names `before` as the primary until a client asks to
@@ -427,8 +431,10 @@ fn scripted_sentinel(before: u16, after: u16, epoch: Option<u64>) -> Scripted {
         connects: AtomicUsize::new(0),
         subscribed: AtomicBool::new(false),
         gone: AtomicBool::new(false),
+        leaves: AtomicBool::new(false),
         asked: AtomicUsize::new(0),
         silent: AtomicBool::new(false),
+        ponders: AtomicBool::new(false),
     });
     let (tx, events) = mpsc::channel();
     let events = Arc::new(Mutex::new(events));
@@ -489,15 +495,19 @@ fn play_sentinel(
                 let mode = [bulk("mode"), bulk("sentinel")].concat();
                 stream.write_all(format!("%1\r\n{mode}").as_bytes())?;
             }
-            ("SENTINEL", Some("MASTER")) => match &says.epoch {
-                Some(epoch) => {
+            ("SENTINEL", Some("MASTER")) => {
+                while says.ponders.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let answer = says.epoch.as_ref().map(|epoch| {
                     let epoch = epoch.load(Ordering::SeqCst).to_string();
                     let fields = [bulk("config-epoch"), bulk(&epoch)].concat();
                     let name = [bulk("name"), bulk(MASTER)].concat();
-                    stream.write_all(format!("%2\r\n{name}{fields}").as_bytes())?;
-                }
-                None => stream.write_all(b"-NOPERM no permission to run it\r\n")?,
-            },
+                    format!("%2\r\n{name}{fields}")
+                });
+                let refused = || "-NOPERM no permission to run it\r\n".into();
+                stream.write_all(answer.unwrap_or_else(refused).as_bytes())?;
+            }
             ("SENTINEL", _) => {
                 let port = says.primary.load(Ordering::SeqCst).to_string();
                 let at = [bulk("127.0.0.1"), bulk(&port)].concat();
@@ -508,6 +518,9 @@ fn play_sentinel(
                 }
                 while says.silent.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(1));
+                }
+                if says.leaves.load(Ordering::SeqCst) {
+                    says.gone.store(true, Ordering::SeqCst);
                 }
                 stream.write_all(format!("*2\r\n{at}").as_bytes())?;
             }
@@ -546,6 +559,15 @@ async fn until(what: &str, mut holds: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !holds() {
         assert!(Instant::now() < deadline, "never: {what}");
+        giong::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Waits until the pool goes to the primary at `port`.
+async fn moves(pool: &Pool, port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while port_of(&pool.take().await.unwrap()).await != port {
+        assert!(Instant::now() < deadline, "the pool stayed where it was");
         giong::time::sleep(Duration::from_millis(1)).await;
     }
 }
@@ -645,6 +667,9 @@ fn a_sentinel_that_is_behind_does_not_take_the_pool_back() {
             let (old, new) = (setup.primary, setup.replica);
             let first = scripted_sentinel(old, old, epoch);
             let behind = scripted_sentinel(old, old, behind_at);
+            // Until the first one is gone: the watch knows of the failover from
+            // that one alone.
+            behind.says.gone.store(true, Ordering::SeqCst);
             let sentinels = [first.addr.as_str(), behind.addr.as_str()];
             let pool = Pool::new(Config::new().sentinels(MASTER, &sentinels), 2);
             // Taken before the failover, and given back after it.
@@ -663,8 +688,10 @@ fn a_sentinel_that_is_behind_does_not_take_the_pool_back() {
             assert_eq!(port_of(&pool.take().await.unwrap()).await, new);
             assert_eq!(pool.stats().opened, 2);
 
-            // The first one's subscription ends.
+            // The first one goes, and the second one is there.
+            first.says.gone.store(true, Ordering::SeqCst);
             drop(first.events);
+            behind.says.gone.store(false, Ordering::SeqCst);
             until("the watch asks the second", || {
                 behind.says.asked.load(Ordering::SeqCst) >= 1
             })
@@ -682,7 +709,6 @@ fn a_sentinel_that_is_behind_does_not_take_the_pool_back() {
             assert_eq!(pool.stats().opened, 2, "{behind_at:?}");
 
             // A failover it announces is followed.
-            first.says.gone.store(true, Ordering::SeqCst);
             behind
                 .events
                 .send(format!("{MASTER} 127.0.0.1 {new} 127.0.0.1 {old}"))
@@ -695,6 +721,289 @@ fn a_sentinel_that_is_behind_does_not_take_the_pool_back() {
             }
         });
     }
+}
+
+/// The sentinel that the pool asked first says nothing of a failover, though
+/// its connections stay open: it is frozen, or in Redis' TILT mode after a slow
+/// disk held it up. Another one announces it, whether they tell the epoch of
+/// their configuration or not.
+#[test]
+fn a_failover_is_heard_from_any_sentinel() {
+    if !crate::nodes::have_redis() {
+        return;
+    }
+    for epoch in [Some(1), None] {
+        giong::block_on(async {
+            let setup = Setup::two_primaries().await;
+            let (old, new) = (setup.primary, setup.replica);
+            let silent = scripted_sentinel(old, old, epoch);
+            let other = scripted_sentinel(old, old, epoch);
+            let sentinels = [silent.addr.as_str(), other.addr.as_str()];
+            let pool = Pool::new(Config::new().sentinels(MASTER, &sentinels), 1);
+            assert_eq!(port_of(&pool.take().await.unwrap()).await, old);
+            fails_over(&other, old, new).await;
+            assert_eq!(port_of(&pool.take().await.unwrap()).await, new);
+            assert_eq!(silent.says.primary.load(Ordering::SeqCst), old);
+
+            // The silent one wakes, and announces what is known by now: that
+            // costs no connection.
+            silent.says.primary.store(new, Ordering::SeqCst);
+            let asked = silent.says.asked.load(Ordering::SeqCst);
+            silent
+                .events
+                .send(format!("{MASTER} 127.0.0.1 {old} 127.0.0.1 {new}"))
+                .unwrap();
+            until("the watch asks what the silent one knows", || {
+                silent.says.asked.load(Ordering::SeqCst) > asked
+            })
+            .await;
+            giong::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(port_of(&pool.take().await.unwrap()).await, new);
+            assert_eq!(pool.stats().opened, 2, "{epoch:?}");
+        });
+    }
+}
+
+/// The sentinel that named the primary to the pool's first connection cannot be
+/// reached any more when the watch begins, which waits for no more than that
+/// one attempt: the others are followed.
+#[test]
+fn the_others_are_followed_when_the_first_sentinel_is_gone_at_once() {
+    if !crate::nodes::have_redis() {
+        return;
+    }
+    giong::block_on(async {
+        let setup = Setup::two_primaries().await;
+        let (old, new) = (setup.primary, setup.replica);
+        let first = scripted_sentinel(old, old, Some(1));
+        let other = scripted_sentinel(old, old, Some(1));
+        first.says.leaves.store(true, Ordering::SeqCst);
+        let sentinels = [first.addr.as_str(), other.addr.as_str()];
+        let pool = Pool::new(Config::new().sentinels(MASTER, &sentinels), 1);
+        assert_eq!(port_of(&pool.take().await.unwrap()).await, old);
+        fails_over(&other, old, new).await;
+        assert_eq!(port_of(&pool.take().await.unwrap()).await, new);
+        assert!(!first.says.subscribed.load(Ordering::SeqCst));
+    });
+}
+
+/// A sentinel that lags announces a failover after another one has announced
+/// that and the next, which went back: the pool stays where the newest
+/// configuration has the primary.
+#[test]
+fn a_failover_announced_late_does_not_take_the_pool_back() {
+    if !crate::nodes::have_redis() {
+        return;
+    }
+    giong::block_on(async {
+        let setup = Setup::two_primaries().await;
+        let (old, new) = (setup.primary, setup.replica);
+        let first = scripted_sentinel(old, old, Some(1));
+        let lags = scripted_sentinel(old, old, Some(1));
+        let sentinels = [first.addr.as_str(), lags.addr.as_str()];
+        let pool = Pool::new(Config::new().sentinels(MASTER, &sentinels), 1);
+        assert_eq!(port_of(&pool.take().await.unwrap()).await, old);
+        until("the watch asks the one that lags", || {
+            lags.says.asked.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        fails_over(&first, old, new).await;
+        assert_eq!(port_of(&pool.take().await.unwrap()).await, new);
+        // The pool's new connection asked it too.
+        let asked = first.says.asked.load(Ordering::SeqCst);
+        first.says.primary.store(old, Ordering::SeqCst);
+        first
+            .events
+            .send(format!("{MASTER} 127.0.0.1 {new} 127.0.0.1 {old}"))
+            .unwrap();
+        until("the watch asks for the epoch again", || {
+            first.says.asked.load(Ordering::SeqCst) > asked
+        })
+        .await;
+        assert_eq!(port_of(&pool.take().await.unwrap()).await, old);
+        let opened = pool.stats().opened;
+
+        lags.says.primary.store(new, Ordering::SeqCst);
+        lags.events
+            .send(format!("{MASTER} 127.0.0.1 {old} 127.0.0.1 {new}"))
+            .unwrap();
+        until("the watch asks what the late one knows", || {
+            lags.says.asked.load(Ordering::SeqCst) >= 2
+        })
+        .await;
+        // For what the pool makes of the answer.
+        giong::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(port_of(&pool.take().await.unwrap()).await, old);
+        assert_eq!(pool.stats().opened, opened);
+    });
+}
+
+/// An event does not tell the epoch of the failover, and the sentinel that
+/// sent it takes its time to answer. Meanwhile another one can be reached: it
+/// has not heard of that failover, and its epoch is higher than all that the
+/// watch knows of so far. It must not take the pool back.
+#[test]
+fn a_failover_whose_epoch_is_not_known_yet_is_not_taken_back() {
+    if !crate::nodes::have_redis() {
+        return;
+    }
+    giong::block_on(async {
+        let setup = Setup::two_primaries().await;
+        let (old, new) = (setup.primary, setup.replica);
+        let first = scripted_sentinel(old, old, Some(1));
+        let behind = scripted_sentinel(old, old, Some(5));
+        behind.says.gone.store(true, Ordering::SeqCst);
+        let sentinels = [first.addr.as_str(), behind.addr.as_str()];
+        let pool = Pool::new(Config::new().sentinels(MASTER, &sentinels), 1);
+        assert_eq!(port_of(&pool.take().await.unwrap()).await, old);
+        until("the watch asks the first", || {
+            first.says.asked.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        // The failover it announces is the one after 5.
+        first
+            .says
+            .epoch
+            .as_ref()
+            .unwrap()
+            .store(5, Ordering::SeqCst);
+        first.says.ponders.store(true, Ordering::SeqCst);
+        first.says.primary.store(new, Ordering::SeqCst);
+        first
+            .events
+            .send(format!("{MASTER} 127.0.0.1 {old} 127.0.0.1 {new}"))
+            .unwrap();
+        moves(&pool, new).await;
+        assert_eq!(pool.stats().opened, 2);
+
+        behind.says.gone.store(false, Ordering::SeqCst);
+        until("the watch asks the one that is behind", || {
+            behind.says.asked.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        for ponders in [true, false] {
+            first.says.ponders.store(ponders, Ordering::SeqCst);
+            // For what the pool makes of the answers.
+            giong::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(port_of(&pool.take().await.unwrap()).await, new, "{ponders}");
+            assert_eq!(pool.stats().opened, 2, "{ponders}");
+        }
+        // At first, for the epoch, and by the pool's new connection: known to
+        // be ahead now, it is not asked again.
+        assert_eq!(first.says.asked.load(Ordering::SeqCst), 3);
+    });
+}
+
+/// The answer of another sentinel that had to wait for the epoch of an
+/// announced failover is newer than that failover: it counts as soon as the
+/// epoch is known, wherever the two are in the list, with nothing else
+/// happening that would have the watch look again.
+#[test]
+fn an_answer_that_waited_for_an_epoch_counts() {
+    if !crate::nodes::have_redis() {
+        return;
+    }
+    for announcer in [0, 1] {
+        giong::block_on(async {
+            let setup = Setup::two_primaries().await;
+            let (old, new) = (setup.primary, setup.replica);
+            let first = scripted_sentinel(old, old, Some(1));
+            // It knows of a later failover, back to `old`.
+            let ahead = scripted_sentinel(old, old, Some(5));
+            ahead.says.gone.store(true, Ordering::SeqCst);
+            let mut sentinels = [first.addr.as_str(), ahead.addr.as_str()];
+            sentinels.rotate_right(announcer);
+            let pool = Pool::new(Config::new().sentinels(MASTER, &sentinels), 1);
+            assert_eq!(port_of(&pool.take().await.unwrap()).await, old);
+            until("the watch asks the first", || {
+                first.says.asked.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            first.says.ponders.store(true, Ordering::SeqCst);
+            first.says.primary.store(new, Ordering::SeqCst);
+            first
+                .events
+                .send(format!("{MASTER} 127.0.0.1 {old} 127.0.0.1 {new}"))
+                .unwrap();
+            moves(&pool, new).await;
+
+            ahead.says.gone.store(false, Ordering::SeqCst);
+            until("the watch asks the one that is ahead", || {
+                ahead.says.asked.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            // For the answer to be there, and wait.
+            giong::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(port_of(&pool.take().await.unwrap()).await, new);
+            first.says.ponders.store(false, Ordering::SeqCst);
+            moves(&pool, old).await;
+            assert_eq!(pool.stats().opened, 3, "announcer {announcer}");
+        });
+    }
+}
+
+/// The primary changes again before the sentinel that announced a failover has
+/// answered what its epoch is, and no event tells of that: the answer does.
+#[test]
+fn an_answer_that_is_ahead_of_the_event_is_believed() {
+    if !crate::nodes::have_redis() {
+        return;
+    }
+    for epoch in [Some(1), None] {
+        giong::block_on(async {
+            let setup = Setup::two_primaries().await;
+            let (old, new) = (setup.primary, setup.replica);
+            let Scripted { addr, events, says } = scripted_sentinel(old, old, epoch);
+            let pool = Pool::new(Config::new().sentinels(MASTER, &[&addr]), 1);
+            assert_eq!(port_of(&pool.take().await.unwrap()).await, old);
+            until("the watch asks the sentinel", || {
+                says.asked.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            says.ponders.store(true, Ordering::SeqCst);
+            says.primary.store(new, Ordering::SeqCst);
+            events
+                .send(format!("{MASTER} 127.0.0.1 {old} 127.0.0.1 {new}"))
+                .unwrap();
+            moves(&pool, new).await;
+            assert_eq!(pool.stats().opened, 2);
+
+            says.primary.store(old, Ordering::SeqCst);
+            if let Some(epoch) = &says.epoch {
+                epoch.fetch_add(1, Ordering::SeqCst);
+            }
+            says.ponders.store(false, Ordering::SeqCst);
+            moves(&pool, old).await;
+            assert_eq!(pool.stats().opened, 3);
+        });
+    }
+}
+
+/// Two sentinels that do not tell the epoch of their configuration name
+/// different primaries. The one that the pool's first connection asked is
+/// believed: the other one is listened to from the start as well, and does not
+/// take the pool away.
+#[test]
+fn a_sentinel_that_disagrees_from_the_start_does_not_move_the_pool() {
+    if !crate::nodes::have_redis() {
+        return;
+    }
+    giong::block_on(async {
+        let setup = Setup::two_primaries().await;
+        let first = scripted_sentinel(setup.primary, setup.primary, None);
+        let other = scripted_sentinel(setup.replica, setup.replica, None);
+        let sentinels = [first.addr.as_str(), other.addr.as_str()];
+        let pool = Pool::new(Config::new().sentinels(MASTER, &sentinels), 1);
+        assert_eq!(port_of(&pool.take().await.unwrap()).await, setup.primary);
+        until("the watch asks the other one", || {
+            other.says.asked.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        // For what the pool makes of the answer.
+        giong::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(port_of(&pool.take().await.unwrap()).await, setup.primary);
+        assert_eq!(pool.stats().opened, 1);
+    });
 }
 
 /// A sentinel that is behind, being cut off from the others, does not hear of
@@ -788,6 +1097,12 @@ fn a_new_connection_asks_the_sentinel_that_told_of_the_failover() {
             assert_eq!(port_of(&held).await, old);
             let asked = || first.says.asked.load(Ordering::SeqCst);
             until("the watch asks the first", || asked() == 1).await;
+            // It knows no more than the first one, which stays the one to ask.
+            until("the watch asks the second", || {
+                second.says.asked.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            giong::time::sleep(Duration::from_millis(50)).await;
             let late = on_its_way.then(|| {
                 first.says.silent.store(true, Ordering::SeqCst);
                 let pool = pool.clone();

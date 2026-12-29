@@ -179,6 +179,16 @@ impl ReadBuf {
         }
     }
 
+    /// Gives back the storage if nothing in it is still to be read. The next
+    /// bytes get as much as they need.
+    #[cfg(feature = "sentinel")]
+    pub(crate) fn give_back(&mut self) {
+        if self.start == self.data.len() {
+            self.data = Vec::new();
+            self.start = 0;
+        }
+    }
+
     /// Lends the free end of the storage, with room for at least `want`
     /// bytes, to a receive that writes straight into it (no copy through a
     /// pooled buffer). Give it back with [`filled`](Self::filled).

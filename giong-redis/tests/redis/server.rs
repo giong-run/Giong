@@ -218,19 +218,51 @@ pub fn closed_port() -> (socket2::Socket, u16) {
 /// server would fail to bind it, and that test would set up the first
 /// one's server (a merge-queue run saw a cluster node that already knew
 /// other nodes refuse `CLUSTER SET-CONFIG-EPOCH`).
-static RESERVED: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+static RESERVED: std::sync::Mutex<Vec<(u16, Claim)>> = std::sync::Mutex::new(Vec::new());
+
+/// Holds a port against the other test processes on the machine, until this
+/// one ends: two that pick the same port both find it free, and one then
+/// talks to the other's server (`scripts/burn-in.py` runs tests side by side).
+/// Its name can be bound once in a network namespace, as the port can.
+#[cfg(target_os = "linux")]
+type Claim = std::os::unix::net::UnixDatagram;
+#[cfg(not(target_os = "linux"))]
+type Claim = ();
+
+#[cfg(target_os = "linux")]
+fn claim(port: u16) -> Option<Claim> {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+    let name = SocketAddr::from_abstract_name(format!("giong-redis-test-port-{port}")).unwrap();
+    match UnixDatagram::bind_addr(&name) {
+        Ok(claim) => Some(claim),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => None,
+        Err(e) => panic!("cannot claim port {port}: {e}"),
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn claim(_: u16) -> Option<Claim> {
+    Some(())
+}
 
 /// Reserves every port of `ports` for this test binary, if none is
 /// reserved already and each can be bound now.
 pub fn reserve(ports: &[u16]) -> bool {
     let mut reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
-    let free = ports
-        .iter()
-        .all(|p| !reserved.contains(p) && std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok());
-    if free {
-        reserved.extend_from_slice(ports);
+    let mut claims = Vec::new();
+    for &p in ports {
+        if reserved.iter().any(|(r, _)| *r == p) {
+            return false;
+        }
+        let Some(claim) = claim(p) else { return false };
+        // Only once it is claimed: another process may be about to use it.
+        if std::net::TcpListener::bind(("127.0.0.1", p)).is_err() {
+            return false;
+        }
+        claims.push((p, claim));
     }
-    free
+    reserved.append(&mut claims);
+    true
 }
 
 fn server_port(taken: &[u16]) -> u16 {

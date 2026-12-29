@@ -75,9 +75,9 @@ const STALLED: Duration = Duration::from_millis(5);
 ///
 /// **With sentinels** ([`Config::sentinels`], the `sentinel` feature), each
 /// new connection goes to the primary the sentinels name, and the pool
-/// also listens to one sentinel at a time for failovers (`+switch-master`),
-/// and asks it where the primary is when it begins to: when that is another
-/// server, the connections to the old primary take no new
+/// also listens to every sentinel for failovers (`+switch-master`), on a
+/// connection to each, and asks it where the primary is when it begins to:
+/// when that is another server, the connections to the old primary take no new
 /// command and close once the commands already on them are answered, so
 /// the next command goes to the new primary. Without this, the old
 /// primary, if still up, would take writes until the sentinels turn it
