@@ -779,7 +779,12 @@ impl Socket {
 
     /// `SO_SNDBUF` as the kernel reports it.
     #[cfg_attr(
-        not(any(feature = "unstable-udp-offload", target_os = "macos", test)),
+        not(any(
+            feature = "unstable-udp-offload",
+            target_os = "linux",
+            target_os = "macos",
+            test
+        )),
         allow(dead_code)
     )]
     pub(crate) fn send_buffer_size(&self) -> io::Result<usize> {
@@ -787,7 +792,10 @@ impl Socket {
     }
 
     /// Bytes in the send buffer, as `SO_SNDBUF` counts them (`SIOCOUTQ`).
-    #[cfg_attr(not(any(feature = "unstable-udp-offload", test)), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "unstable-udp-offload", target_os = "linux", test)),
+        allow(dead_code)
+    )]
     pub(crate) fn send_queued(&self) -> io::Result<usize> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {

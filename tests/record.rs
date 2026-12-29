@@ -385,3 +385,157 @@ fn passed_descriptors_replay_as_stand_ins() {
         .unwrap();
     assert_eq!(replayed, recorded);
 }
+
+/// Fills the queue of the receiver at `path`, whatever length the system gives
+/// it: from other sockets, each until its own buffer is used up. Returns the
+/// number of messages.
+#[cfg(target_os = "linux")]
+fn fill_queue(path: &Path) -> usize {
+    let mut queued = 0;
+    loop {
+        let other = std::os::unix::net::UnixDatagram::unbound().unwrap();
+        other.set_nonblocking(true).unwrap();
+        let refused = (0..).find(|_| other.send_to(b"another's", path).is_err());
+        match refused.unwrap() {
+            0 => return queued,
+            sent => queued += sent,
+        }
+    }
+}
+
+/// Senders that wait for a full receiver, by address and connected, next to
+/// a receiver that takes its time.
+#[cfg(target_os = "linux")]
+async fn senders_of_a_full_receiver(path: PathBuf) -> Vec<String> {
+    use giong::net::UnixDatagram;
+    let _ = std::fs::remove_file(&path);
+    let receiver = UnixDatagram::bind(&path).unwrap();
+    // Full from the start.
+    let queued = fill_queue(&path);
+    for sender in 0..4 {
+        let path = path.clone();
+        giong::spawn(async move {
+            let socket = UnixDatagram::unbound().unwrap();
+            let connected = sender % 2 == 0;
+            if connected {
+                socket.connect(&path).unwrap();
+            }
+            for i in 0..20 {
+                let message = format!("{sender}: {i}").into_bytes();
+                let res = if connected {
+                    socket.send(message).await.0
+                } else {
+                    socket.send_to(message, &path).await.0
+                };
+                res.unwrap();
+            }
+        });
+    }
+    let start = giong::time::turn_clock();
+    let mut got = Vec::new();
+    for n in 0..queued + 80 {
+        if n % 8 == 0 {
+            giong::time::sleep(Duration::from_millis(1)).await;
+        }
+        let (res, message) = receiver.recv(Vec::with_capacity(64)).await;
+        res.unwrap();
+        let message = String::from_utf8(message).unwrap();
+        got.push(format!("{message} at {}us", micros(start)));
+    }
+    got
+}
+
+/// Whether there is room is the kernel's word, which a replay must not ask.
+#[cfg(target_os = "linux")]
+#[test]
+fn waits_for_a_full_receiver_replay_as_recorded() {
+    let dir = scratch("room");
+    // A path short enough for a socket, whatever the target directory.
+    let path = std::env::temp_dir().join(format!("giong-{}-record.sock", std::process::id()));
+    let recorded = Builder::new()
+        .record(&dir)
+        .block_on(senders_of_a_full_receiver(path.clone()))
+        .unwrap();
+    let file = dir.join("worker-0.giongrec");
+    let asked = Recording::open(&file)
+        .unwrap()
+        .events()
+        .filter(|event| event.to_string().contains("has room"))
+        .count();
+    assert!(asked > 0, "no sender had to wait");
+    let replayed = Builder::new()
+        .replay(&file)
+        .block_on(senders_of_a_full_receiver(path.clone()))
+        .unwrap();
+    assert_eq!(replayed, recorded);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A message that waits for a full receiver, in a process that has `spare`
+/// descriptors left.
+#[cfg(target_os = "linux")]
+async fn a_late_message(path: PathBuf, spare: u64) -> String {
+    use giong::net::UnixDatagram;
+    let _ = std::fs::remove_file(&path);
+    let receiver = UnixDatagram::bind(&path).unwrap();
+    let queued = fill_queue(&path);
+    let sender = UnixDatagram::unbound().unwrap();
+    let start = giong::time::turn_clock();
+    leave_descriptors(spare);
+    let late = giong::spawn(async move { sender.send_to(b"late".to_vec(), &path).await.0 });
+    giong::time::sleep(Duration::from_millis(20)).await;
+    for _ in 0..queued {
+        receiver.recv(Vec::with_capacity(64)).await.0.unwrap();
+    }
+    let (_, message) = receiver.recv(Vec::with_capacity(64)).await;
+    let sent = late.await.unwrap().unwrap();
+    format!("{sent} of {message:?} after {}us", micros(start))
+}
+
+/// Lowers the limit on open files so that `spare` more can be opened.
+#[cfg(target_os = "linux")]
+fn leave_descriptors(spare: u64) {
+    // SAFETY: plain system calls on a new descriptor and a valid `rlimit`.
+    unsafe {
+        let next = libc::dup(0);
+        assert!(next >= 0);
+        libc::close(next);
+        let mut limit = std::mem::zeroed::<libc::rlimit>();
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+        limit.rlim_cur = next as u64 + spare;
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+    }
+}
+
+/// A process that has no descriptor left to watch the receiver with tries on
+/// a timer. Its replay does too, though it has some. In a process of its own,
+/// as the limit is the process's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_wait_without_a_descriptor_left_replays_as_recorded() {
+    const NAME: &str = "a_wait_without_a_descriptor_left_replays_as_recorded";
+    const CHILD: &str = "GIONG_TEST_RECORD_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}");
+        return;
+    }
+    let dir = scratch("no-descriptor");
+    let path = std::env::temp_dir().join(format!("giong-{}-record.sock", std::process::id()));
+    let recorded = Builder::new()
+        .record(&dir)
+        .block_on(a_late_message(path.clone(), 0))
+        .unwrap();
+    leave_descriptors(64);
+    let replayed = Builder::new()
+        .replay(dir.join("worker-0.giongrec"))
+        .block_on(a_late_message(path.clone(), 32))
+        .unwrap();
+    assert_eq!(replayed, recorded);
+    let _ = std::fs::remove_file(&path);
+}

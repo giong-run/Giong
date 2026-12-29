@@ -27,6 +27,7 @@ use std::ptr;
 use crate::sys::socket::SockAddr;
 
 use super::os_err;
+use super::room::{self, Lookouts};
 use crate::buf::{IoBuf, IoBufMut};
 use crate::driver::Io;
 use crate::error::{raise, Code};
@@ -67,13 +68,24 @@ struct Outgoing {
     addr: libc::sockaddr_storage,
 }
 
+/// Which socket a message with descriptors goes to.
+#[derive(Clone, Copy)]
+pub(super) enum To<'a> {
+    /// The other end of a stream.
+    Stream,
+    /// The peer that a datagram socket is connected to.
+    Peer(&'a Lookouts),
+    /// The datagram socket with this address.
+    Addr(&'a SockAddr, &'a Lookouts),
+}
+
 /// Sends the bytes of `buf` on `fd`, with the descriptors `fds` (may be
-/// empty) and to `to` (for an unconnected datagram socket).
-pub(crate) async fn send<B: IoBuf>(
+/// empty), to `to`.
+pub(super) async fn send<B: IoBuf>(
     fd: RawFd,
     buf: B,
     fds: &[BorrowedFd<'_>],
-    to: Option<&SockAddr>,
+    to: To<'_>,
 ) -> (io::Result<usize>, B) {
     if fds.len() > MAX_FDS {
         let err = raise(
@@ -121,7 +133,7 @@ pub(crate) async fn send<B: IoBuf>(
         (*m).iov.iov_len = buf.len();
         (*m).hdr.msg_iov = ptr::addr_of_mut!((*m).iov);
         (*m).hdr.msg_iovlen = 1;
-        if let Some(to) = to {
+        if let To::Addr(to, _) = to {
             // A `SockAddr` holds `len()` valid bytes, which fit in
             // `sockaddr_storage`.
             ptr::copy_nonoverlapping(
@@ -146,25 +158,56 @@ pub(crate) async fn send<B: IoBuf>(
             }
         }
     }
-    let io = Io::SendMsg {
-        fd,
-        // SAFETY: a field of the live `Outgoing`, taken without a reference.
-        msg: unsafe { ptr::addr_of_mut!((*out.as_ptr()).hdr) },
-        flags: libc::MSG_NOSIGNAL as u32,
-        zero_copy: false,
+    // A stream's send waits for room in the driver, a datagram's here.
+    let (flags, room) = match to {
+        To::Stream => (libc::MSG_NOSIGNAL, None),
+        To::Peer(lookouts) => (DATAGRAM, Some((lookouts, None))),
+        To::Addr(to, lookouts) => (DATAGRAM, Some((lookouts, Some(to)))),
     };
+    let io = send_io(fd, &out, flags);
     // SAFETY: the header and what it points at are in `out` (a `KernelBox`),
     // `control` (a `Vec`'s heap buffer) and `buf` (an `IoBuf`), all owned by
     // the operation; the descriptors the control data names are `dups`,
     // owned by it too.
-    let (res, _, (buf, _control, _dups, _out)) =
-        unsafe { Op::new(io, (buf, control, dups, out)) }.await;
-    if res < 0 {
-        (Err(os_err(res)), buf)
-    } else {
-        (Ok(res as usize), buf)
+    let (res, _, parts) = unsafe { Op::new(io, (buf, control, dups, out)) }.await;
+    if let Some((lookouts, to)) = room {
+        if res == -libc::EAGAIN {
+            // SAFETY: as above; with `DATAGRAM` it waits for no room.
+            let sent = unsafe {
+                let io = send_io(fd, &parts.3, DATAGRAM);
+                room::send(fd, lookouts, to, io, parts)
+            };
+            let (res, (buf, ..)) = sent.await;
+            return (sent_bytes(res), buf);
+        }
+        lookouts.close_idle();
+    }
+    (sent_bytes(res), parts.0)
+}
+
+fn send_io(fd: RawFd, out: &KernelBox<Outgoing>, flags: i32) -> Io {
+    Io::SendMsg {
+        fd,
+        // SAFETY: a field of the live `Outgoing`, taken without a reference.
+        msg: unsafe { ptr::addr_of_mut!((*out.as_ptr()).hdr) },
+        flags: flags as u32,
+        zero_copy: false,
     }
 }
+
+/// What the result of a send says.
+#[inline(always)]
+pub(super) fn sent_bytes(res: i32) -> io::Result<usize> {
+    if res < 0 {
+        Err(os_err(res))
+    } else {
+        Ok(res as usize)
+    }
+}
+
+/// The flags of a send on a datagram socket: it does not wait for room, see
+/// [`room`].
+pub(super) const DATAGRAM: i32 = libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;
 
 /// What a receive points at: the header, the iovec, room for the sender's
 /// address, and the control buffer. Closes received descriptors nobody took

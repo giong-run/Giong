@@ -76,4 +76,6 @@ pub(crate) use format::{
     Header, FLAG_END_MISSED, FLAG_OTHERS_RUNNABLE, FLAG_RECV_ONCE, FLAG_SHUTDOWN, FLAG_UNREAD,
     FOREIGN_JOB, FOREIGN_RUN, VALUE_FILE_LEN,
 };
+#[cfg(target_os = "linux")]
+pub(crate) use format::{FLAG_LOOKOUT, FLAG_ROOM};
 pub(crate) use session::*;

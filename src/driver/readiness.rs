@@ -1309,13 +1309,31 @@ impl<P: Poller> Readiness<P> {
                     (res, Dir::Write)
                 }
                 Io::Writable { fd } => {
-                    // The caller just got EAGAIN, so the socket is full: wait
-                    // for the next "writable" edge, then let the caller try
-                    // again (`connecting` marks a wait that has begun).
-                    if *connecting {
+                    // The caller got EAGAIN, so the socket was full.
+                    if P::WATCHES_LATER {
+                        // The poller watches for "writable" from here on, and
+                        // reports what is there by itself (`connecting` marks
+                        // a wait that has begun).
+                        if *connecting {
+                            return Attempt::Done(0);
+                        }
+                        *connecting = true;
+                        return Attempt::Wait(fd, Dir::Write);
+                    }
+                    // Since that EAGAIN the edge may have come and gone, with
+                    // nobody listed for it: the wait starts later if the task
+                    // had used up its share of the turn, or its budget had no
+                    // slot left. And a wait that goes on is polled whatever
+                    // the task was woken for, which is no edge. So the socket
+                    // itself is asked, each time.
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    if libc::poll(&mut pfd, 1, 0) > 0 {
                         return Attempt::Done(0);
                     }
-                    *connecting = true;
                     return Attempt::Wait(fd, Dir::Write);
                 }
                 Io::Recv {
@@ -1463,14 +1481,18 @@ impl<P: Poller> Readiness<P> {
     }
 
     /// What an attempt of `io` on `fd` that would block (`res`) comes to:
-    /// a wait for readiness in direction `dir`, except for a UDP send on
-    /// macOS, whose `EAGAIN` gets no "writable" event to wait for: it is
-    /// tried again on a timer instead (see `nobufs`).
+    /// a wait for readiness in direction `dir`, except for a send that asked
+    /// not to wait (`MSG_DONTWAIT`), which ends with `res`, and for a UDP
+    /// send on macOS, whose `EAGAIN` gets no "writable" event to wait for:
+    /// it is tried again on a timer instead (see `nobufs`).
     #[cfg_attr(
         not(any(target_os = "macos", giong_inject_enobufs)),
         allow(unused_variables)
     )]
     fn would_block(io: &Io, connecting: bool, fd: RawFd, dir: Dir, res: i32) -> Attempt {
+        if matches!(io, Io::Send { .. } | Io::SendMsg { .. }) && !io.waits_when_not_ready() {
+            return Attempt::Done(res);
+        }
         #[cfg(any(target_os = "macos", giong_inject_enobufs))]
         if nobufs::retries(io, connecting, res) {
             return Attempt::Done(res);
@@ -1825,7 +1847,9 @@ impl<P: Poller> Readiness<P> {
     /// tried again each time its future is polled, whether or not the poller
     /// has reported room, so this tells that the peer took some long before
     /// the poller does: that waits for a good part of the socket's buffer to
-    /// be free. `None` if the driver does not know the descriptor.
+    /// be free. (Not so for a file on Linux, whose wait is for that part as
+    /// well; but there the kernel counts what a TCP peer took.) `None` if the
+    /// driver does not know the descriptor.
     pub(crate) fn sent_late(&self, fd: RawFd) -> Option<u8> {
         match self.fds.get(fd as usize) {
             Some(Some(Slot::Pollable(reg))) => Some(reg.sent_late),
@@ -2959,6 +2983,80 @@ mod tests {
         // SAFETY: one initialized `pollfd`.
         let n = unsafe { libc::poll(&mut pfd, 1, 10_000) };
         assert_eq!(n, 1, "{}", io::Error::last_os_error());
+    }
+
+    /// A wait for room may start after the edge that it waits for has come,
+    /// with nobody listed for it: the task had used up its share of the turn
+    /// when its send found none. It finds the room by itself.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "Miri cannot call epoll_wait")]
+    fn a_wait_for_room_that_starts_late_finds_it() {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::AsRawFd as _;
+
+        let (mut sock, mut peer) = stream_pair();
+        sock.set_nonblocking(true).unwrap();
+        let fd = sock.as_raw_fd();
+        let mut driver = Readiness::<Platform>::new(BufPool::new(2, 64).unwrap()).unwrap();
+        driver.register(fd).unwrap();
+        let mut buf = vec![0; 1 << 16];
+        let mut sent = 0;
+        loop {
+            match sock.write(&buf) {
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        while driver.wait_events(Some(Duration::ZERO)) > 0 {}
+        while sent > 0 {
+            sent -= peer.read(&mut buf).unwrap();
+        }
+        assert!(driver.wait_events(Some(Duration::from_secs(10))) > 0);
+        while driver.wait_events(Some(Duration::from_millis(10))) > 0 {}
+        let started = driver.start(&Io::Writable { fd }, Waker::noop());
+        assert!(matches!(started, Start::Done(0, _)), "waits for ever");
+        driver.forget(fd);
+    }
+
+    /// A wait for room that is polled for another reason, as one of several in
+    /// a task, goes on until there is room.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "Miri cannot call epoll_wait")]
+    fn a_wait_for_room_goes_on_until_there_is_some() {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::AsRawFd as _;
+
+        let (mut sock, mut peer) = stream_pair();
+        sock.set_nonblocking(true).unwrap();
+        let fd = sock.as_raw_fd();
+        let mut driver = Readiness::<Platform>::new(BufPool::new(2, 64).unwrap()).unwrap();
+        driver.register(fd).unwrap();
+        let mut buf = vec![0; 1 << 16];
+        let mut sent = 0;
+        // The kernel may still move what it took to the peer's side, which
+        // makes room too: until it does not any more.
+        while let Start::Done(..) = driver.start(&Io::Writable { fd }, Waker::noop()) {
+            while let Ok(n) = sock.write(&buf) {
+                sent += n;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let Start::Submitted(key) = driver.start(&Io::Writable { fd }, Waker::noop()) else {
+            panic!("writable with no room");
+        };
+        for _ in 0..3 {
+            assert!(driver.poll_op(key, Waker::noop()).is_pending());
+        }
+        while sent > 0 {
+            sent -= peer.read(&mut buf).unwrap();
+        }
+        while driver.poll_op(key, Waker::noop()).is_pending() {
+            driver.park(Park::Wait(Some(Duration::from_secs(10))));
+        }
+        driver.forget(fd);
     }
 
     /// A wait for a descriptor to become readable asks the kernel once

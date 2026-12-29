@@ -55,6 +55,10 @@ pub(crate) const FLAG_OTHERS_RUNNABLE: u8 = 1;
 pub(crate) const FLAG_END_MISSED: u8 = 2;
 pub(crate) const FLAG_RECV_ONCE: u8 = 3;
 pub(crate) const FLAG_UNREAD: u8 = 4;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const FLAG_ROOM: u8 = 5;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const FLAG_LOOKOUT: u8 = 6;
 
 /// What a value event is.
 pub(crate) const VALUE_FILE_LEN: u8 = 0;
@@ -85,6 +89,8 @@ pub(crate) fn flag_name(what: u8) -> &'static str {
         FLAG_END_MISSED => "whether a stream's end was missed",
         FLAG_RECV_ONCE => "whether a stream receives single-shot",
         FLAG_UNREAD => "whether unread data is left in the pool",
+        FLAG_ROOM => "whether a Unix datagram has room",
+        FLAG_LOOKOUT => "whether a full Unix datagram socket can be watched",
         _ => "a flag",
     }
 }
