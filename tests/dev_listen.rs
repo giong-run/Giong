@@ -14,7 +14,7 @@
     allow(unused_imports, dead_code)
 )]
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -107,6 +107,9 @@ fn signs(ours: &mut UnixStream, binds: usize, accepting: usize) -> Result<(), St
                 ))
             }
             Ok(_) => got.push(byte[0]),
+            // A read with a timeout ends so when the process is stopped and goes
+            // on, whatever its signal handlers.
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) => return Err(format!("{:?}, then {e}", String::from_utf8_lossy(&got))),
         }
     }
@@ -296,7 +299,7 @@ fn malformed_child() {
         let listen = std::env::var("GIONG_DEV_LISTEN").unwrap();
         let addr = listen.split_once('=').unwrap().1;
         let err = giong::net::TcpListener::bind(addr).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse, "{err}");
+        assert_eq!(err.kind(), ErrorKind::AddrInUse, "{err}");
         return;
     }
     let err = giong::net::TcpListener::bind("127.0.0.1:1").unwrap_err();
