@@ -1,0 +1,1 @@
+req_s=2772.96 gbit_s=23.261344 p50_us=37204 p99_us=196430 p999_us=312942 max_us=538282 mean_us=46159 srv_cpu_pct=0.0 srv_us_per_req=0.00 srv_ns_per_kib=0.0 cli_cpu_pct=382.4 errors=0 cli_lost_packets=0 cli_congestion_events=0 cli_max_rtt_us=1432 srv_dgrams_per_req=757.948 srv_acks_per_req=0.666 unfinished=0

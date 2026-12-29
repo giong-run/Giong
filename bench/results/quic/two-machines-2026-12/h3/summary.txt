@@ -1,0 +1,37 @@
+base: tokio; medians over rounds (min-max)
+  1 json           tokio          306,517 (301,956-313,624)           p50 409 p99 603 us  3.26 us/req           server 0.96 load 0.18  errors 0
+  1 json           api            420,164 (413,056-426,380)   +37.1%  p50 296 p99 449 us  2.38 us/req   -27.1%  server 0.96 load 0.26  errors 0
+  1 json           native         466,630 (460,191-476,689)   +52.2%  p50 262 p99 405 us  2.14 us/req   -34.4%  server 0.96 load 0.29  errors 0
+
+  1 users          tokio          131,028 (128,539-133,446)           p50 970 p99 2,037 us  7.58 us/req           server 0.96 load 0.16  errors 0
+  1 users          api            160,631 (159,694-161,632)   +22.6%  p50 819 p99 1,083 us  6.21 us/req   -18.1%  server 0.96 load 0.20  errors 0
+  1 users          native         171,985 (170,298-175,737)   +31.3%  p50 760 p99 1,025 us  5.80 us/req   -23.6%  server 0.96 load 0.21  errors 0
+
+  1 json-mux       tokio          391,750 (374,770-393,830)           p50 316 p99 576 us  2.44 us/req           server 0.92 load 0.28  errors 0
+  1 json-mux       api            452,613 (447,128-460,434)   +15.5%  p50 271 p99 533 us  1.68 us/req   -31.4%  server 0.73 load 0.32  errors 0
+  1 json-mux       native         447,518 (445,249-456,887)   +14.2%  p50 271 p99 548 us  1.60 us/req   -34.3%  server 0.69 load 0.31  errors 0
+
+  4 json           tokio          815,719 (806,430-828,714)           p50 619 p99 1,182 us  4.76 us/req           server 0.95 load 0.49  errors 0
+  4 json           api          1,412,069 (1,398,946-1,429,426)   +73.1%  p50 361 p99 594 us  2.82 us/req   -40.8%  server 0.96 load 0.82  errors 0
+  4 json           native       1,507,192 (1,463,364-1,528,621)   +84.8%  p50 335 p99 569 us  2.59 us/req   -45.5%  server 0.95 load 0.86  errors 0
+
+  4 users          tokio          262,264 (244,869-263,153)           p50 1,538 p99 7,473 us  12.19 us/req           server 0.78 load 0.38  errors 0
+  4 users          api            351,516 (351,418-351,544)   +34.0%  p50 1,191 p99 4,482 us  7.27 us/req   -40.4%  server 0.64 load 0.57  errors 0
+  4 users          native         351,008 (350,916-351,082)   +33.8%  p50 1,257 p99 4,169 us  6.59 us/req   -46.0%  server 0.59 load 0.57  errors 0
+
+  4 json-mux       tokio          908,610 (897,782-915,144)           p50 539 p99 1,078 us  4.10 us/req           server 0.91 load 0.51  errors 0
+  4 json-mux       api          1,153,652 (1,101,864-1,171,826)   +27.0%  p50 422 p99 897 us  1.89 us/req   -53.8%  server 0.55 load 0.60  errors 0
+  4 json-mux       native       1,168,426 (1,041,200-1,187,948)   +28.6%  p50 415 p99 911 us  1.75 us/req   -57.3%  server 0.52 load 0.60  errors 0
+
+  8 json           tokio        1,224,886 (1,219,962-1,245,297)           p50 841 p99 1,076 us  6.22 us/req           server 0.93 load 0.76  errors 0
+  8 json           api          1,827,988 (1,824,495-1,831,284)   +49.2%  p50 527 p99 1,229 us  3.48 us/req   -44.0%  server 0.80 load 0.93  errors 0
+  8 json           native       1,821,500 (1,817,844-1,828,120)   +48.7%  p50 526 p99 1,265 us  3.13 us/req   -49.6%  server 0.73 load 0.94  errors 0
+
+  8 users          tokio          275,836 (274,838-277,504)           p50 2,984 p99 13,900 us  22.13 us/req           server 0.75 load 0.42  errors 0
+  8 users          api            351,565 (351,538-351,579)   +27.5%  p50 2,355 p99 10,100 us  8.26 us/req   -62.7%  server 0.39 load 0.60  errors 0
+  8 users          native         351,140 (351,084-351,147)   +27.3%  p50 2,303 p99 10,900 us  7.33 us/req   -66.9%  server 0.35 load 0.60  errors 0
+
+  8 json-mux       tokio        1,410,564 (1,402,992-1,419,341)           p50 685 p99 1,467 us  4.98 us/req           server 0.86 load 0.69  errors 0
+  8 json-mux       api          1,620,473 (1,604,502-1,629,975)   +14.9%  p50 587 p99 1,479 us  2.17 us/req   -56.4%  server 0.46 load 0.77  errors 0
+  8 json-mux       native       1,619,904 (1,610,639-1,623,955)   +14.8%  p50 584 p99 1,510 us  2.06 us/req   -58.7%  server 0.44 load 0.77  errors 0
+

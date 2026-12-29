@@ -163,11 +163,11 @@ of the process on io_uring and 242 on epoll
   each takes 1.6 KB instead of 3.6. When all come within about a second, as after a restart, 2,000
   hold about as much as before and 500 up to a fifth more
   ([`bench/results/h2-park/`](../bench/results/h2-park/README.md)).
-- **An idle HTTP/3 connection takes more**: 33.2 KB of resident memory on the default QUIC
-  engine, most of it quinn-proto's own state, and 16.1 KB on Gióng's own engine, which is not
-  the default (`h3` on quinn and Tokio: 48.4 KB). Gióng's own engine puts a connection away
-  that has been silent for one to two seconds, and giong-http ends its tasks, which leaves
-  3.5 KB (`bench/h3-idle.sh`,
+- **An idle HTTP/3 connection takes more**: 3.5 KB of resident memory once it was silent for one
+  to two seconds, when the engine puts it away and giong-http ends its tasks, and 13.7 KB before
+  that; 32.0 KB at any time on quinn-proto (`GIONG_QUIC_ENGINE=quinn`), most of it quinn-proto's
+  own state (`h3` on quinn and Tokio: 48.4 KB). A request after 12 s of silence costs the server
+  about a third more CPU for it (`bench/h3-idle.sh`,
   [`bench/results/h3-idle/`](../bench/results/h3-idle/README.md)).
 - **A connection's future keeps across an `.await` only what waiting for the next request
   needs** (1.5.2). rustc gives every local that lives across more than one `.await` its own
@@ -1004,7 +1004,7 @@ five rounds of 5 s, 2026-11-15, before giong-quic's API existed
 - The client was the limit in `rr` (the servers' cores 86–98% busy), so the CPU columns are
   the ones to compare.
 
-The giong-quic crate itself, measured the same way on 2026-12-03
+The giong-quic crate itself, on quinn-proto (its default engine then), measured the same way on 2026-12-03
 ([`bench/results/quic/native-engine/`](../bench/results/quic/native-engine/README.md)), is level
 with quinn: 3.99 µs of server CPU per request against 4.19, and 7.62 Gbit/s in bulk against 7.65.
 With `write_chunk`, which sends without copying, bulk over four connections takes 13% less CPU per
@@ -1026,8 +1026,9 @@ On bare metal on 2026-11-27, against h3 on quinn
 | 1 | Raw QUIC ¹, bulk over 4 connections, Gbit/s | 10.5 | **14.8** |
 | 4 | Raw QUIC ¹, bulk over 4 connections, Gbit/s | 15.4 | **16.0** |
 
-¹ `bench/quic`'s own test server on giong's UDP sockets. The HTTP/3 rows run on the giong-quic crate;
-its raw streams have not been measured on bare metal.
+¹ `bench/quic`'s own test server on giong's UDP sockets, before giong-quic could send without a copy.
+The HTTP/3 rows run on the giong-quic crate, on quinn-proto (its default engine then). Both have been
+measured again since, on giong's own engine: the next section.
 
 With 4 workers giong has one endpoint per worker on the same port. In the HTTP/3 rows quinn has one
 endpoint on Tokio's multi-thread runtime, its usual setup; quinn with several endpoints was not
@@ -1037,8 +1038,49 @@ number of workers, so that row is quinn on one thread (94% of a core) against gi
 
 ### The native engine
 
-giong-quic's own engine (feature `unstable-native-quic`, `GIONG_QUIC_ENGINE=native`) against
-quinn-proto, its default one, and quinn, on 2026-12-25 in a 4 vCPU VM: one server core, medians of
+giong-quic's own engine is the default. On two machines like the one above, 25 Gbit/s apart, on
+2026-12-29, medians of 5 rounds
+([every row, with the spread](../bench/results/quic/two-machines-2026-12/README.md),
+`bench/quic-engines.sh`):
+
+| Workers | Case | quinn, one endpoint | quinn, one for each worker | giong-quic on quinn-proto | giong-quic, native engine |
+|---:|---|---:|---:|---:|---:|
+| 1 | 100-byte answers, 8 connections, requests/s | 699k | - | 680k | **762k** |
+| 4 | the same, 32 connections | 1.28M | 1.94M | 1.95M | **2.07M** |
+| 1 | 1 KiB answers, 256 connections, requests/s ² | 286k | - | 391k | **578k** |
+| 4 | the same | 903k | 1.13M | 1.28M | **1.70M** |
+| 1 | 16 MiB downloads, Gbit/s | 14.5 | - | 17.1 | **19.1** |
+| 1 | 16 MiB uploads, Gbit/s | 15.7 | - | 14.5 | **18.8** |
+| 4 | full handshakes with one answer, a second | 2,128 | 7,306 | 7,551 | **8,713** |
+| 4 | short answers beside downloads that fill 25 Gbit/s, a second | 41k | 66k | 92k | **102k** |
+| 1 | 1% of the packets lost, 20 ms, Mbit/s | 110 | - | 108 | **119** |
+| 1 | no loss, 20 ms, Gbit/s | **14.3** | - | 13.4 | 13.5 |
+| 1 | 10% lost, 20 ms, Mbit/s | **32.0** | - | 31.9 | 29.6 |
+
+² quinn with the receive buffer giong-quic asks for (2 MiB). With the kernel's own it answers 327k,
+and its slowest hundredth takes 29 ms instead of 4.
+
+HTTP/3 in the same place, giong-http against the `h3` crate on quinn and Tokio:
+
+| Workers | Case | h3 on quinn | giong-http | CPU a request |
+|---:|---|---:|---:|---:|
+| 1 | `/json`, requests/s | 307k | **467k** | 34% less |
+| 4 | `/json`, requests/s | 816k | **1.51M** | 46% less |
+| 8 | `/json`, requests/s | 1.22M | **1.82M** | 50% less |
+| 1 | `/users`, requests/s | 131k | **172k** | 24% less |
+| 4 | `/users`, requests/s, at the limit of the interface | 262k | **351k** | 46% less |
+
+- With 4 and 8 workers downloads and uploads fill the interface on every server but quinn with one
+  endpoint; the native engine then needs the least CPU, 14 to 22% less than quinn with an endpoint
+  for each worker. On 4 workers its slowest hundredth of the downloads takes longer, 248 ms against 170.
+- **Behind quinn**: 5% on a clean path of 20 ms, 4 to 7% where every tenth packet is lost, and the
+  p99 of `/json` on 8 workers (1.26 ms against 1.08, with 49% more requests).
+- A silent HTTP/3 connection takes 3.1 KB, 47.8 KB on quinn and Tokio.
+- Three hours of 1 MiB answers on 8 workers, 29.9 million at 23.3 Gbit/s: none failed, no packet lost,
+  the server's memory at 40 MB.
+
+The two engines (`GIONG_QUIC_ENGINE=quinn` chooses quinn-proto) and quinn, on
+2026-12-25 in a 4 vCPU VM: one server core, medians of
 6 rounds with the order rotated
 ([results](../bench/results/quic/native-engine-2026-12/README.md), `bench/quic.sh` and
 `bench/quic-path.sh`):
@@ -1075,11 +1117,12 @@ quinn-proto, its default one, and quinn, on 2026-12-25 in a 4 vCPU VM: one serve
 - After 1 MB each way a quiet connection holds 16 KB (client) and 11 KB (server), 35 and 34 on
   quinn-proto. With exact timers it sends about a third more datagrams for that megabyte, 3% more with
   timers of 1 ms, as giong's are.
-- An idle HTTP/3 connection takes 16.1 KB on it, 33.2 on quinn-proto
+- A silent HTTP/3 connection takes 3.5 KB on it, 32.0 on quinn-proto; the first request after 12 s
+  of silence costs about a third more CPU than on a connection that was not put away
   ([`bench/results/h3-idle/`](../bench/results/h3-idle/README.md)).
-- Two hours of HTTP/3 connections that come and go, on io_uring and again on epoll (8.7 million
-  requests, none failed), are its longest soak so far, and it has not run on bare metal yet. What it
-  does under loss, reordering and after a transfer is from simulated paths.
+- Two hours of HTTP/3 connections that come and go, on io_uring and again on epoll: 8.7 million
+  requests, none failed. What it does with other losses than those above and after a transfer is from
+  simulated paths.
 
 ## Benchmark lab
 

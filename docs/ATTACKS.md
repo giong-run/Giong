@@ -33,15 +33,15 @@ build on 2026-12-25; the files nobody reads after a half-close from one on 2026-
 
 ```sh
 cargo test --release -p giong-http --all-features --test attacks -- --nocapture
-cargo test --release -p giong-quic --features unstable-native-quic --lib attacks -- --nocapture
+cargo test --release -p giong-quic --lib attacks -- --nocapture
 cargo test --release -p giong-tls --lib attacks -- --nocapture
 cargo test --release -p giong-tls --test attacks -- --nocapture
 cargo test --release -p giong --test attacks_dns -- --nocapture
 ```
 
-The suites run on Linux only (they read `/proc`). HTTP/3 runs against the default QUIC engine;
-`GIONG_QUIC_ENGINE=native` with `--features giong-quic/unstable-native-quic` runs it against
-the native one, as CI does too (`native_quic` in `scripts/check.sh`).
+The suites run on Linux only (they read `/proc`). HTTP/3 runs against the default QUIC engine,
+giong's own; `GIONG_QUIC_ENGINE=quinn` runs it against quinn-proto, as CI does too
+(`quinn_proto` in `scripts/check.sh`).
 
 ## What they found
 
@@ -151,7 +151,7 @@ Connection: [`giong-quic/src/native/conn/tests/attacks.rs`](../giong-quic/src/na
 a few on paths and places are beside it, in `loss.rs`, `streams_paths.rs`, `endpoint.rs` and
 `drive.rs`.
 The hostile peer's frames go into the server's frame handling as if they came in authenticated
-packets. The default (quinn-proto) engine is covered by quinn-proto's own fixes at giong-quic's
+packets. The quinn-proto engine is covered by quinn-proto's own fixes at giong-quic's
 version floor, RUSTSEC-2026-0523 also by
 `max_stream_data_past_the_stream_limit_opens_no_streams` in
 [`giong-quic/tests/echo.rs`](../giong-quic/tests/echo.rs), and a peer that acknowledges nothing
@@ -193,8 +193,8 @@ peer.
 | A peer that goes on sending after the connection was closed | found here; RFC 9000 10.2 | `a_closed_connection_goes_though_its_peer_keeps_sending` | gone after three probe timeouts | pass |
 | A copy of a client's packet, sent to another address of the server | found here; RFC 9000 9 | `a_copy_sent_to_another_address_does_not_move_the_source_address` | answers go on leaving from the address the client connected to | pass |
 | An MTU probe of the old path acknowledged after the peer moved | found here; RFC 9000 9.4 | `an_mtu_probe_of_the_old_path_does_not_raise_the_new_ones` | the new path keeps its 1,200 bytes | pass |
-| A client that never finishes its handshake but keeps it going (default engine) | found here | `a_handshake_ends_whatever_the_client_does` ([`proto.rs`](../giong-quic/src/proto.rs)) | gone after 30 s, whatever comes (it stayed for as long as packets came) | pass |
-| One client that opens connection after connection and finishes none, on every place (default engine) | found here | `unfinished_handshakes_give_way_to_a_client_from_elsewhere` ([`proto.rs`](../giong-quic/src/proto.rs)) | a client from another network gets a place (it was refused) | pass |
+| A client that never finishes its handshake but keeps it going (quinn-proto) | found here | `a_handshake_ends_whatever_the_client_does` ([`proto.rs`](../giong-quic/src/proto.rs)) | gone after 30 s, whatever comes (it stayed for as long as packets came) | pass |
+| One client that opens connection after connection and finishes none, on every place (quinn-proto) | found here | `unfinished_handshakes_give_way_to_a_client_from_elsewhere` ([`proto.rs`](../giong-quic/src/proto.rs)) | a client from another network gets a place (it was refused) | pass |
 | The same with connections that take a place in other ways: closed in their first packet, resumed with 0-RTT and left there, or finished while the application takes none (both engines) | found here | `connections_that_failed_at_once_give_way` ([`proto.rs`](../giong-quic/src/proto.rs)), `connections_that_failed_at_once_take_no_place` ([`endpoint.rs`](../giong-quic/src/native/endpoint.rs)), `early_connections_that_go_no_further_give_way` ([`proto.rs`](../giong-quic/src/proto.rs) and [`drive.rs`](../giong-quic/src/drive.rs)), `connections_no_one_takes_give_way` ([`proto.rs`](../giong-quic/src/proto.rs) and [`endpoint.rs`](../giong-quic/src/native/endpoint.rs)) | a client from another network gets a place (it was refused) | pass |
 | The same from many addresses of one network (both engines) | found here | `many_addresses_of_one_network_count_as_one` ([`waiting.rs`](../giong-quic/src/native/waiting.rs)) | an IPv4 /24 or /16, or an IPv6 /48 or /32, that holds the most places gives one up | pass |
 | One client that a full server turns away, and that asks again with every packet, so that who makes room is worked out each time (both engines) | #1154, in its review | `many_who_ask_are_answered_from_one_count` ([`waiting.rs`](../giong-quic/src/native/waiting.rs)) | once in 10 ms for all who ask, however many | 5 to 7 µs an Initial, what the refusal costs by itself (119 to 246 µs before; [measured](../bench/results/quic/full-server-2026-12/README.md)) |
@@ -204,13 +204,13 @@ peer.
 | Early data that comes late, in several packets of one datagram, to a server that has not validated the address | found here; RFC 9000 8.1 | `the_packets_of_one_datagram_share_its_amplification_limit` ([`rfc9000.rs`](../giong-quic/src/native/conn/tests/rfc9000.rs)) | at most three times the datagram: 972 bytes for 324 (3,888 before) | pass |
 | A client that comes from another address with each of 200,000 packets and acknowledges nothing, or goes home after each of 20,000 and acknowledges only the PATH_CHALLENGE to the address it left | found here; RFC 9000 9.3 | `a_peer_on_the_move_that_never_acknowledges`, `a_peer_on_the_move_that_acknowledges_what_is_not_remembered` | followed 64 times in a row, then not until it acknowledges something; 128 KiB | 66 and 1 tracked, 18 KB (was 200,000 and 20,000 tracked) |
 | 1-RTT packets that come before the handshake is over, ten datagrams of 65,000 bytes | found here | `packets_that_wait_for_the_end_of_the_handshake` | four of at most 4,096 bytes wait; 17 KiB | 0 B (was 260 KB) |
-| A client from elsewhere that names a loopback address as its new one | RFC 9000 21.5.6 | `a_client_from_elsewhere_does_not_move_to_a_loopback_address` ([`rfc9000.rs`](../giong-quic/src/native/conn/tests/rfc9000.rs)) | not followed; nor on the default engine | pass |
-| A client with a connection that names one forged source address after another (default engine) | found here; RFC 9000 8.1 | `a_client_cannot_have_one_address_after_another_flooded` ([`proto.rs`](../giong-quic/src/proto.rs)) | one datagram (1,200 to 1,452 bytes) to each of at most eight addresses, and to one more a second (2,526 to every one before) | pass |
-| Small packets that only ask for an answer (PATH_CHALLENGE), each from another forged address (default engine) | found here; RFC 9000 8.2.2 | `an_answer_elsewhere_is_three_times_the_question_at_most` ([`proto.rs`](../giong-quic/src/proto.rs)) | no answer to less than 400 bytes (1,200 for 35 before) | pass |
-| Datagrams from the client's own address that only name its connection, to have more go to an address it forged, for its first packet or for a move later (default engine) | found here; RFC 9000 8.1 | `what_comes_from_elsewhere_buys_a_new_address_nothing`, `what_comes_from_home_buys_the_next_address_nothing` ([`proto.rs`](../giong-quic/src/proto.rs)) | three times what came from the forged address, and one datagram, which quinn-proto adds (7,400 bytes for 1,200 and 13,200 for 1,516 before) | pass |
-| Clients the server does not know yet, many at once, honest and hostile: first packets of any size, cut, damaged, repeated, late and from forged addresses, unknown versions, packets for no connection, early data and tokens used again (both engines) | RFC 9000 6.1, 8.1, 10.3.3 | `strangers_get_no_more_than_they_should` ([`drive.rs`](../giong-quic/src/drive.rs) and [`proto.rs`](../giong-quic/src/proto.rs)) | three times what came from each address (the default engine: one datagram more for a connection); no answer larger than a packet that starts no connection; 72 places and 5 MiB; an honest client gets in within 8 s; nothing left | 2.2 and 2.5 MB |
-| A client's packet with a forged source, to pass for another address in `remote_addr` (default engine) | found here; RFC 9000 9.3.1 | `an_address_nobody_has_answered_from_is_not_the_peers`, `no_order_of_packets_proves_an_address_that_cannot_answer` ([`proto.rs`](../giong-quic/src/proto.rs)) | the address named is the last the client has answered from | pass |
-| Streams the peer resets and the application drops unread, to widen the connection's window (default engine) | found here; RFC 9000 4.1 | `streams_that_were_reset_do_not_widen_the_connection_window` ([`parity.rs`](../giong-quic/tests/parity.rs)) | no more unread than the window, 8 MiB by default (180 MiB before) | pass |
+| A client from elsewhere that names a loopback address as its new one | RFC 9000 21.5.6 | `a_client_from_elsewhere_does_not_move_to_a_loopback_address` ([`rfc9000.rs`](../giong-quic/src/native/conn/tests/rfc9000.rs)) | not followed; nor on quinn-proto | pass |
+| A client with a connection that names one forged source address after another (quinn-proto) | found here; RFC 9000 8.1 | `a_client_cannot_have_one_address_after_another_flooded` ([`proto.rs`](../giong-quic/src/proto.rs)) | one datagram (1,200 to 1,452 bytes) to each of at most eight addresses, and to one more a second (2,526 to every one before) | pass |
+| Small packets that only ask for an answer (PATH_CHALLENGE), each from another forged address (quinn-proto) | found here; RFC 9000 8.2.2 | `an_answer_elsewhere_is_three_times_the_question_at_most` ([`proto.rs`](../giong-quic/src/proto.rs)) | no answer to less than 400 bytes (1,200 for 35 before) | pass |
+| Datagrams from the client's own address that only name its connection, to have more go to an address it forged, for its first packet or for a move later (quinn-proto) | found here; RFC 9000 8.1 | `what_comes_from_elsewhere_buys_a_new_address_nothing`, `what_comes_from_home_buys_the_next_address_nothing` ([`proto.rs`](../giong-quic/src/proto.rs)) | three times what came from the forged address, and one datagram, which quinn-proto adds (7,400 bytes for 1,200 and 13,200 for 1,516 before) | pass |
+| Clients the server does not know yet, many at once, honest and hostile: first packets of any size, cut, damaged, repeated, late and from forged addresses, unknown versions, packets for no connection, early data and tokens used again (both engines) | RFC 9000 6.1, 8.1, 10.3.3 | `strangers_get_no_more_than_they_should` ([`drive.rs`](../giong-quic/src/drive.rs) and [`proto.rs`](../giong-quic/src/proto.rs)) | three times what came from each address (quinn-proto: one datagram more for a connection); no answer larger than a packet that starts no connection; 72 places and 5 MiB; an honest client gets in within 8 s; nothing left | 2.2 and 2.5 MB |
+| A client's packet with a forged source, to pass for another address in `remote_addr` (quinn-proto) | found here; RFC 9000 9.3.1 | `an_address_nobody_has_answered_from_is_not_the_peers`, `no_order_of_packets_proves_an_address_that_cannot_answer` ([`proto.rs`](../giong-quic/src/proto.rs)) | the address named is the last the client has answered from | pass |
+| Streams the peer resets and the application drops unread, to widen the connection's window (quinn-proto) | found here; RFC 9000 4.1 | `streams_that_were_reset_do_not_widen_the_connection_window` ([`parity.rs`](../giong-quic/tests/parity.rs)) | no more unread than the window, 8 MiB by default (180 MiB before) | pass |
 
 The same probes went over the wire to both engines from TLS-Attacker 7.8.0, a QUIC stack
 that shares no code with either (196 probes each, 2026-12-12): the same outcome on both,
@@ -325,7 +325,7 @@ last line 2026-12-19):
 ## Not covered yet
 
 - HTTP/1.1 and HTTP/2 *client* attacks (a hostile server against `giong-http`'s client).
-- The default QUIC engine's PATH_CHALLENGE to an address not proven yet has 1,200 bytes for a packet
+- With `GIONG_QUIC_ENGINE=quinn`, the PATH_CHALLENGE to an address not proven yet has 1,200 bytes for a packet
   of 33, where RFC 9000 (8.1) allows 99. That is quinn-proto 0.11.19's, which giong-quic can only
   bound from outside, as it does for the number of addresses (above). The native engine holds to the
   limit.

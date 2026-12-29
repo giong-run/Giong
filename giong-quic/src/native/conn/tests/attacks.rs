@@ -1468,7 +1468,7 @@ fn ack_frames_that_acknowledge_nothing_new() {
     m.within(256 * KIB, 4_000 * MS, "ACKs of one packet each");
 }
 
-/// The same peer against the default engine, quinn-proto, which this
+/// The same peer against the other engine, quinn-proto, which this
 /// crate cannot change: the native client sends PATH_CHALLENGE packets,
 /// from its own address and from a second one, and takes nothing quinn
 /// sends back. quinn answers while its congestion window has room and

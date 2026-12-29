@@ -317,17 +317,9 @@ fn portless(line: &str) -> String {
 fn a_program_reads_the_same_words_on_either_engine() {
     let on = |engine: &str| {
         std::env::set_var("GIONG_QUIC_ENGINE", engine);
-        giong::block_on(async {
-            if let Err(e) = Endpoint::client(any()) {
-                println!("skipped, no {engine} engine in this build: {e}");
-                return None;
-            }
-            Some(all().await)
-        })
+        giong::block_on(all())
     };
-    let (Some(quinn), Some(native)) = (on("quinn"), on("native")) else {
-        return;
-    };
+    let (quinn, native) = (on("quinn"), on("native"));
     assert_eq!(quinn.len(), native.len());
     for (q, n) in quinn.iter().zip(&native) {
         println!("{q}\n");

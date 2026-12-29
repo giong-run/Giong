@@ -10,7 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 bytes = "1"
-giong-quic = { path = "..", features = ["unstable-native-quic", "unstable-rustls"] }
+giong-quic = { path = "..", features = ["unstable-rustls"] }
 # The referee for transport parameters (the `params` target) and packet
 # headers (`header_quinn`).
 quinn-proto = { version = "0.11.15", default-features = false, features = ["rustls-ring"] }

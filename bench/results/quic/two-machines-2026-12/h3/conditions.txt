@@ -1,0 +1,6 @@
+# h3.sh 2026-12-29T11:01:42Z: server br-1 7.0.0-56-generic on CPUs 0-7, client on br-2 with 16 threads, 6 s per measurement after 2 s of warm-up
+# bench/h3 from fbd633e7 (feat(quic): events of giong's own engine for tracing (#1347))
+# rmem_max 4194304, wmem_max 4194304; br-2: 4194304 4194304
+# tokio = h3-server-tokio
+# api = h3-quinn
+# native = h3-native

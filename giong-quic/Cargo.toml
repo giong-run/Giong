@@ -2,7 +2,7 @@
 name = "giong-quic"
 version = "1.6.43"
 edition = "2021"
-# Above giong's 1.80: quinn-proto (the engine) fixes a remote memory
+# Above giong's 1.80: quinn-proto (the other engine) fixes a remote memory
 # exhaustion in 0.11.15 (GHSA-4w2j-m93h-cj5j), and from that version on it
 # needs Rust 1.85. Only giong-quic and giong-http's `http3` feature
 # need 1.85; the `msrv` CI job checks both minimums.
@@ -16,10 +16,6 @@ keywords = ["quic", "http3", "udp", "thread-per-core", "async"]
 categories = ["network-programming", "asynchronous"]
 
 [features]
-# The engine behind the public API is quinn-proto by default. The native
-# engine (src/native) runs behind the same API with `unstable-native-quic` and
-# GIONG_QUIC_ENGINE=native, and replaces quinn-proto once it is made the
-# default (plan for 1.1-1.4, section 11).
 default = []
 # `ServerConfig::new` and `ClientConfig::new`, which take rustls'
 # configurations, and the `rustls` re-export: for what the rest of the API
@@ -27,10 +23,8 @@ default = []
 # of its own). Outside the semver promise: these follow the rustls version
 # giong-quic uses, which a minor release may raise (see docs/STABILITY.md).
 unstable-rustls = []
-# The native engine (`native` and the engine switch in src/engine.rs): with
-# it, GIONG_QUIC_ENGINE=native runs the public API on the native engine
-# instead of quinn-proto. Off by default, outside the semver promise; its
-# tests, fuzz targets, attack suite and interop runs build it.
+# Does nothing: it built giong's own engine before that became the default.
+# Kept for the manifests that name it.
 unstable-native-quic = []
 
 [dependencies]

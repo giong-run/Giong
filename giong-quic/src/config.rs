@@ -21,7 +21,6 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     #[allow(unused_mut)]
     let mut provider = crate::pq::post_quantum(ring_provider());
     // The native engine puts the keys of silent connections away.
-    #[cfg(feature = "unstable-native-quic")]
     if crate::engine::native().unwrap_or(false) {
         provider.cipher_suites = crate::native::keys::suites(provider.cipher_suites);
     }
@@ -182,7 +181,6 @@ impl TransportConfig {
     }
 }
 
-#[cfg(feature = "unstable-native-quic")]
 impl TransportConfig {
     /// The native engine's settings.
     pub(crate) fn to_native(&self) -> crate::native::conn::Config {
@@ -288,7 +286,6 @@ pub struct ServerConfig {
     pub(crate) token_key: Arc<[u8; 64]>,
     /// The NEW_TOKEN tokens taken, each once: one log for every endpoint
     /// built from this configuration, as for the key (the native engine).
-    #[cfg(feature = "unstable-native-quic")]
     pub(crate) token_log: Arc<crate::native::token::TokenLog>,
 }
 
@@ -397,7 +394,6 @@ impl ServerConfig {
             early_data: false,
             reset_key: ResetSecret::new(reset_key),
             token_key: Arc::new(token_key),
-            #[cfg(feature = "unstable-native-quic")]
             token_log: Arc::default(),
         };
         Ok(cfg.early_data(false))

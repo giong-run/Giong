@@ -1,6 +1,5 @@
 //! What a `tracing` subscriber gets to see of giong's own engine: the
 //! connections, their ends and why, the clients turned away.
-#![cfg(feature = "unstable-native-quic")]
 
 use std::cell::Cell;
 use std::fmt::{Debug, Write};
@@ -71,7 +70,7 @@ impl Lines {
 
 /// Whether this process runs the engine that is tested here.
 fn native() -> bool {
-    std::env::var_os("GIONG_QUIC_ENGINE").is_some_and(|engine| engine == "native")
+    std::env::var_os("GIONG_QUIC_ENGINE").is_none_or(|engine| engine != "quinn")
 }
 
 fn seen<F: std::future::Future>(test: impl FnOnce(Lines) -> F) {
@@ -79,18 +78,6 @@ fn seen<F: std::future::Future>(test: impl FnOnce(Lines) -> F) {
         let lines = Lines::default();
         let _guard = tracing::subscriber::set_default(lines.clone());
         giong::block_on(test(lines));
-    }
-}
-
-#[test]
-fn on_the_native_engine() {
-    if !native() {
-        let mut all = std::process::Command::new(std::env::current_exe().unwrap());
-        assert!(all
-            .env("GIONG_QUIC_ENGINE", "native")
-            .status()
-            .unwrap()
-            .success());
     }
 }
 

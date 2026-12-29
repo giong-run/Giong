@@ -387,10 +387,11 @@ async fn serve() -> std::io::Result<()> {
 - **Checked** with `h3spec` in CI: all 86 cases pass on both QUIC engines (with 0-RTT on,
   `GIONG_EARLY_DATA=1`, which one of them needs). `cargo run --release -p giong-http --features
   http3 --example h3` serves it locally (`curl -k --http3-only https://localhost:8443/`).
-- **Measured** on bare metal (giong 1.5, 2026-11-27) on 27-byte answers: 396k requests/s against
-  308k for h3 on quinn with one worker, and 1.37M against 816k with four, where giong has an
-  endpoint per worker and quinn one endpoint on a four-thread Tokio runtime (one per core was not
-  measured). On 8 KB answers they are level with one worker, and 332k against 263k with four.
+- **Measured** between two machines (2026-12-29) on 27-byte answers: 467k requests/s against 307k
+  for h3 on quinn with one worker, and 1.51M against 816k with four, where giong has an endpoint
+  per worker and quinn one endpoint on a four-thread Tokio runtime (one per core was not
+  measured). On 8 KB answers 172k against 131k with one worker, and 351k, the most the interface
+  takes, against 262k with four.
   What giong-quic loses to quinn is beside it, in
   [docs/BENCHMARKS.md](../docs/BENCHMARKS.md#quic).
 

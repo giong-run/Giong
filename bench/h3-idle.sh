@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Memory a server keeps per idle HTTP/3 connection, and its CPU time per request, on one
-# core: giong-http on the default QUIC engine and on Gióng's own, and the `h3` crate on quinn
+# core: giong-http on quinn-proto and on Gióng's own QUIC engine, and the `h3` crate on quinn
 # and Tokio. Each case: a fresh server, N connections (default 1000) with one GET each, then
 # silence; the memory is the growth of its anonymous pages (RssAnon) 6 s later. Then a fresh
 # server again, and R more requests (default 3000) on each of HELD connections (default 32).

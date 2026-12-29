@@ -1,7 +1,6 @@
 //! Transport parameters, which arrive inside the peer's first TLS message:
 //! never panic, what is taken re-encodes to what decodes the same, and the
-//! decisions agree with quinn-proto's (the engine today, the referee once
-//! the native engine replaces it). The differences allowed are the ones
+//! decisions agree with those of quinn-proto, the referee. The differences allowed are the ones
 //! `native::params`' unit test `decisions_match_quinn_proto` lists.
 #![no_main]
 

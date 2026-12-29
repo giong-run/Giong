@@ -3,7 +3,7 @@
 #
 #   scripts/check.sh test       release tests, repeated (default 5 rounds;
 #                               the doctests in the first round only), then
-#                               those of QUIC and HTTP/3 on the native QUIC
+#                               those of QUIC and HTTP/3 on the other QUIC
 #                               engine (so do `fallback` and `epoll`)
 #   scripts/check.sh fallback   the same tests on the io_uring of older kernels:
 #                               without the optional io_uring features
@@ -89,6 +89,8 @@ cd "$(dirname "$0")/.."
 ROUNDS="${ROUNDS:-5}"
 ROUND_LIST="${ROUND_LIST:-$(seq -s ' ' 1 "$ROUNDS")}"
 TEST_JOBS="${TEST_JOBS:-1}"
+# What runs on either QUIC engine, whichever the environment names.
+QUIC_TESTS=(--test parity --test route --test 'h3*')
 
 # What round `$1` runs beside `cargo test`'s other arguments: every target in
 # the first round, the test targets only (`--tests`: the libraries' and
@@ -130,21 +132,20 @@ repeat_tests() {
         # shellcheck disable=SC2046 # an empty word list or one flag
         cargo test --release --quiet --workspace --all-features $(round_targets "$round")
     done
-    native_quic "$label"
+    quinn_proto "$label"
 }
 
-# QUIC and HTTP/3 once more on giong's own QUIC engine: the tests of the
-# public API, which run on quinn-proto otherwise. An engine the build does not
-# have is refused (giong-quic/src/engine.rs), so none of this can run on the
-# other one unseen. `--workspace` for the features, so that nothing is built
-# again.
-native_quic() {
-    echo "== $1, the native QUIC engine ($(date -u +%H:%M:%S) UTC)"
-    GIONG_QUIC_ENGINE=native cargo test --release --quiet --workspace --all-features \
-        --test parity --test route --test 'h3*'
+# QUIC and HTTP/3 once more on quinn-proto: the tests of the public API,
+# which run on giong's own QUIC engine otherwise. A name of no engine is
+# refused (giong-quic/src/engine.rs), so none of this can run on the other one
+# unseen. `--workspace` for the features, so that nothing is built again.
+quinn_proto() {
+    echo "== $1, quinn-proto ($(date -u +%H:%M:%S) UTC)"
+    GIONG_QUIC_ENGINE=quinn cargo test --release --quiet --workspace --all-features \
+        "${QUIC_TESTS[@]}"
     # The HTTP/3 server's and client's own tests are in the library.
-    GIONG_QUIC_ENGINE=native cargo test --release --quiet --workspace --all-features --lib h3
-    GIONG_QUIC_ENGINE=native cargo test --release --quiet --workspace --all-features \
+    GIONG_QUIC_ENGINE=quinn cargo test --release --quiet --workspace --all-features --lib h3
+    GIONG_QUIC_ENGINE=quinn cargo test --release --quiet --workspace --all-features \
         --test echo --test attacks -- --skip h1:: --skip h2:: --skip files::
 }
 
@@ -222,17 +223,24 @@ run_tsan() {
     # nothing calls into it early.
     local builtins='["-Cllvm-args=-tsan-instrument-func-entry-exit=false",
         "-Cllvm-args=-tsan-instrument-memory-accesses=false", "-Cllvm-args=-tsan-instrument-atomics=false"]'
-    for round in $(seq 1 "$ROUNDS"); do
-        echo "== ThreadSanitizer ($1): round $round/$ROUNDS"
+    sanitized() {
         RUSTFLAGS="-Zsanitizer=thread --cfg giong_tsan" \
         TSAN_OPTIONS="halt_on_error=1 allocator_may_return_null=1 suppressions=$PWD/scripts/tsan.supp" \
         CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/tsan" \
             cargo +nightly test -Zbuild-std -Zprofile-rustflags \
             --config "profile.dev.package.compiler_builtins.rustflags=$builtins" \
             --config "profile.test.package.compiler_builtins.rustflags=$builtins" \
-            --target "$target" --tests --quiet "${packages[@]}" --all-features \
+            --target "$target" "$@" --quiet "${packages[@]}" --all-features \
             --no-fail-fast -- "${skip[@]}"
+    }
+    for round in $(seq 1 "$ROUNDS"); do
+        echo "== ThreadSanitizer ($1): round $round/$ROUNDS"
+        sanitized --tests
     done
+    if [ "$1" != flate ]; then
+        echo "== ThreadSanitizer: QUIC on quinn-proto"
+        GIONG_QUIC_ENGINE=quinn sanitized "${QUIC_TESTS[@]}" --test echo
+    fi
 }
 
 run_asan() {
@@ -266,13 +274,18 @@ run_asan() {
     echo "== AddressSanitizer + LeakSanitizer (symbolizer: $symbolizer)"
     # `--cfg giong_asan`: the attack suites skip their CPU bounds (ASan makes
     # every access several times slower).
-    RUSTFLAGS="-Zsanitizer=address --cfg giong_asan" \
-    ASAN_SYMBOLIZER_PATH="$symbolizer" \
-    ASAN_OPTIONS="allocator_may_return_null=1 detect_leaks=1" \
-    LSAN_OPTIONS="suppressions=$PWD/scripts/lsan.supp print_suppressions=0" \
-    CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/asan" \
-        cargo +nightly test -Zbuild-std --target "$target" --tests --quiet --workspace --all-features \
-        --no-fail-fast -- "${skip[@]}"
+    sanitized() {
+        RUSTFLAGS="-Zsanitizer=address --cfg giong_asan" \
+        ASAN_SYMBOLIZER_PATH="$symbolizer" \
+        ASAN_OPTIONS="allocator_may_return_null=1 detect_leaks=1" \
+        LSAN_OPTIONS="suppressions=$PWD/scripts/lsan.supp print_suppressions=0" \
+        CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/asan" \
+            cargo +nightly test -Zbuild-std --target "$target" "$@" --quiet --workspace --all-features \
+            --no-fail-fast -- "${skip[@]}"
+    }
+    sanitized --tests
+    echo "== AddressSanitizer + LeakSanitizer: QUIC on quinn-proto"
+    GIONG_QUIC_ENGINE=quinn sanitized "${QUIC_TESTS[@]}" --test echo
 }
 
 run_loom() {
@@ -303,10 +316,10 @@ run_soak() {
         GIONG_SOAK_SECS="${SOAK_SECS:-300}" cargo test --release --quiet -p giong-tls --all-features --test soak -- --ignored --nocapture
     fi
     if [ "$which" = all ] || [ "$which" = h3 ]; then
-        for engine in "" native; do
+        for engine in "" quinn; do
             echo "== HTTP/3 soak on ${engine:-the default} QUIC engine for $((${SOAK_SECS:-300} / 2)) s"
             GIONG_QUIC_ENGINE="$engine" GIONG_SOAK_SECS="$((${SOAK_SECS:-300} / 2))" \
-                cargo test --release --quiet -p giong-http --all-features --features giong-quic/unstable-native-quic \
+                cargo test --release --quiet -p giong-http --all-features \
                 --test h3_soak -- --ignored --nocapture
         done
     fi

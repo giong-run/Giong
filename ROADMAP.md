@@ -584,11 +584,11 @@ handlers.
       1.x. Then TLS 1.3 through rustls's
       QUIC support (RFC 9001), loss recovery and congestion control (RFC 9002), connection
       migration, and 0-RTT off by default.
-      *Status (1.6.14):* the native engine runs behind the public API with the
-      `unstable-native-quic` feature and `GIONG_QUIC_ENGINE=native`: h3spec 86 of 86, 169
-      interop cases passed against quinn-proto's 151 ([results](giong-quic/interop/RESULTS.md)),
-      fuzzed, and held to the attack suite. quinn-proto stays the default until a soak and
-      a bare-metal QUIC run back the switch.
+      *Status:* the native engine is the default, after a comparison on two machines
+      ([results](bench/results/quic/two-machines-2026-12/README.md)): h3spec 86 of 86, 169 interop
+      cases passed against quinn-proto's 157 ([results](giong-quic/interop/RESULTS.md)),
+      fuzzed, and held to the attack suite. quinn-proto stays in the crate for
+      `GIONG_QUIC_ENGINE=quinn`.
 - [ ] UDP for QUIC in `giong::net`: segmentation offload on send (GSO) and receive (GRO),
       ECN, the local address of each datagram, path MTU probing, and many datagrams per
       system call. A connection's packets reach the worker that owns it by connection ID,

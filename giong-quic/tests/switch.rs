@@ -7,8 +7,6 @@
 //! One test, in a program of its own: it sets `GIONG_QUIC_ENGINE`, which each
 //! endpoint reads when it is bound.
 
-#![cfg(feature = "unstable-native-quic")]
-
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

@@ -6,9 +6,9 @@
 //! this endpoint does not take exits with 127, as the runner expects.
 //! `SSLKEYLOGFILE` gets the TLS secrets, for the runner's packet traces.
 //!
-//! Built with `--features http3,client,giong-quic/unstable-native-quic`
-//! and run with `GIONG_QUIC_ENGINE=native` it tests giong's own QUIC
-//! engine; without, quinn-proto. See `interop/` for the image.
+//! Built with `--features http3,client`. It tests giong's own QUIC engine,
+//! and quinn-proto when run with `GIONG_QUIC_ENGINE=quinn`. See
+//! `giong-quic/interop/` for the image.
 //!
 //! The client takes any certificate: the runner's are made for the run.
 

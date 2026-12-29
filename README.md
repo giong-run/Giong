@@ -164,7 +164,7 @@ Against the Tokio crate that each giong crate replaces, one core per side:
 | **MySQL**, statements/s, one row by key | 185.8k (giong-mysql) | 117.0k (mysql_async) | **1.6×**, [bench/mysql.sh](bench/mysql.sh) |
 | **gRPC**, 100-byte unary calls/s, tonic's client | 259.0k (giong-grpc) | 172.8k (tonic) | **1.5×**, [bench/grpc.sh](bench/grpc.sh) |
 | **HTTPS**, requests/s, 27-byte answers, bare metal | 393.2k (giong-http + giong-tls) | 304.2k (axum + rustls) | **1.3×**, [bench/tls.sh](bench/tls.sh) |
-| **HTTP/3**, requests/s, 27-byte answers, bare metal | 395.7k (giong-http) | 307.6k (h3 on quinn) | **1.3×**, [raw results](bench/results/bare-metal-epyc-4345p/linux-7.0/1.5.x/README.md) |
+| **HTTP/3**, requests/s, 27-byte answers, bare metal | 466.6k (giong-http) | 306.5k (h3 on quinn) | **1.5×**, [raw results](bench/results/quic/two-machines-2026-12/README.md) |
 | **Routing and JSON**, requests/s | 152.5k (giong-web) | 118.3k (axum) | **1.3×**, [bench/web.sh](bench/web.sh) |
 | **Redis**, GETs/s, at half the CPU per command | 640k (giong-redis) | 492k (redis-rs) | **1.3×**, [bench/redis.sh](bench/redis.sh) |
 
@@ -174,7 +174,7 @@ Against the Tokio crate that each giong crate replaces, one core per side:
 
 In the HTTP/2 and HTTPS rows axum has a router and serialises with serde, and giong-http returns a
 fixed string; the upload and routing rows compare like with like. On 8 KB answers HTTP/2 is 2.4
-times axum and HTTP/3 level with quinn. deadpool gives every statement a connection of its own;
+times axum and HTTP/3 1.3 times quinn. deadpool gives every statement a connection of its own;
 giong-postgres sends the statements of 64 tasks over 3.
 
 **Where giong loses:**
@@ -195,9 +195,10 @@ giong-postgres sends the statements of 64 tasks over 3.
   gets answers of 900 KB 11% slower than reqwest.
 - Bun holds an idle WebSocket in less memory (0.99 KB against 1.25) and broadcasts bursts about
   twice as fast.
-- Quinn is faster over QUIC on one bare-metal core: 14.8 Gbit/s against 10.5 in bulk, and 680k small
-  requests/s against 498k. That was a test server on giong's sockets, before giong-quic could send
-  without a copy; giong-quic's own raw streams have been measured in a VM only.
+- Quinn moves 4 to 7% more over QUIC where every tenth packet is lost, and 5% more on a clean path of
+  20 ms. Without a delay giong-quic is ahead, 762k small requests/s against 699k on one bare-metal
+  core and 19.1 Gbit/s in bulk against 14.5
+  ([between two machines](bench/results/quic/two-machines-2026-12/README.md)).
 
 Most of these runs are from November 2026, before 1.6, on a 4-vCPU cloud VM, or on an 8-core AMD
 EPYC 4345P where a row says bare metal. They compare designs and are not a promise about the

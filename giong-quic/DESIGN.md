@@ -2,7 +2,7 @@
 
 Sections 1 to 5 were written as the prototype was built (branch
 `feat/quic-prototype`, before 1.0) and as its milestones were done. Section 6
-is where Gióng's own engine stands against the default one, quinn-proto.
+compares Gióng's own engine, the default since it, with quinn-proto.
 
 ## 1. What the decision benchmark says (cloud, November 2026)
 
@@ -103,10 +103,10 @@ The public API (`Endpoint`, `Connection`, `SendStream`, `RecvStream`,
 `ServerConfig`, `ClientConfig`, `TransportConfig`) names no quinn-proto
 type; configuration takes rustls configs directly; errors are giong error
 codes `GIONG-E3601`..`E3605`. `src/proto.rs` is the only file that knows
-quinn-proto. The native engine will implement the same internal surface
+quinn-proto. The native engine implements the same internal surface
 (`bind`, `accept`, `connect`, `stream`, `read`, `write`, `finish`, `stop`,
-`close`) and replace it by a cargo feature first, then by default once it
-passes the gates below.
+`close`). It came behind a cargo feature first and became the default once it
+had passed the gates below.
 
 Open API questions for HTTP/3: reads that hand out a slice of the receive
 buffer (`RecvBuf`-like) instead of `Bytes`; writes that take an `IoBuf` by
@@ -428,10 +428,11 @@ Done on the branch:
     handshakes, damaged and made-up datagrams, no answer larger than
     three times its datagram): clean over about 1.6 million runs in 15
     minutes.
-- Native engine behind the public API (opt-in):
+- Native engine behind the public API, opt-in at first:
   - `src/engine.rs` puts either engine under `Endpoint`, `Connection`
-    and the streams; with `unstable-native-quic`, `GIONG_QUIC_ENGINE=native`
-    in the environment picks the native one when an endpoint is bound.
+    and the streams; `GIONG_QUIC_ENGINE` (`native` or `quinn`) in the
+    environment picks one when an endpoint is bound. The native one was
+    behind the `unstable-native-quic` feature until it became the default.
     `src/drive.rs` is `src/proto.rs` for the native endpoint: one per
     worker, GSO batches of up to ten datagrams of one size to one place,
     the cross-worker routing of `src/route.rs`, answers from the local
@@ -473,7 +474,9 @@ h3spec found three things, fixed:
 The interop runner against quiche, ngtcp2 and msquic: `interop/RESULTS.md`.
 Not started: the eBPF steering measurement.
 
-## 6. The native engine against the default one (December 2026)
+## 6. The native engine against quinn-proto (December 2026)
+
+The default one was quinn-proto when this was written.
 
 Both engines were read side by side against the RFCs, area by area, and run
 through the same tests, the same simulated paths and the same loopback
@@ -821,9 +824,9 @@ interface changed between 5 and 200 Mbit/s every 20 s, 142,502 of 16.4 million
 packets were declared lost, and 16 of 16.2 million now
 (`bench/results/quic/native-engine-2026-12`).
 
-`idle_timeout(0)` was a fault of each in its own way: the default engine's
+`idle_timeout(0)` was a fault of each in its own way: quinn-proto's
 server answered nobody, the native one ended every connection at once.
-`SendStream::acknowledged` after a reset failed on the default engine with
+`SendStream::acknowledged` after a reset failed on quinn-proto with
 the peer's code if the peer had stopped the stream and the acknowledgement
 was not there yet. A server whose limits went down while its TLS session
 store lived on took early data all the same, and the client closed the
@@ -831,8 +834,8 @@ connection (RFC 9000, 7.4.1): sessions are kept with the limits they were
 made under, and one from higher limits is not found, so that client does a
 full handshake. A token of the server's that leaves no room for the handshake
 in the client's Initial packets, from a Retry or kept from a NEW_TOKEN frame,
-was a fault of each in its own way too: `connect` never returned on the
-default engine and ran to its timeout on the native one. It fails at once
+was a fault of each in its own way too: `connect` never returned on
+quinn-proto and ran to its timeout on the native one. It fails at once
 with the reason now, and a token of more than 512 bytes is not kept. The
 native engine counts the room beside the longest connection ID there is, as
 the server may change its own after the Retry: it takes a Retry token of up
@@ -845,7 +848,9 @@ or in part, first.
 **How the two are held together.** `tests/parity.rs` is the behaviour users
 see, the same on both. CI runs giong-quic's integration tests, giong-http's
 HTTP/3 tests and attacks, h3spec and `scripts/h3-interop.sh` on each engine
-(`native_quic` in `scripts/check.sh`, and `ci.yml`). The `conn` fuzz target
+(`quinn_proto` in `scripts/check.sh`, and `ci.yml`), and the first two under
+the sanitizers; on macOS, on Windows and in the HTTP/3 fuzz targets the
+default engine alone, beside quinn-proto's own tests in `src/proto.rs`. The `conn` fuzz target
 also checks that no deadline stays in the past once it was served, and that
 the server never sends an address it has not validated more than three times
 what came from it.
@@ -903,7 +908,7 @@ a delayed ACK. It found a stream that stood still for good where the path came
 to carry less and nothing but ACKs alone got through, and a client with early
 data that waited 26 ms after a Retry.
 
-The driver of the default engine (`src/proto.rs`) steps around more of them,
+The driver of quinn-proto (`src/proto.rs`) steps around more of them,
 and the simulation does as it does:
 
 - The loss timer of a server whose client's address changes stays as it was
@@ -984,11 +989,16 @@ On a path that reorders, the native engine tells a late packet from a lost one
 and quinn-proto does not, so of two flows on such a path the native one gets
 more: 75% at 20 Mbit/s and 50 ms with 0.1% of the packets reordered.
 
-**What is not known yet.** The native engine has had two hours of HTTP/3
-connections that come and go on each driver (8.7 million requests, none
-failed), no longer soak and no run on bare metal: every number here is from
-loopback, from the simulated path or counted instructions. quinn-proto stays
-the default until both are done.
+**On two machines** (25 Gbit/s, 2026-12-29, [results](
+../bench/results/quic/two-machines-2026-12/README.md)) the native engine had
+the least CPU of the servers compared in every row and the highest rate where
+the interface was not the limit. Real loss agreed with the simulated path: 13
+to 17% more than quinn at 0.1%, 8 to 17% at 1%, 3 to 6% at 3%, and 4 to 7%
+less at 10%. It has had three hours of 1 MiB answers at the interface's limit
+and two hours of HTTP/3 connections that come and go on each driver, with no
+failure. **What is not known yet:** a longer soak, and an interface faster
+than 25 Gbit/s. The numbers above this paragraph are from loopback, from the
+simulated path or counted instructions.
 
 What else a program can notice when its engine changes. The public items were
 called on both engines side by side, with either at the other end, and what
