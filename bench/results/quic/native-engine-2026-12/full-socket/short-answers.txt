@@ -1,0 +1,244 @@
+# run.py, one line a run in the order they ran. base = b482779c, fix = the commit after it, which
+# lets short answers past what waits; busy is in microseconds a pass. 2026-12-29 12:17Z to 12:56Z and
+# the last ten rounds 13:36Z to 13:45Z; nothing else ran on the machine (env.txt).
+round=1 version=base busy=0 scenario=small engine=native workers=1 mbit=50 small=78 failed=0 median_ms=3 max_ms=6 max_connect_ms=47 lost_packets=0 downloads_mb=71.2
+round=1 version=fix busy=0 scenario=small engine=native workers=1 mbit=50 small=78 failed=0 median_ms=3 max_ms=4 max_connect_ms=40 lost_packets=0 downloads_mb=71.2
+round=1 version=base busy=0 scenario=small engine=quinn workers=1 mbit=50 small=77 failed=0 median_ms=4 max_ms=7 max_connect_ms=32 lost_packets=0 downloads_mb=71.1
+round=1 version=fix busy=0 scenario=small engine=quinn workers=1 mbit=50 small=78 failed=0 median_ms=3 max_ms=5 max_connect_ms=46 lost_packets=0 downloads_mb=71.1
+round=1 version=base busy=0 scenario=mid20 engine=native workers=1 mbit=50 mid=6 failed=0 median_ms=809 max_ms=814 max_connect_ms=107 lost_packets=0 downloads_mb=63.5
+round=1 version=fix busy=0 scenario=mid20 engine=native workers=1 mbit=50 mid=6 failed=0 median_ms=796 max_ms=798 max_connect_ms=109 lost_packets=0 downloads_mb=63.4
+round=1 version=base busy=0 scenario=mid20 engine=quinn workers=1 mbit=50 mid=6 failed=0 median_ms=798 max_ms=813 max_connect_ms=107 lost_packets=0 downloads_mb=63.4
+round=1 version=fix busy=0 scenario=mid20 engine=quinn workers=1 mbit=50 mid=6 failed=0 median_ms=806 max_ms=809 max_connect_ms=107 lost_packets=0 downloads_mb=63.4
+round=1 version=base busy=0 scenario=small engine=native workers=4 mbit=50 small=73 failed=0 median_ms=8 max_ms=18 max_connect_ms=75 lost_packets=0 downloads_mb=71.3
+round=1 version=fix busy=0 scenario=small engine=native workers=4 mbit=50 small=77 failed=0 median_ms=4 max_ms=11 max_connect_ms=58 lost_packets=0 downloads_mb=71.4
+round=1 version=base busy=0 scenario=small engine=quinn workers=4 mbit=50 small=68 failed=0 median_ms=16 max_ms=39 max_connect_ms=50 lost_packets=0 downloads_mb=71.2
+round=1 version=fix busy=0 scenario=small engine=quinn workers=4 mbit=50 small=77 failed=0 median_ms=4 max_ms=11 max_connect_ms=58 lost_packets=0 downloads_mb=71.3
+round=1 version=base busy=0 scenario=mid20 engine=native workers=4 mbit=50 mid=6 failed=0 median_ms=961 max_ms=966 max_connect_ms=126 lost_packets=0 downloads_mb=63.6
+round=1 version=fix busy=0 scenario=mid20 engine=native workers=4 mbit=50 mid=6 failed=0 median_ms=931 max_ms=936 max_connect_ms=117 lost_packets=0 downloads_mb=63.6
+round=1 version=base busy=0 scenario=mid20 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=937 max_ms=978 max_connect_ms=128 lost_packets=0 downloads_mb=63.5
+round=1 version=fix busy=0 scenario=mid20 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=935 max_ms=941 max_connect_ms=111 lost_packets=0 downloads_mb=63.5
+round=1 version=base busy=0 scenario=mid3 engine=native workers=4 mbit=50 mid=6 failed=0 median_ms=799 max_ms=805 max_connect_ms=107 lost_packets=0 downloads_mb=62.0
+round=1 version=fix busy=0 scenario=mid3 engine=native workers=4 mbit=50 mid=6 failed=0 median_ms=826 max_ms=835 max_connect_ms=106 lost_packets=0 downloads_mb=61.9
+round=1 version=base busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=822 max_ms=872 max_connect_ms=118 lost_packets=0 downloads_mb=62.0
+round=1 version=fix busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=880 max_ms=893 max_connect_ms=110 lost_packets=0 downloads_mb=62.0
+round=1 version=base busy=0 scenario=small engine=native workers=4 mbit=200 small=66 failed=0 median_ms=16 max_ms=74 max_connect_ms=73 lost_packets=0 downloads_mb=285.4
+round=1 version=fix busy=0 scenario=small engine=native workers=4 mbit=200 small=78 failed=0 median_ms=2 max_ms=3 max_connect_ms=23 lost_packets=0 downloads_mb=285.5
+round=1 version=base busy=0 scenario=small engine=quinn workers=4 mbit=200 small=73 failed=0 median_ms=9 max_ms=17 max_connect_ms=59 lost_packets=0 downloads_mb=285.3
+round=1 version=fix busy=0 scenario=small engine=quinn workers=4 mbit=200 small=77 failed=0 median_ms=4 max_ms=6 max_connect_ms=25 lost_packets=0 downloads_mb=285.3
+round=1 version=base busy=0 scenario=mid20 engine=native workers=4 mbit=200 mid=6 failed=0 median_ms=858 max_ms=864 max_connect_ms=120 lost_packets=7 downloads_mb=267.8
+round=1 version=fix busy=0 scenario=mid20 engine=native workers=4 mbit=200 mid=6 failed=0 median_ms=833 max_ms=845 max_connect_ms=114 lost_packets=26 downloads_mb=267.8
+round=1 version=base busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=852 max_ms=983 max_connect_ms=142 lost_packets=0 downloads_mb=268.0
+round=1 version=fix busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=810 max_ms=1725 max_connect_ms=117 lost_packets=5 downloads_mb=268.1
+round=1 version=base busy=3000 scenario=small engine=native workers=4 mbit=200 small=49 failed=0 median_ms=65 max_ms=103 max_connect_ms=47 lost_packets=0 downloads_mb=283.9
+round=1 version=fix busy=3000 scenario=small engine=native workers=4 mbit=200 small=55 failed=0 median_ms=36 max_ms=70 max_connect_ms=35 lost_packets=0 downloads_mb=283.4
+round=1 version=base busy=3000 scenario=small engine=quinn workers=4 mbit=200 small=48 failed=0 median_ms=67 max_ms=98 max_connect_ms=49 lost_packets=0 downloads_mb=283.6
+round=1 version=fix busy=3000 scenario=small engine=quinn workers=4 mbit=200 small=57 failed=0 median_ms=42 max_ms=59 max_connect_ms=39 lost_packets=0 downloads_mb=283.9
+round=1 version=base busy=3000 scenario=mid20 engine=native workers=4 mbit=200 mid=6 failed=0 median_ms=1240 max_ms=1280 max_connect_ms=169 lost_packets=31 downloads_mb=266.6
+round=1 version=fix busy=3000 scenario=mid20 engine=native workers=4 mbit=200 mid=6 failed=0 median_ms=1190 max_ms=1228 max_connect_ms=160 lost_packets=16 downloads_mb=266.7
+round=1 version=base busy=3000 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=1227 max_ms=1261 max_connect_ms=185 lost_packets=0 downloads_mb=266.9
+round=1 version=fix busy=3000 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=1187 max_ms=1249 max_connect_ms=162 lost_packets=0 downloads_mb=266.8
+round=1 version=base busy=3000 scenario=small engine=native workers=1 mbit=200 small=63 failed=0 median_ms=28 max_ms=41 max_connect_ms=39 lost_packets=0 downloads_mb=262.5
+round=1 version=fix busy=3000 scenario=small engine=native workers=1 mbit=200 small=67 failed=0 median_ms=21 max_ms=31 max_connect_ms=37 lost_packets=0 downloads_mb=271.3
+round=1 version=base busy=3000 scenario=small engine=quinn workers=1 mbit=200 small=64 failed=0 median_ms=26 max_ms=43 max_connect_ms=41 lost_packets=0 downloads_mb=259.2
+round=1 version=fix busy=3000 scenario=small engine=quinn workers=1 mbit=200 small=67 failed=0 median_ms=20 max_ms=30 max_connect_ms=38 lost_packets=0 downloads_mb=276.0
+round=1 version=base busy=3000 scenario=mid20 engine=native workers=1 mbit=200 mid=6 failed=0 median_ms=879 max_ms=906 max_connect_ms=134 lost_packets=0 downloads_mb=257.6
+round=1 version=fix busy=3000 scenario=mid20 engine=native workers=1 mbit=200 mid=6 failed=0 median_ms=884 max_ms=904 max_connect_ms=136 lost_packets=0 downloads_mb=259.5
+round=1 version=base busy=3000 scenario=mid20 engine=quinn workers=1 mbit=200 mid=6 failed=0 median_ms=913 max_ms=961 max_connect_ms=138 lost_packets=0 downloads_mb=247.7
+round=1 version=fix busy=3000 scenario=mid20 engine=quinn workers=1 mbit=200 mid=6 failed=0 median_ms=911 max_ms=1014 max_connect_ms=140 lost_packets=0 downloads_mb=262.1
+round=2 version=fix busy=0 scenario=small engine=native workers=1 mbit=50 small=78 failed=0 median_ms=3 max_ms=4 max_connect_ms=31 lost_packets=0 downloads_mb=71.2
+round=2 version=base busy=0 scenario=small engine=native workers=1 mbit=50 small=78 failed=0 median_ms=3 max_ms=5 max_connect_ms=41 lost_packets=0 downloads_mb=71.2
+round=2 version=fix busy=0 scenario=small engine=quinn workers=1 mbit=50 small=78 failed=0 median_ms=3 max_ms=5 max_connect_ms=46 lost_packets=0 downloads_mb=71.1
+round=2 version=base busy=0 scenario=small engine=quinn workers=1 mbit=50 small=78 failed=0 median_ms=4 max_ms=7 max_connect_ms=57 lost_packets=0 downloads_mb=71.0
+round=2 version=fix busy=0 scenario=mid20 engine=native workers=1 mbit=50 mid=6 failed=0 median_ms=796 max_ms=798 max_connect_ms=106 lost_packets=0 downloads_mb=63.5
+round=2 version=base busy=0 scenario=mid20 engine=native workers=1 mbit=50 mid=6 failed=0 median_ms=809 max_ms=812 max_connect_ms=107 lost_packets=0 downloads_mb=63.4
+round=2 version=fix busy=0 scenario=mid20 engine=quinn workers=1 mbit=50 mid=6 failed=0 median_ms=804 max_ms=806 max_connect_ms=107 lost_packets=0 downloads_mb=63.4
+round=2 version=base busy=0 scenario=mid20 engine=quinn workers=1 mbit=50 mid=6 failed=0 median_ms=799 max_ms=806 max_connect_ms=106 lost_packets=0 downloads_mb=63.4
+round=2 version=fix busy=0 scenario=small engine=native workers=4 mbit=50 small=77 failed=0 median_ms=4 max_ms=10 max_connect_ms=72 lost_packets=0 downloads_mb=71.4
+round=2 version=base busy=0 scenario=small engine=native workers=4 mbit=50 small=73 failed=0 median_ms=9 max_ms=15 max_connect_ms=68 lost_packets=0 downloads_mb=71.3
+round=2 version=fix busy=0 scenario=small engine=quinn workers=4 mbit=50 small=77 failed=0 median_ms=4 max_ms=14 max_connect_ms=70 lost_packets=0 downloads_mb=71.3
+round=2 version=base busy=0 scenario=small engine=quinn workers=4 mbit=50 small=71 failed=0 median_ms=10 max_ms=40 max_connect_ms=70 lost_packets=0 downloads_mb=71.2
+round=2 version=fix busy=0 scenario=mid20 engine=native workers=4 mbit=50 mid=6 failed=0 median_ms=931 max_ms=936 max_connect_ms=114 lost_packets=0 downloads_mb=63.6
+round=2 version=base busy=0 scenario=mid20 engine=native workers=4 mbit=50 mid=6 failed=0 median_ms=955 max_ms=986 max_connect_ms=134 lost_packets=0 downloads_mb=63.6
+round=2 version=fix busy=0 scenario=mid20 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=934 max_ms=946 max_connect_ms=111 lost_packets=0 downloads_mb=63.5
+round=2 version=base busy=0 scenario=mid20 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=933 max_ms=940 max_connect_ms=123 lost_packets=0 downloads_mb=63.5
+round=2 version=fix busy=0 scenario=mid3 engine=native workers=4 mbit=50 mid=6 failed=0 median_ms=821 max_ms=825 max_connect_ms=109 lost_packets=0 downloads_mb=62.0
+round=2 version=base busy=0 scenario=mid3 engine=native workers=4 mbit=50 mid=6 failed=0 median_ms=840 max_ms=856 max_connect_ms=110 lost_packets=0 downloads_mb=62.0
+round=2 version=fix busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=882 max_ms=888 max_connect_ms=110 lost_packets=0 downloads_mb=62.0
+round=2 version=base busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=826 max_ms=836 max_connect_ms=112 lost_packets=0 downloads_mb=62.0
+round=2 version=fix busy=0 scenario=small engine=native workers=4 mbit=200 small=78 failed=0 median_ms=2 max_ms=6 max_connect_ms=25 lost_packets=0 downloads_mb=285.4
+round=2 version=base busy=0 scenario=small engine=native workers=4 mbit=200 small=68 failed=0 median_ms=17 max_ms=48 max_connect_ms=27 lost_packets=0 downloads_mb=285.2
+round=2 version=fix busy=0 scenario=small engine=quinn workers=4 mbit=200 small=78 failed=0 median_ms=2 max_ms=7 max_connect_ms=30 lost_packets=0 downloads_mb=285.5
+round=2 version=base busy=0 scenario=small engine=quinn workers=4 mbit=200 small=72 failed=0 median_ms=9 max_ms=41 max_connect_ms=54 lost_packets=0 downloads_mb=285.2
+round=2 version=fix busy=0 scenario=mid20 engine=native workers=4 mbit=200 mid=6 failed=0 median_ms=793 max_ms=801 max_connect_ms=113 lost_packets=1 downloads_mb=267.9
+round=2 version=base busy=0 scenario=mid20 engine=native workers=4 mbit=200 mid=6 failed=0 median_ms=846 max_ms=862 max_connect_ms=119 lost_packets=0 downloads_mb=267.9
+round=2 version=fix busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=808 max_ms=820 max_connect_ms=114 lost_packets=1 downloads_mb=268.0
+round=2 version=base busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=884 max_ms=956 max_connect_ms=127 lost_packets=8 downloads_mb=267.8
+round=2 version=fix busy=3000 scenario=small engine=native workers=4 mbit=200 small=57 failed=0 median_ms=41 max_ms=48 max_connect_ms=37 lost_packets=0 downloads_mb=284.1
+round=2 version=base busy=3000 scenario=small engine=native workers=4 mbit=200 small=48 failed=0 median_ms=66 max_ms=101 max_connect_ms=36 lost_packets=0 downloads_mb=283.8
+round=2 version=fix busy=3000 scenario=small engine=quinn workers=4 mbit=200 small=57 failed=0 median_ms=42 max_ms=50 max_connect_ms=34 lost_packets=0 downloads_mb=284.2
+round=2 version=base busy=3000 scenario=small engine=quinn workers=4 mbit=200 small=48 failed=0 median_ms=67 max_ms=98 max_connect_ms=56 lost_packets=0 downloads_mb=284.0
+round=2 version=fix busy=3000 scenario=mid20 engine=native workers=4 mbit=200 mid=6 failed=0 median_ms=1159 max_ms=1196 max_connect_ms=163 lost_packets=48 downloads_mb=266.4
+round=2 version=base busy=3000 scenario=mid20 engine=native workers=4 mbit=200 mid=6 failed=0 median_ms=1183 max_ms=1297 max_connect_ms=188 lost_packets=15 downloads_mb=266.3
+round=2 version=fix busy=3000 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=1212 max_ms=1260 max_connect_ms=160 lost_packets=6 downloads_mb=266.7
+round=2 version=base busy=3000 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=1232 max_ms=1264 max_connect_ms=195 lost_packets=0 downloads_mb=266.7
+round=2 version=fix busy=3000 scenario=small engine=native workers=1 mbit=200 small=68 failed=0 median_ms=18 max_ms=31 max_connect_ms=38 lost_packets=0 downloads_mb=275.0
+round=2 version=base busy=3000 scenario=small engine=native workers=1 mbit=200 small=64 failed=0 median_ms=26 max_ms=39 max_connect_ms=28 lost_packets=0 downloads_mb=272.4
+round=2 version=fix busy=3000 scenario=small engine=quinn workers=1 mbit=200 small=67 failed=0 median_ms=20 max_ms=27 max_connect_ms=40 lost_packets=0 downloads_mb=275.6
+round=2 version=base busy=3000 scenario=small engine=quinn workers=1 mbit=200 small=64 failed=0 median_ms=25 max_ms=36 max_connect_ms=42 lost_packets=0 downloads_mb=275.9
+round=2 version=fix busy=3000 scenario=mid20 engine=native workers=1 mbit=200 mid=6 failed=0 median_ms=873 max_ms=890 max_connect_ms=129 lost_packets=0 downloads_mb=257.5
+round=2 version=base busy=3000 scenario=mid20 engine=native workers=1 mbit=200 mid=6 failed=0 median_ms=891 max_ms=906 max_connect_ms=132 lost_packets=0 downloads_mb=253.0
+round=2 version=fix busy=3000 scenario=mid20 engine=quinn workers=1 mbit=200 mid=6 failed=0 median_ms=906 max_ms=924 max_connect_ms=138 lost_packets=0 downloads_mb=254.3
+round=2 version=base busy=3000 scenario=mid20 engine=quinn workers=1 mbit=200 mid=6 failed=0 median_ms=918 max_ms=959 max_connect_ms=134 lost_packets=0 downloads_mb=259.6
+round=3 version=base busy=0 scenario=small engine=native workers=1 mbit=50 small=78 failed=0 median_ms=3 max_ms=6 max_connect_ms=34 lost_packets=0 downloads_mb=71.2
+round=3 version=fix busy=0 scenario=small engine=native workers=1 mbit=50 small=78 failed=0 median_ms=3 max_ms=4 max_connect_ms=33 lost_packets=0 downloads_mb=71.2
+round=3 version=base busy=0 scenario=small engine=quinn workers=1 mbit=50 small=77 failed=0 median_ms=4 max_ms=7 max_connect_ms=36 lost_packets=0 downloads_mb=71.0
+round=3 version=fix busy=0 scenario=small engine=quinn workers=1 mbit=50 small=78 failed=0 median_ms=3 max_ms=6 max_connect_ms=35 lost_packets=0 downloads_mb=71.1
+round=3 version=base busy=0 scenario=mid20 engine=native workers=1 mbit=50 mid=6 failed=0 median_ms=812 max_ms=812 max_connect_ms=106 lost_packets=0 downloads_mb=63.5
+round=3 version=fix busy=0 scenario=mid20 engine=native workers=1 mbit=50 mid=6 failed=0 median_ms=797 max_ms=801 max_connect_ms=106 lost_packets=0 downloads_mb=63.5
+round=3 version=base busy=0 scenario=mid20 engine=quinn workers=1 mbit=50 mid=6 failed=0 median_ms=796 max_ms=798 max_connect_ms=106 lost_packets=0 downloads_mb=63.4
+round=3 version=fix busy=0 scenario=mid20 engine=quinn workers=1 mbit=50 mid=6 failed=0 median_ms=805 max_ms=808 max_connect_ms=110 lost_packets=0 downloads_mb=63.4
+round=3 version=base busy=0 scenario=small engine=native workers=4 mbit=50 small=73 failed=0 median_ms=11 max_ms=15 max_connect_ms=64 lost_packets=0 downloads_mb=71.2
+round=3 version=fix busy=0 scenario=small engine=native workers=4 mbit=50 small=77 failed=0 median_ms=4 max_ms=12 max_connect_ms=47 lost_packets=0 downloads_mb=71.4
+round=3 version=base busy=0 scenario=small engine=quinn workers=4 mbit=50 small=69 failed=0 median_ms=12 max_ms=48 max_connect_ms=67 lost_packets=0 downloads_mb=71.2
+round=3 version=fix busy=0 scenario=small engine=quinn workers=4 mbit=50 small=77 failed=0 median_ms=4 max_ms=9 max_connect_ms=42 lost_packets=0 downloads_mb=71.3
+round=3 version=base busy=0 scenario=mid20 engine=native workers=4 mbit=50 mid=6 failed=0 median_ms=962 max_ms=1104 max_connect_ms=131 lost_packets=0 downloads_mb=63.6
+round=3 version=fix busy=0 scenario=mid20 engine=native workers=4 mbit=50 mid=6 failed=0 median_ms=971 max_ms=1207 max_connect_ms=136 lost_packets=0 downloads_mb=63.5
+round=3 version=base busy=0 scenario=mid20 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=960 max_ms=1188 max_connect_ms=159 lost_packets=0 downloads_mb=63.6
+round=3 version=fix busy=0 scenario=mid20 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=937 max_ms=945 max_connect_ms=110 lost_packets=5 downloads_mb=63.5
+round=3 version=base busy=0 scenario=mid3 engine=native workers=4 mbit=50 mid=6 failed=0 median_ms=888 max_ms=892 max_connect_ms=110 lost_packets=0 downloads_mb=62.0
+round=3 version=fix busy=0 scenario=mid3 engine=native workers=4 mbit=50 mid=6 failed=0 median_ms=825 max_ms=832 max_connect_ms=110 lost_packets=0 downloads_mb=62.0
+round=3 version=base busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=811 max_ms=831 max_connect_ms=114 lost_packets=0 downloads_mb=62.0
+round=3 version=fix busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=812 max_ms=836 max_connect_ms=110 lost_packets=0 downloads_mb=62.0
+round=3 version=base busy=0 scenario=small engine=native workers=4 mbit=200 small=63 failed=0 median_ms=28 max_ms=54 max_connect_ms=69 lost_packets=0 downloads_mb=285.3
+round=3 version=fix busy=0 scenario=small engine=native workers=4 mbit=200 small=78 failed=0 median_ms=3 max_ms=6 max_connect_ms=43 lost_packets=0 downloads_mb=285.7
+round=3 version=base busy=0 scenario=small engine=quinn workers=4 mbit=200 small=74 failed=0 median_ms=8 max_ms=17 max_connect_ms=46 lost_packets=0 downloads_mb=285.4
+round=3 version=fix busy=0 scenario=small engine=quinn workers=4 mbit=200 small=78 failed=0 median_ms=3 max_ms=6 max_connect_ms=26 lost_packets=0 downloads_mb=285.5
+round=3 version=base busy=0 scenario=mid20 engine=native workers=4 mbit=200 mid=6 failed=0 median_ms=857 max_ms=939 max_connect_ms=133 lost_packets=5 downloads_mb=267.8
+round=3 version=fix busy=0 scenario=mid20 engine=native workers=4 mbit=200 mid=6 failed=0 median_ms=808 max_ms=844 max_connect_ms=114 lost_packets=21 downloads_mb=267.8
+round=3 version=base busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=846 max_ms=880 max_connect_ms=122 lost_packets=8 downloads_mb=267.9
+round=3 version=fix busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=857 max_ms=3637 max_connect_ms=123 lost_packets=23 downloads_mb=268.0
+round=3 version=base busy=3000 scenario=small engine=native workers=4 mbit=200 small=48 failed=0 median_ms=65 max_ms=101 max_connect_ms=90 lost_packets=0 downloads_mb=283.9
+round=3 version=fix busy=3000 scenario=small engine=native workers=4 mbit=200 small=57 failed=0 median_ms=42 max_ms=53 max_connect_ms=34 lost_packets=0 downloads_mb=284.0
+round=3 version=base busy=3000 scenario=small engine=quinn workers=4 mbit=200 small=49 failed=0 median_ms=66 max_ms=99 max_connect_ms=36 lost_packets=0 downloads_mb=284.3
+round=3 version=fix busy=3000 scenario=small engine=quinn workers=4 mbit=200 small=57 failed=0 median_ms=42 max_ms=49 max_connect_ms=41 lost_packets=0 downloads_mb=284.3
+round=3 version=base busy=3000 scenario=mid20 engine=native workers=4 mbit=200 mid=6 failed=0 median_ms=1180 max_ms=1189 max_connect_ms=178 lost_packets=11 downloads_mb=266.7
+round=3 version=fix busy=3000 scenario=mid20 engine=native workers=4 mbit=200 mid=6 failed=0 median_ms=1171 max_ms=1246 max_connect_ms=162 lost_packets=37 downloads_mb=267.0
+round=3 version=base busy=3000 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=1246 max_ms=1328 max_connect_ms=166 lost_packets=0 downloads_mb=267.1
+round=3 version=fix busy=3000 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=1151 max_ms=1211 max_connect_ms=141 lost_packets=2 downloads_mb=266.7
+round=3 version=base busy=3000 scenario=small engine=native workers=1 mbit=200 small=64 failed=0 median_ms=25 max_ms=36 max_connect_ms=35 lost_packets=0 downloads_mb=271.3
+round=3 version=fix busy=3000 scenario=small engine=native workers=1 mbit=200 small=67 failed=0 median_ms=20 max_ms=30 max_connect_ms=35 lost_packets=0 downloads_mb=271.6
+round=3 version=base busy=3000 scenario=small engine=quinn workers=1 mbit=200 small=65 failed=0 median_ms=25 max_ms=36 max_connect_ms=42 lost_packets=0 downloads_mb=276.1
+round=3 version=fix busy=3000 scenario=small engine=quinn workers=1 mbit=200 small=67 failed=0 median_ms=21 max_ms=28 max_connect_ms=42 lost_packets=0 downloads_mb=275.2
+round=3 version=base busy=3000 scenario=mid20 engine=native workers=1 mbit=200 mid=6 failed=0 median_ms=878 max_ms=917 max_connect_ms=133 lost_packets=0 downloads_mb=250.1
+round=3 version=fix busy=3000 scenario=mid20 engine=native workers=1 mbit=200 mid=6 failed=0 median_ms=881 max_ms=898 max_connect_ms=134 lost_packets=0 downloads_mb=257.1
+round=3 version=base busy=3000 scenario=mid20 engine=quinn workers=1 mbit=200 mid=6 failed=0 median_ms=905 max_ms=929 max_connect_ms=135 lost_packets=0 downloads_mb=258.8
+round=3 version=fix busy=3000 scenario=mid20 engine=quinn workers=1 mbit=200 mid=6 failed=0 median_ms=892 max_ms=901 max_connect_ms=135 lost_packets=0 downloads_mb=258.6
+round=4 version=fix busy=0 scenario=small engine=native workers=1 mbit=50 small=78 failed=0 median_ms=3 max_ms=4 max_connect_ms=32 lost_packets=0 downloads_mb=71.2
+round=4 version=base busy=0 scenario=small engine=native workers=1 mbit=50 small=78 failed=0 median_ms=3 max_ms=6 max_connect_ms=40 lost_packets=0 downloads_mb=71.2
+round=4 version=fix busy=0 scenario=small engine=quinn workers=1 mbit=50 small=78 failed=0 median_ms=3 max_ms=5 max_connect_ms=34 lost_packets=0 downloads_mb=71.1
+round=4 version=base busy=0 scenario=small engine=quinn workers=1 mbit=50 small=77 failed=0 median_ms=4 max_ms=6 max_connect_ms=44 lost_packets=0 downloads_mb=71.0
+round=4 version=fix busy=0 scenario=mid20 engine=native workers=1 mbit=50 mid=6 failed=0 median_ms=796 max_ms=798 max_connect_ms=106 lost_packets=0 downloads_mb=63.5
+round=4 version=base busy=0 scenario=mid20 engine=native workers=1 mbit=50 mid=6 failed=0 median_ms=809 max_ms=813 max_connect_ms=107 lost_packets=0 downloads_mb=63.4
+round=4 version=fix busy=0 scenario=mid20 engine=quinn workers=1 mbit=50 mid=6 failed=0 median_ms=805 max_ms=807 max_connect_ms=107 lost_packets=0 downloads_mb=63.4
+round=4 version=base busy=0 scenario=mid20 engine=quinn workers=1 mbit=50 mid=6 failed=0 median_ms=797 max_ms=810 max_connect_ms=108 lost_packets=0 downloads_mb=63.4
+round=4 version=fix busy=0 scenario=small engine=native workers=4 mbit=50 small=77 failed=0 median_ms=4 max_ms=12 max_connect_ms=43 lost_packets=0 downloads_mb=71.3
+round=4 version=base busy=0 scenario=small engine=native workers=4 mbit=50 small=73 failed=0 median_ms=10 max_ms=22 max_connect_ms=72 lost_packets=0 downloads_mb=71.3
+round=4 version=fix busy=0 scenario=small engine=quinn workers=4 mbit=50 small=77 failed=0 median_ms=4 max_ms=25 max_connect_ms=54 lost_packets=0 downloads_mb=71.3
+round=4 version=base busy=0 scenario=small engine=quinn workers=4 mbit=50 small=74 failed=0 median_ms=7 max_ms=17 max_connect_ms=89 lost_packets=0 downloads_mb=71.3
+round=4 version=fix busy=0 scenario=mid20 engine=native workers=4 mbit=50 mid=6 failed=0 median_ms=932 max_ms=935 max_connect_ms=114 lost_packets=0 downloads_mb=63.6
+round=4 version=base busy=0 scenario=mid20 engine=native workers=4 mbit=50 mid=6 failed=0 median_ms=962 max_ms=969 max_connect_ms=134 lost_packets=0 downloads_mb=63.6
+round=4 version=fix busy=0 scenario=mid20 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=934 max_ms=941 max_connect_ms=114 lost_packets=0 downloads_mb=63.5
+round=4 version=base busy=0 scenario=mid20 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=942 max_ms=945 max_connect_ms=122 lost_packets=0 downloads_mb=63.5
+round=4 version=fix busy=0 scenario=mid3 engine=native workers=4 mbit=50 mid=6 failed=0 median_ms=829 max_ms=836 max_connect_ms=110 lost_packets=0 downloads_mb=62.0
+round=4 version=base busy=0 scenario=mid3 engine=native workers=4 mbit=50 mid=6 failed=0 median_ms=835 max_ms=850 max_connect_ms=114 lost_packets=0 downloads_mb=62.0
+round=4 version=fix busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=833 max_ms=842 max_connect_ms=108 lost_packets=0 downloads_mb=62.0
+round=4 version=base busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=811 max_ms=842 max_connect_ms=110 lost_packets=0 downloads_mb=62.0
+round=4 version=fix busy=0 scenario=small engine=native workers=4 mbit=200 small=78 failed=0 median_ms=3 max_ms=4 max_connect_ms=15 lost_packets=0 downloads_mb=285.3
+round=4 version=base busy=0 scenario=small engine=native workers=4 mbit=200 small=69 failed=0 median_ms=17 max_ms=26 max_connect_ms=64 lost_packets=0 downloads_mb=285.1
+round=4 version=fix busy=0 scenario=small engine=quinn workers=4 mbit=200 small=78 failed=0 median_ms=3 max_ms=5 max_connect_ms=19 lost_packets=0 downloads_mb=285.4
+round=4 version=base busy=0 scenario=small engine=quinn workers=4 mbit=200 small=74 failed=0 median_ms=9 max_ms=10 max_connect_ms=82 lost_packets=0 downloads_mb=285.3
+round=4 version=fix busy=0 scenario=mid20 engine=native workers=4 mbit=200 mid=6 failed=0 median_ms=848 max_ms=870 max_connect_ms=120 lost_packets=63 downloads_mb=267.8
+round=4 version=base busy=0 scenario=mid20 engine=native workers=4 mbit=200 mid=6 failed=0 median_ms=854 max_ms=856 max_connect_ms=126 lost_packets=0 downloads_mb=267.9
+round=4 version=fix busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=921 max_ms=1026 max_connect_ms=123 lost_packets=8 downloads_mb=267.9
+round=4 version=base busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=918 max_ms=1718 max_connect_ms=134 lost_packets=17 downloads_mb=268.0
+round=4 version=fix busy=3000 scenario=small engine=native workers=4 mbit=200 small=57 failed=0 median_ms=43 max_ms=51 max_connect_ms=27 lost_packets=0 downloads_mb=283.8
+round=4 version=base busy=3000 scenario=small engine=native workers=4 mbit=200 small=49 failed=0 median_ms=66 max_ms=101 max_connect_ms=64 lost_packets=0 downloads_mb=283.4
+round=4 version=fix busy=3000 scenario=small engine=quinn workers=4 mbit=200 small=56 failed=0 median_ms=42 max_ms=56 max_connect_ms=37 lost_packets=0 downloads_mb=283.9
+round=4 version=base busy=3000 scenario=small engine=quinn workers=4 mbit=200 small=49 failed=0 median_ms=67 max_ms=98 max_connect_ms=70 lost_packets=0 downloads_mb=283.9
+round=4 version=fix busy=3000 scenario=mid20 engine=native workers=4 mbit=200 mid=6 failed=0 median_ms=1161 max_ms=1196 max_connect_ms=152 lost_packets=11 downloads_mb=266.6
+round=4 version=base busy=3000 scenario=mid20 engine=native workers=4 mbit=200 mid=6 failed=0 median_ms=1194 max_ms=1216 max_connect_ms=165 lost_packets=9 downloads_mb=266.8
+round=4 version=fix busy=3000 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=1193 max_ms=1225 max_connect_ms=164 lost_packets=0 downloads_mb=266.7
+round=4 version=base busy=3000 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=1236 max_ms=1272 max_connect_ms=163 lost_packets=10 downloads_mb=266.8
+round=4 version=fix busy=3000 scenario=small engine=native workers=1 mbit=200 small=67 failed=0 median_ms=19 max_ms=32 max_connect_ms=36 lost_packets=0 downloads_mb=276.4
+round=4 version=base busy=3000 scenario=small engine=native workers=1 mbit=200 small=65 failed=0 median_ms=24 max_ms=35 max_connect_ms=26 lost_packets=0 downloads_mb=270.2
+round=4 version=fix busy=3000 scenario=small engine=quinn workers=1 mbit=200 small=66 failed=0 median_ms=19 max_ms=31 max_connect_ms=40 lost_packets=0 downloads_mb=280.2
+round=4 version=base busy=3000 scenario=small engine=quinn workers=1 mbit=200 small=63 failed=0 median_ms=25 max_ms=44 max_connect_ms=22 lost_packets=0 downloads_mb=281.7
+round=4 version=fix busy=3000 scenario=mid20 engine=native workers=1 mbit=200 mid=6 failed=0 median_ms=887 max_ms=892 max_connect_ms=136 lost_packets=0 downloads_mb=248.7
+round=4 version=base busy=3000 scenario=mid20 engine=native workers=1 mbit=200 mid=6 failed=0 median_ms=880 max_ms=891 max_connect_ms=137 lost_packets=0 downloads_mb=261.9
+round=4 version=fix busy=3000 scenario=mid20 engine=quinn workers=1 mbit=200 mid=6 failed=0 median_ms=926 max_ms=982 max_connect_ms=135 lost_packets=0 downloads_mb=246.3
+round=4 version=base busy=3000 scenario=mid20 engine=quinn workers=1 mbit=200 mid=6 failed=0 median_ms=907 max_ms=948 max_connect_ms=139 lost_packets=0 downloads_mb=263.2
+round=5 version=base busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=1078 max_ms=1408 max_connect_ms=194 lost_packets=0 downloads_mb=62.0
+round=5 version=fix busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=883 max_ms=889 max_connect_ms=112 lost_packets=0 downloads_mb=62.0
+round=5 version=base busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=1014 max_ms=1970 max_connect_ms=137 lost_packets=24 downloads_mb=268.0
+round=5 version=fix busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=822 max_ms=885 max_connect_ms=117 lost_packets=60 downloads_mb=267.9
+round=6 version=fix busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=879 max_ms=889 max_connect_ms=110 lost_packets=0 downloads_mb=62.0
+round=6 version=base busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=820 max_ms=845 max_connect_ms=114 lost_packets=0 downloads_mb=62.0
+round=6 version=fix busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=851 max_ms=854 max_connect_ms=120 lost_packets=35 downloads_mb=268.0
+round=6 version=base busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=921 max_ms=1046 max_connect_ms=134 lost_packets=14 downloads_mb=268.0
+round=7 version=base busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=880 max_ms=884 max_connect_ms=114 lost_packets=0 downloads_mb=62.0
+round=7 version=fix busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=803 max_ms=834 max_connect_ms=110 lost_packets=0 downloads_mb=62.0
+round=7 version=base busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=974 max_ms=1022 max_connect_ms=130 lost_packets=10 downloads_mb=267.8
+round=7 version=fix busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=919 max_ms=950 max_connect_ms=122 lost_packets=19 downloads_mb=268.0
+round=8 version=fix busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=880 max_ms=890 max_connect_ms=108 lost_packets=0 downloads_mb=62.0
+round=8 version=base busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=997 max_ms=1049 max_connect_ms=134 lost_packets=0 downloads_mb=61.9
+round=8 version=fix busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=856 max_ms=3669 max_connect_ms=116 lost_packets=18 downloads_mb=268.4
+round=8 version=base busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=849 max_ms=1973 max_connect_ms=129 lost_packets=41 downloads_mb=267.8
+round=9 version=base busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=804 max_ms=808 max_connect_ms=110 lost_packets=0 downloads_mb=62.0
+round=9 version=fix busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=879 max_ms=887 max_connect_ms=113 lost_packets=0 downloads_mb=62.0
+round=9 version=base busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=872 max_ms=1278 max_connect_ms=126 lost_packets=34 downloads_mb=267.9
+round=9 version=fix busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=859 max_ms=868 max_connect_ms=118 lost_packets=9 downloads_mb=267.9
+round=10 version=fix busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=816 max_ms=832 max_connect_ms=112 lost_packets=0 downloads_mb=62.0
+round=10 version=base busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=822 max_ms=835 max_connect_ms=115 lost_packets=0 downloads_mb=62.0
+round=10 version=fix busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=812 max_ms=3544 max_connect_ms=116 lost_packets=31 downloads_mb=267.8
+round=10 version=base busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=853 max_ms=897 max_connect_ms=127 lost_packets=20 downloads_mb=268.0
+round=11 version=base busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=885 max_ms=1137 max_connect_ms=173 lost_packets=0 downloads_mb=62.0
+round=11 version=fix busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=847 max_ms=884 max_connect_ms=114 lost_packets=0 downloads_mb=62.0
+round=11 version=base busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=948 max_ms=1017 max_connect_ms=150 lost_packets=0 downloads_mb=268.1
+round=11 version=fix busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=846 max_ms=860 max_connect_ms=116 lost_packets=0 downloads_mb=268.1
+round=12 version=fix busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=808 max_ms=835 max_connect_ms=110 lost_packets=0 downloads_mb=62.0
+round=12 version=base busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=884 max_ms=900 max_connect_ms=124 lost_packets=0 downloads_mb=62.0
+round=12 version=fix busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=851 max_ms=863 max_connect_ms=118 lost_packets=27 downloads_mb=267.8
+round=12 version=base busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=932 max_ms=2511 max_connect_ms=132 lost_packets=5 downloads_mb=267.9
+round=13 version=base busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=829 max_ms=860 max_connect_ms=116 lost_packets=0 downloads_mb=62.0
+round=13 version=fix busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=823 max_ms=839 max_connect_ms=110 lost_packets=0 downloads_mb=62.0
+round=13 version=base busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=931 max_ms=1695 max_connect_ms=136 lost_packets=76 downloads_mb=267.8
+round=13 version=fix busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=853 max_ms=861 max_connect_ms=114 lost_packets=7 downloads_mb=267.9
+round=14 version=fix busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=807 max_ms=815 max_connect_ms=110 lost_packets=0 downloads_mb=62.0
+round=14 version=base busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=831 max_ms=836 max_connect_ms=110 lost_packets=0 downloads_mb=62.0
+round=14 version=fix busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=871 max_ms=884 max_connect_ms=121 lost_packets=19 downloads_mb=268.2
+round=14 version=base busy=0 scenario=mid20 engine=quinn workers=4 mbit=200 mid=6 failed=0 median_ms=869 max_ms=996 max_connect_ms=135 lost_packets=6 downloads_mb=268.1
+# FAIR=1, 13:46Z to 13:51Z
+round=1 version=base fair=1 busy=0 scenario=small engine=native workers=4 mbit=50 small=70 failed=0 median_ms=13 max_ms=32 max_connect_ms=142 lost_packets=0 downloads_mb=71.2
+round=1 version=fix fair=1 busy=0 scenario=small engine=native workers=4 mbit=50 small=79 failed=0 median_ms=1 max_ms=25 max_connect_ms=187 lost_packets=0 downloads_mb=71.3
+round=1 version=base fair=1 busy=0 scenario=mid3 engine=native workers=4 mbit=50 mid=6 failed=0 median_ms=946 max_ms=1082 max_connect_ms=120 lost_packets=0 downloads_mb=62.0
+round=1 version=fix fair=1 busy=0 scenario=mid3 engine=native workers=4 mbit=50 mid=6 failed=0 median_ms=981 max_ms=1022 max_connect_ms=110 lost_packets=0 downloads_mb=62.0
+round=1 version=base fair=1 busy=0 scenario=small engine=quinn workers=4 mbit=50 small=76 failed=0 median_ms=5 max_ms=22 max_connect_ms=85 lost_packets=0 downloads_mb=71.3
+round=1 version=fix fair=1 busy=0 scenario=small engine=quinn workers=4 mbit=50 small=78 failed=0 median_ms=1 max_ms=28 max_connect_ms=96 lost_packets=0 downloads_mb=71.2
+round=1 version=base fair=1 busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=1056 max_ms=1211 max_connect_ms=126 lost_packets=5 downloads_mb=61.8
+round=1 version=fix fair=1 busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=816 max_ms=906 max_connect_ms=109 lost_packets=9 downloads_mb=61.7
+round=2 version=fix fair=1 busy=0 scenario=small engine=native workers=4 mbit=50 small=78 failed=0 median_ms=1 max_ms=23 max_connect_ms=140 lost_packets=0 downloads_mb=71.3
+round=2 version=base fair=1 busy=0 scenario=small engine=native workers=4 mbit=50 small=70 failed=0 median_ms=14 max_ms=33 max_connect_ms=68 lost_packets=0 downloads_mb=71.3
+round=2 version=fix fair=1 busy=0 scenario=mid3 engine=native workers=4 mbit=50 mid=6 failed=0 median_ms=940 max_ms=1066 max_connect_ms=110 lost_packets=0 downloads_mb=61.9
+round=2 version=base fair=1 busy=0 scenario=mid3 engine=native workers=4 mbit=50 mid=6 failed=0 median_ms=921 max_ms=1202 max_connect_ms=175 lost_packets=0 downloads_mb=61.9
+round=2 version=fix fair=1 busy=0 scenario=small engine=quinn workers=4 mbit=50 small=79 failed=0 median_ms=1 max_ms=11 max_connect_ms=15 lost_packets=0 downloads_mb=71.3
+round=2 version=base fair=1 busy=0 scenario=small engine=quinn workers=4 mbit=50 small=74 failed=0 median_ms=7 max_ms=26 max_connect_ms=52 lost_packets=0 downloads_mb=71.2
+round=2 version=fix fair=1 busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=880 max_ms=886 max_connect_ms=110 lost_packets=0 downloads_mb=62.0
+round=2 version=base fair=1 busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=826 max_ms=882 max_connect_ms=110 lost_packets=0 downloads_mb=62.0
+round=3 version=base fair=1 busy=0 scenario=small engine=native workers=4 mbit=50 small=75 failed=0 median_ms=6 max_ms=29 max_connect_ms=220 lost_packets=0 downloads_mb=71.3
+round=3 version=fix fair=1 busy=0 scenario=small engine=native workers=4 mbit=50 small=79 failed=0 median_ms=1 max_ms=16 max_connect_ms=11 lost_packets=0 downloads_mb=71.3
+round=3 version=base fair=1 busy=0 scenario=mid3 engine=native workers=4 mbit=50 mid=6 failed=0 median_ms=892 max_ms=899 max_connect_ms=111 lost_packets=0 downloads_mb=62.0
+round=3 version=fix fair=1 busy=0 scenario=mid3 engine=native workers=4 mbit=50 mid=6 failed=0 median_ms=832 max_ms=870 max_connect_ms=111 lost_packets=0 downloads_mb=62.0
+round=3 version=base fair=1 busy=0 scenario=small engine=quinn workers=4 mbit=50 small=70 failed=0 median_ms=14 max_ms=36 max_connect_ms=81 lost_packets=0 downloads_mb=71.3
+round=3 version=fix fair=1 busy=0 scenario=small engine=quinn workers=4 mbit=50 small=77 failed=0 median_ms=4 max_ms=19 max_connect_ms=56 lost_packets=0 downloads_mb=71.3
+round=3 version=base fair=1 busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=852 max_ms=882 max_connect_ms=110 lost_packets=0 downloads_mb=62.0
+round=3 version=fix fair=1 busy=0 scenario=mid3 engine=quinn workers=4 mbit=50 mid=6 failed=0 median_ms=827 max_ms=837 max_connect_ms=106 lost_packets=0 downloads_mb=62.0

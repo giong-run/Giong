@@ -30,8 +30,8 @@ use quinn_proto::{
 };
 
 use crate::common::{
-    add_waker, datagrams, made, room_to_receive, sent, wake_all, IfPanics, Line, Refused, Tokens,
-    Waiters, ANSWERS_WAITING,
+    add_waker, datagrams, made, room_to_receive, sent, wake_all, IfPanics, Line, Past, Refused,
+    Tokens, Waiters, ANSWERS_WAITING, SHORT_ANSWER,
 };
 use crate::depth::Depth;
 use crate::engine::{quietly, wake, Bound, Driven, Engine, Sid};
@@ -409,6 +409,8 @@ struct Send {
     /// The local address to send from: the one the peer sent to, on a
     /// wildcard bind (quinn-proto's `Transmit::src_ip`).
     src: Option<IpAddr>,
+    /// It does not wait behind the others (see [`Past`]).
+    past: bool,
 }
 
 struct State {
@@ -464,6 +466,7 @@ struct State {
     /// to the peer as if the others were lost.
     full: bool,
     waiting: VecDeque<Send>,
+    past: Past,
     /// The socket had no room for it (see [`sent`]), and there are still
     /// some in line since.
     slow: bool,
@@ -699,6 +702,7 @@ impl State {
             segment: 0,
             ecn: 0,
             src: t.src_ip,
+            past: false,
         });
     }
 
@@ -921,6 +925,7 @@ impl State {
     /// deadline, and whether that was the last turn.
     fn turn(&mut self, sock: &UdpSocket, now: Instant, driver: bool) -> (Option<Instant>, bool) {
         self.look_at_the_socket(sock, now);
+        self.past.turn(&self.depth, sock, self.slow);
         let deadline = if driver {
             self.process(now)
         } else {
@@ -1204,6 +1209,11 @@ impl State {
             }
             let drained = conn.c.is_drained();
             tell_places(&mut conn.c);
+            // What goes past all that waits, if that is so.
+            let sent = conn.told.burst.load(Ordering::Relaxed);
+            let waiting = self.waiting.iter().chain(&self.sends);
+            let waiting = waiting.filter(|s| !s.past).map(|s| s.to);
+            let past = self.past.opens(sent, conn.c.remote_address(), waiting);
             loop {
                 // What it has to send waits when the socket is full or this
                 // turn has made enough. Not the first datagram on a new path
@@ -1214,13 +1224,14 @@ impl State {
                 let busy = self.full || self.made >= self.depth.at_once();
                 let few = self.waiting.len() < ANSWERS_WAITING;
                 let goodbye = conn.c.is_closed() && (few || !conn.said);
-                if busy && !moved && !goodbye {
+                let sent = conn.told.burst.load(Ordering::Relaxed);
+                let past = past && self.past.takes(sent);
+                if busy && !moved && !goodbye && !past {
                     if self.slow {
                         conn.told.turned_away.store(true, Ordering::Relaxed);
                     }
                     if !conn.in_line {
                         conn.in_line = true;
-                        let sent = conn.told.burst.load(Ordering::Relaxed);
                         self.line.push(i, sent, now);
                     }
                     break;
@@ -1233,7 +1244,12 @@ impl State {
                 }
                 let mtu = usize::from(conn.c.current_mtu());
                 let due = conn.told.due.load(Ordering::Relaxed) as usize / mtu;
-                let most = self.depth.batch(self.made, mtu, self.segments);
+                let most = if past {
+                    let left = SHORT_ANSWER.saturating_sub(sent) as usize;
+                    left.div_ceil(mtu).clamp(1, self.segments)
+                } else {
+                    self.depth.batch(self.made, mtu, self.segments)
+                };
                 let segments = match due {
                     _ if away || moved => 1,
                     0 => most,
@@ -1256,13 +1272,18 @@ impl State {
                         let spare = self.spare.pop().unwrap_or_default();
                         let mut v = std::mem::replace(&mut self.scratch, spare);
                         v.truncate(t.size);
-                        self.made += made(t.size);
+                        if past {
+                            self.past.took(t.size);
+                        } else {
+                            self.made += made(t.size);
+                        }
                         self.sends.push(Send {
                             data: v,
                             to: t.destination,
                             segment: t.segment_size.unwrap_or(0),
                             ecn: t.ecn.map_or(0, |e| e as u8),
                             src: t.src_ip,
+                            past,
                         });
                     }
                     None => break,
@@ -1358,6 +1379,10 @@ async fn drive((sh, sock, route): Bound<Shared>) {
             (deadline, std::mem::take(&mut st.sends), done)
         };
         for s in sends {
+            if s.past {
+                send_past(&sh, &sock, s);
+                continue;
+            }
             if sh.st.borrow().full {
                 sh.st.borrow_mut().waiting.push_back(s);
                 continue;
@@ -1494,6 +1519,27 @@ impl quinn_proto::TokenStore for Tokens {
     }
 }
 
+/// Sends a batch past those that wait for room in the socket.
+fn send_past(sh: &Rc<Shared>, sock: &Rc<UdpSocket>, s: Send) {
+    let mut send = Box::pin(send(sh.clone(), sock.clone(), s));
+    let mut cx = std::task::Context::from_waker(Waker::noop());
+    let opened = sh.st.borrow().depth.opens(sock);
+    let waits = send.as_mut().poll(&mut cx).is_pending();
+    if opened {
+        sh.st.borrow().depth.is_full_again(sock);
+    }
+    if waits {
+        sh.st.borrow_mut().past.waits(true);
+        let sh = sh.clone();
+        giong::budget::outside(|| {
+            giong::spawn(async move {
+                send.await;
+                sh.st.borrow_mut().past.waits(false);
+            })
+        });
+    }
+}
+
 /// Sends one transmit, or has it wait.
 ///
 /// Polled once here: a send the socket has room for completes in that poll
@@ -1502,6 +1548,7 @@ impl quinn_proto::TokenStore for Tokens {
 /// task's first poll registers its waker, so the no-op one used here is never
 /// needed.
 fn send_now(sh: &Rc<Shared>, sock: &Rc<UdpSocket>, s: Send) {
+    sh.st.borrow_mut().past.waits_next(Some(s.to));
     let mut send = Box::pin(send(sh.clone(), sock.clone(), s));
     let mut cx = std::task::Context::from_waker(Waker::noop());
     if send.as_mut().poll(&mut cx).is_pending() {
@@ -1538,16 +1585,19 @@ async fn send_waiting(sh: Rc<Shared>, sock: Rc<UdpSocket>, first: impl Future<Ou
     loop {
         let next = sh.st.borrow_mut().waiting.pop_front();
         if let Some(next) = next {
+            sh.st.borrow_mut().past.waits_next(Some(next.to));
             sent(send(sh.clone(), sock.clone(), next), full).await;
             continue;
         }
         let mut st = sh.st.borrow_mut();
         st.full = false;
+        st.past.waits_next(None);
         if st.broken || st.line.is_empty() {
             return;
         }
         let (deadline, done) = st.turn(&sock, Instant::now(), false);
         let sends = std::mem::take(&mut st.sends);
+        let (past, sends): (Vec<_>, Vec<_>) = sends.into_iter().partition(|s| s.past);
         st.waiting.extend(sends);
         st.full = true;
         // What the driver has to come for: not those in line.
@@ -1556,6 +1606,8 @@ async fn send_waiting(sh: Rc<Shared>, sock: Rc<UdpSocket>, first: impl Future<Ou
         if done || deadline.is_some_and(before) {
             st.mark(usize::MAX);
         }
+        drop(st);
+        past.into_iter().for_each(|s| send_past(&sh, &sock, s));
     }
 }
 
@@ -1581,7 +1633,11 @@ async fn send(sh: Rc<Shared>, sock: Rc<UdpSocket>, s: Send) {
     }
     // Other send errors are losses, which QUIC recovers from.
     let mut st = sh.st.borrow_mut();
-    st.depth.took(&sock, v.len(), datagrams(v.len(), s.segment));
+    if s.past {
+        st.depth.tell(v.len());
+    } else {
+        st.depth.took(&sock, v.len(), datagrams(v.len(), s.segment));
+    }
     v.clear();
     if st.spare.len() < SPARE_MAX {
         st.spare.push(v);
@@ -1684,6 +1740,7 @@ fn on(sock: Rc<UdpSocket>, at: SocketAddr, server: Option<Rc<Server>>) -> Bound<
             slow: false,
             depth: Depth::new(&sock, route.as_ref().map(|(member, _)| member.pool())),
             waiting: VecDeque::new(),
+            past: Past::default(),
             line: Line::default(),
             segments,
             spare: Vec::new(),
@@ -2647,7 +2704,8 @@ fn handshake_end(d: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::{
-        datagrams, made, send_now, send_waiting, Depth, Line, Send, Waker, ANSWERS_WAITING,
+        datagrams, made, send, send_now, send_past, send_waiting, Depth, Line, Past, Send, Waker,
+        ANSWERS_WAITING,
     };
     use super::{handshake_end, Arc, Bytes, Future, Ordering, Rc, Shared, SocketAddr};
     use crate::common::{slow, MADE_AT_ONCE};
@@ -2829,6 +2887,7 @@ mod tests {
                     segment: 0,
                     ecn: 0,
                     src: None,
+                    past: false,
                 };
                 super::send(sh.clone(), sock.clone(), one).await;
             }
@@ -3092,6 +3151,45 @@ mod tests {
             };
             // The timers due until then.
             turn(&mut st);
+
+            // Short answers go past what waits, but not past their own.
+            for h in 1..4 {
+                let c = st.conn(h);
+                let id = c.c.streams().open(quinn_proto::Dir::Uni).unwrap();
+                c.c.send_stream(id).write(&[7; 100]).unwrap();
+                c.told.burst.store([0, 0, 0, 1 << 20][h], Ordering::Relaxed);
+            }
+            // Of a longer one only the first: two datagrams here.
+            let c = st.conn(4);
+            let id = c.c.streams().open(quinn_proto::Dir::Uni).unwrap();
+            c.c.send_stream(id).write(&[7; 5_000]).unwrap();
+            let mtu = usize::from(c.c.current_mtu());
+            let sent = super::SHORT_ANSWER - mtu as u64 - 1;
+            c.told.burst.store(sent, Ordering::Relaxed);
+            (st.full, st.slow, st.past) = (true, true, super::Past::of(50_000));
+            st.waiting.push_back(super::Send {
+                data: Vec::new(),
+                to: at[2],
+                segment: 0,
+                ecn: 0,
+                src: None,
+                past: false,
+            });
+            (1..5).for_each(|h| st.mark(h));
+            let mut sends = turn(&mut st);
+            sends.sort_by_key(|s| s.to);
+            let first = sends[1..].iter().map(|s| s.data.len()).sum::<usize>();
+            assert!(first <= 2 * mtu, "{first}");
+            let mut sends: Vec<_> = sends.iter().map(|s| (s.to, s.past)).collect();
+            sends.dedup();
+            assert_eq!(sends, [(at[1], true), (at[4], true)]);
+            assert_eq!(st.line.iter().count(), 3);
+            st.waiting.clear();
+            (st.full, st.slow, st.past) = (false, false, super::Past::default());
+            let mut to: Vec<_> = turn(&mut st).iter().map(|s| s.to).collect();
+            to.dedup();
+            assert_eq!(to.len(), 3);
+            st.conn(3).told.burst.store(0, Ordering::Relaxed);
             for h in 0..N {
                 let c = &mut st.conn(h).c;
                 let id = c.streams().open(quinn_proto::Dir::Uni).unwrap();
@@ -3164,6 +3262,7 @@ mod tests {
                 segment: 0,
                 ecn: 0,
                 src: None,
+                past: false,
             };
             st.waiting = (1..=ANSWERS_WAITING as u16).map(place).collect();
             drop(st);
@@ -3199,6 +3298,7 @@ mod tests {
                 segment: 0,
                 ecn: 0,
                 src: None,
+                past: false,
             };
             st.waiting = (3..ANSWERS_WAITING as u16).map(place).collect();
             drop(st);
@@ -3288,6 +3388,7 @@ mod tests {
                         segment,
                         ecn,
                         src,
+                        past: false,
                     });
                     (st.comes, st.wake) = (comes, false);
                 }
@@ -3491,6 +3592,48 @@ mod tests {
                 giong::time::sleep(Duration::from_millis(5)).await;
             }
             assert_eq!((slow::held_most(), slow::holds()), (2 << 20, 1 << 20));
+            slow::socket(None);
+        });
+    }
+
+    /// A batch that goes past the others leaves the socket no larger than it
+    /// was, and says nothing of the one that waits. Once that has gone too, so
+    /// much may go past the next.
+    #[test]
+    fn what_goes_past_the_others_changes_nothing_for_them() {
+        giong::block_on(async {
+            let (sh, _cc) = server_with(1);
+            let to: SocketAddr = "127.0.0.1:9".parse().unwrap();
+            let batch = |past| Send {
+                data: vec![7; 100],
+                to,
+                segment: 0,
+                ecn: 0,
+                src: None,
+                past,
+            };
+            let sock = sh.sock();
+            slow::socket(Some(sh.local_addr().unwrap().port()));
+            {
+                let mut st = sh.st.borrow_mut();
+                st.depth = Depth::less(100_000, Instant::now());
+                slow::stands(100_000, 120_000);
+                st.depth.waits(&sock, Instant::now());
+            }
+            send_past(&sh, &sock, batch(true));
+            assert_eq!((slow::held_most(), slow::holds()), (200_000, 100_000));
+            slow::stands(100_000, 50_000);
+            send(sh.clone(), sock.clone(), batch(true)).await;
+            assert!(sh.st.borrow().depth.is_waiting());
+            send(sh.clone(), sock.clone(), batch(false)).await;
+            assert!(!sh.st.borrow().depth.is_waiting());
+
+            sh.st.borrow_mut().past = Past::of(50_000);
+            sh.st.borrow_mut().past.waits_next(Some(to));
+            let opens = || sh.st.borrow().past.opens(0, to, [].into_iter());
+            assert!(!opens());
+            send_waiting(sh.clone(), sock, async {}).await;
+            assert!(opens());
             slow::socket(None);
         });
     }

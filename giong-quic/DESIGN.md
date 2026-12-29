@@ -726,24 +726,34 @@ that. It takes a connection that was not asked for all it has for limited by
 its window, so the controller around its CUBIC is told, and gives it a window
 too large to be paced for as many datagrams as the pacer would have let go.
 
-No order helps with what is in the socket already: 200 kB, which is 35 ms at
-50 Mbit/s on each round trip of every connection, and four times that with
-four workers. So while connections stand in line, the sockets of an address
-hold together what the interface takes in 4 ms, but at least 8 kB each
-(`src/depth.rs`); one with a short answer to send, of 16 KiB to 1 MiB so far, four
-times what the others do. How much that is they measure: the kernel says what is still
-in a socket (`TIOCOUTQ`), and the rest of what went in is out. A socket that has
-run empty when its worker comes back to it was given too little: all of them get
-twice as much then, and half of that again after a second without, or later if
-that was too soon. It may be more than the kernel's buffer, up to twice as much,
-where that is out in 16 ms: a worker that needs 3 ms for a pass cannot keep an
-interface of 200 Mbit/s busy with less. If less goes out than before, by a fifth or
-more, they hold four times as much for one look at the rate. If more goes out with that, twice in
-a row, another program's queue is in the way, and the sockets have the kernel's
-buffers back for a while; if not, the interface has become slower, and that is the
-rate from then on. They have those buffers, too, when nothing has waited for a
-second. Where the kernel does not say what is in a socket (macOS, Windows, gVisor),
-it is left alone.
+Nor does a short answer wait for the batch that waits for room: the kernel says so only
+when half of its buffer is free, and the answer would then be behind that batch. What a
+connection sends goes into the full socket at once while that is less than 16 KiB since
+its peer last had everything, if nothing else for that peer waits; for that moment the
+socket's buffer is made larger. No more than half a buffer goes past any one batch, or
+downloads would get nothing beside enough short answers.
+
+No order helps with what is in the socket already: 200 kB, which is 35 ms at 50 Mbit/s on
+each round trip of every connection, and four times that with four workers. So while
+connections stand in line, the sockets of an address hold together what the interface
+takes in 4 ms, but at least 8 kB each (`src/depth.rs`); one with a short answer to send,
+of 16 KiB to 1 MiB so far, four times what the others do. How much that is they measure:
+the kernel says what is still in a socket (`TIOCOUTQ`), and the rest of what went in is
+out. A socket that has run empty when its worker comes back to it may have been given too
+little: all of them get twice as much then, and half of that again after a second without,
+or later if that was too soon. But whatever is sent waits longer for that, so one socket
+that is empty now and then is no reason, as the interface has the others' to send: all of
+them have to be empty at once for more than a 50th of the time, or one of them for more
+than a quarter of it, whose connections get less than the others' then. In the latter case
+they get no more than the kernel's buffer. Otherwise it may be more than the kernel's
+buffer, up to twice as much, where that is out in 16 ms: a worker that needs 3 ms for a
+pass cannot keep an interface of 200 Mbit/s busy with less. If less goes out than before,
+by a fifth or more, they hold four times as much for one look at the rate. If more goes
+out with that, twice in a row, another program's queue is in the way, and the sockets have
+the kernel's buffers back for a while; if not, the interface has become slower, and that
+is the rate from then on. They have those buffers, too, when nothing has waited for a
+second. Where the kernel does not say what is in a socket (macOS, Windows, gVisor), it is
+left alone.
 
 Datagrams for a neighbour that no longer answers stay in a socket for 3 s, and
 would soon fill a small buffer. So when a batch waits for longer than the interface
