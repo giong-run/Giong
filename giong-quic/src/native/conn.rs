@@ -44,6 +44,22 @@ use super::waiting::HANDSHAKE_TIMEOUT;
 mod rest;
 pub use rest::{Cupboard, Rest};
 
+/// A `tracing` event of connection `$c`, at level `$level`: what a person
+/// who looks into a connection has to know, never one per packet. Where
+/// nobody listens it is a load and a branch. `conn` is the connection ID the
+/// client chose for the server first: both ends know it, and it stays, where
+/// those in use change.
+macro_rules! tell {
+    ($level:ident, $c:expr, $($event:tt)+) => {
+        tracing::$level!(conn = ?$c.original_dcid, $($event)+)
+    };
+}
+
+/// An address in an event, or nothing.
+fn at(address: Option<SocketAddr>) -> Option<tracing::field::DisplayValue<SocketAddr>> {
+    address.map(tracing::field::display)
+}
+
 /// The smallest datagram a client may send an Initial packet in, and the
 /// size every endpoint must support (RFC 9000, 14.1).
 pub const MIN_INITIAL: usize = 1200;
@@ -1418,6 +1434,11 @@ impl Connection {
                 "Initial token leaves insufficient packet space",
             ));
         }
+        tell!(
+            debug,
+            self,
+            "the server asks for a proof of the address (Retry)"
+        );
         self.token = h.token.to_vec();
         self.retry_scid = Some(p.scid);
         self.remote_cid = p.scid;
@@ -1470,8 +1491,93 @@ impl Connection {
             return;
         }
         self.state = State::Closed;
-        self.events
-            .push_back(Event::Closed(Closed::VersionMismatch(versions)));
+        self.ended(Closed::VersionMismatch(versions));
+    }
+
+    /// The connection is over: the event that says why.
+    #[cold]
+    fn ended(&mut self, why: Closed) {
+        // The peer says how much of these there is: the start will do.
+        const REASON: usize = 128;
+        const VERSIONS: usize = 8;
+        if !tracing::enabled!(tracing::Level::DEBUG) {
+            self.events.push_back(Event::Closed(why));
+            return;
+        }
+        let to = at(self.remote);
+        let start = |reason: &[u8]| {
+            let start = &reason[..reason.len().min(REASON)];
+            String::from_utf8_lossy(start).into_owned()
+        };
+        match &why {
+            Closed::Local { code, app, reason } => {
+                let reason = start(reason.as_bytes());
+                tell!(
+                    debug,
+                    self,
+                    to,
+                    code,
+                    app,
+                    ?reason,
+                    "closing the connection"
+                );
+            }
+            Closed::Peer { code, app, reason } => {
+                let (length, reason) = (reason.len(), start(reason));
+                tell!(
+                    debug,
+                    self,
+                    to,
+                    code,
+                    app,
+                    ?reason,
+                    length,
+                    "the peer closed the connection"
+                );
+            }
+            Closed::Idle if self.state == State::Handshaking && self.handshake_until.is_some() => {
+                let received = self.stats.received_datagrams;
+                tell!(
+                    debug,
+                    self,
+                    to,
+                    received,
+                    "timed out: the handshake did not finish"
+                );
+            }
+            Closed::Idle => {
+                let connected = self.state == State::Established;
+                tell!(
+                    debug,
+                    self,
+                    to,
+                    connected,
+                    "timed out: nothing came from this address"
+                );
+            }
+            Closed::VersionMismatch(offered) => {
+                let count = offered.len();
+                let offered = format!("{:x?}", &offered[..count.min(VERSIONS)]);
+                tell!(debug, self, to, %offered, count, "the server speaks no version of ours");
+            }
+            Closed::Reset => {
+                tell!(
+                    debug,
+                    self,
+                    to,
+                    "the peer no longer knows the connection (stateless reset)"
+                );
+            }
+            Closed::PathFailed => {
+                tell!(
+                    debug,
+                    self,
+                    to,
+                    "the path to the peer's new address does not work"
+                );
+            }
+        }
+        self.events.push_back(Event::Closed(why));
     }
 
     pub fn local_cid(&self) -> &ConnectionId {
@@ -1624,6 +1730,13 @@ impl Connection {
                 let local = |a: SocketAddr| a.ip().to_canonical().is_loopback();
                 let lured = local(from) && !local(r) && self.validated_addr() != Some(from);
                 if self.side == Initiator::Client || !self.confirmed || lured {
+                    tell!(
+                        trace,
+                        self,
+                        ?from,
+                        to = at(Some(r)),
+                        "a packet from elsewhere: dropped"
+                    );
                     return;
                 }
             }
@@ -1769,7 +1882,15 @@ impl Connection {
             // Back on the path it was validated on: it never left, someone
             // sent a copy of its packet from elsewhere (RFC 9000, 9.3.3),
             // or it returned.
+            let left = self.remote;
             self.restore_path();
+            tell!(
+                debug,
+                self,
+                from = at(left),
+                to = at(self.remote),
+                "the peer is back at its last address"
+            );
             self.path_dcid = self.rx_dcid;
             self.take_responses(from);
             return;
@@ -1787,6 +1908,13 @@ impl Connection {
             return;
         }
         self.moves = (unheard + 1, data.next_pn());
+        tell!(
+            debug,
+            self,
+            from = at(self.remote),
+            to = at(Some(from)),
+            "the peer has another address, not proven yet"
+        );
         let was_validated = self.path_validated();
         self.save_path();
         let old = self.remote.replace(from);
@@ -1919,6 +2047,7 @@ impl Connection {
         };
         self.validated = true;
         if whole {
+            tell!(debug, self, to = at(self.remote), "the new path works");
             self.challenge = None;
             self.prev_path = None;
         } else if !c.answered {
@@ -1943,12 +2072,22 @@ impl Connection {
     #[cold]
     fn on_path_failed(&mut self) {
         let (to, room, cid) = (self.remote, self.allowance(), self.remote_cid);
+        // The address did, if not in 1,200 bytes: the path is too narrow.
+        let answered = self.challenge.as_ref().is_some_and(|c| c.answered);
         if !self.restore_path() {
             self.challenge = None;
             self.state = State::Closed;
-            self.events.push_back(Event::Closed(Closed::PathFailed));
+            self.ended(Closed::PathFailed);
             return;
         }
+        tell!(
+            debug,
+            self,
+            failed = at(to),
+            to = at(self.remote),
+            answered,
+            "a path does not work: back to the last"
+        );
         let same_cid = self.remote_cid == cid;
         self.path_given_up =
             to.filter(|_| to != self.remote)
@@ -2221,7 +2360,7 @@ impl Connection {
         {
             return;
         }
-        self.events.push_back(Event::Closed(Closed::Reset));
+        self.ended(Closed::Reset);
         self.state = State::Draining;
         self.drain_deadline = Some(now + self.drain_time());
     }
@@ -2556,6 +2695,12 @@ impl Connection {
         let Ok(payload) = packet::decrypt(buf, &header, &u, key) else {
             // Not authenticated: dropped without a word (RFC 9000, 12.2),
             // up to the AEAD's integrity limit (RFC 9001, 6.6).
+            tell!(
+                trace,
+                self,
+                failed = self.auth_failures + 1,
+                "a packet does not open: dropped"
+            );
             self.auth_failures += 1;
             if self.auth_failures > self.aead_limits.1 {
                 return Err(TransportError::new(
@@ -2793,6 +2938,7 @@ impl Connection {
                 if acked.largest_increased {
                     let marked = acked.packets.iter().filter(|p| p.ecn).count() as u64;
                     let here = acked.packets.iter().filter(|p| p.ecn && p.path == path);
+                    let failed = self.ecn.is_failed();
                     if self
                         .ecn
                         .on_ack(sidx(space), marked, here.count() as u64, ack.ecn)
@@ -2806,6 +2952,7 @@ impl Connection {
                             self.reordering.no_undo();
                         }
                     }
+                    self.ecn_was(failed);
                 }
                 // The window grows only while the sender is using it (RFC
                 // 9002, 7.8). A flight that filled it did, though the data
@@ -3050,11 +3197,11 @@ impl Connection {
             Frame::ConnectionClose(c) => {
                 // What the writers were stopped with comes first.
                 self.on_stops();
-                self.events.push_back(Event::Closed(Closed::Peer {
+                self.ended(Closed::Peer {
                     code: c.error,
                     app: c.frame_type.is_none(),
                     reason: c.reason.to_vec(),
-                }));
+                });
                 self.state = State::Draining;
                 self.drain_deadline = Some(now + self.drain_time());
             }
@@ -3155,6 +3302,7 @@ impl Connection {
             Retx::MtuProbe(size) => {
                 self.mtu.on_probe_acked(size);
                 self.cc.on_mtu(self.mtu.current());
+                tell!(trace, self, size, "the path carries larger datagrams");
             }
             Retx::NewCid(_) | Retx::RetireCid(_) | Retx::Blocked(_) => {}
             Retx::Ack(largest) => self.spaces[2].on_ack_acked(largest),
@@ -3275,6 +3423,7 @@ impl Connection {
         let mut heard = false;
         let mut persistent = false;
         let max_ack_delay = self.peer_max_ack_delay();
+        let failed = self.ecn.is_failed();
         let mut smallest = u16::MAX;
         // Those the window is made smaller for.
         let mut congestion = Vec::new();
@@ -3331,11 +3480,19 @@ impl Connection {
                     recovery::persistent_congestion(&self.rtt, max_ack_delay, first, p.time);
             }
         }
+        self.ecn_was(failed);
         if let (Some(sent), Some(prev)) = (newest_before, &mut self.prev_path) {
             prev.cc.on_congestion(now, sent);
         }
         if let Some(sent) = newest {
             self.stats.congestion_events += 1;
+            tell!(
+                trace,
+                self,
+                ?space,
+                packets = lost.len(),
+                "packets are lost"
+            );
             let before = self.cc.clone();
             let reduced = self.cc.on_congestion(now, sent);
             let (lost, before) = (congestion.into_iter(), reduced.then_some(before));
@@ -3350,7 +3507,25 @@ impl Connection {
             }
             if self.mtu.on_lost(now, smallest.into()) {
                 self.cc.on_mtu(self.mtu.current());
+                let size = self.mtu.current();
+                tell!(
+                    debug,
+                    self,
+                    size,
+                    "large datagrams no longer arrive: smaller ones from now on"
+                );
             }
+        }
+    }
+
+    /// Whether ECN was given up already, before what was just learnt.
+    fn ecn_was(&self, failed: bool) {
+        if !failed && self.ecn.is_failed() {
+            tell!(
+                debug,
+                self,
+                "no ECN: the path or the peer does not keep the marks"
+            );
         }
     }
 
@@ -3482,6 +3657,13 @@ impl Connection {
     /// comes first in it, so there the oldest goes again in any case.
     fn on_pto(&mut self, space: SpaceId) {
         self.pto_count += 1;
+        tell!(
+            trace,
+            self,
+            ?space,
+            times = self.pto_count,
+            "no answer in time: a probe"
+        );
         self.answered_past_window = false;
         // Probes and what follows go unmarked until a marked packet is
         // answered: a path that drops marks must not hold the handshake.
@@ -3643,6 +3825,7 @@ impl Connection {
                     self.state = State::Established;
                     self.handshake_until = None;
                     self.restart_idle_timer(now);
+                    tell!(debug, self, side = ?self.side, to = at(self.remote), "connected");
                     self.events.push_back(Event::Connected);
                     if self.side == Initiator::Server {
                         // The server confirms the handshake when it completes
@@ -3710,6 +3893,7 @@ impl Connection {
         }
         // Refused: the 0-RTT packets will never be acknowledged, and
         // nothing in them is sent again.
+        tell!(debug, self, "the server refused the early data");
         for sent in self.spaces[2].refused_early() {
             if sent.in_flight {
                 self.in_flight = self.in_flight.saturating_sub(u64::from(sent.size));
@@ -3891,6 +4075,7 @@ impl Connection {
         self.prev_remote_until = None;
         self.key_phase = !self.key_phase;
         self.key_updates += 1;
+        tell!(debug, self, nth = self.key_updates, "new keys");
         if let Some(raw) = &mut self.raw_keys {
             raw.update();
         }
@@ -4413,11 +4598,11 @@ impl Connection {
         if matches!(self.state, State::Closing | State::Draining | State::Closed) {
             return;
         }
-        self.events.push_back(Event::Closed(Closed::Local {
+        self.ended(Closed::Local {
             code: close.code,
             app: close.app,
             reason: String::from_utf8_lossy(&close.reason).into_owned(),
-        }));
+        });
         self.close = Some(close);
         self.state = State::Closing;
         // Set here, not when the CONNECTION_CLOSE goes: the limit on what
@@ -4471,8 +4656,8 @@ impl Connection {
             }
             _ => {
                 if self.idle_deadline.is_some_and(|t| now >= t) {
+                    self.ended(Closed::Idle);
                     self.state = State::Closed;
-                    self.events.push_back(Event::Closed(Closed::Idle));
                     return;
                 }
                 if self.challenge.as_ref().is_some_and(|c| now >= c.deadline) {
