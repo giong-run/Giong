@@ -107,6 +107,9 @@ fn signs(ours: &mut UnixStream, binds: usize, accepting: usize) -> Result<(), St
                 ))
             }
             Ok(_) => got.push(byte[0]),
+            // The SIGCHLD of a process that another test started ends a read
+            // with a timeout early (#537).
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(format!("{:?}, then {e}", String::from_utf8_lossy(&got))),
         }
     }
