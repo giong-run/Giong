@@ -1104,10 +1104,22 @@ The two engines (`GIONG_QUIC_ENGINE=quinn` chooses quinn-proto) and quinn, on
   0.1% and 7% less at 1%; **1% more at 3% and 5.5% more at 5%** to a quinn-proto receiver, where it
   counts CUBIC's Reno-friendly window as RFC 9438 does and quinn-proto as RFC 8312 did; 3% less and
   1% less with the native engine on both sides, which holds ACKs back for less long after a loss.
-- **With more loss quinn-proto is clearly faster with long transfers**: 1 MiB takes the native
-  engine 12% longer at 5% loss and 2 ms of round trip and 6% at 10 ms, and from 10% loss on it is
-  slower everywhere: 1.15 to 1.69 times as long at 10%, 1.39 to 2.97 times at 20% and 1.59 to 3.23
-  times at 30%, the most at 2 ms. On a kept connection answers of 1 kB are level, those of 10 kB
+- **With more loss quinn-proto is clearly faster with long transfers.** The time of the native engine
+  over quinn-proto's for 1 MiB, simulated, 100 Mbit/s, 100 seeds a row
+  ([results](../bench/results/quic/heavy-loss-1.6.44/README.md)):
+
+  | Loss | to a quinn-proto receiver, 2 to 100 ms | native engine on both sides, 1 to 100 ms |
+  |---:|---:|---:|
+  | 1% | 0.90 to 0.96 | 0.90 to 0.99 |
+  | 5% | 1.00 to 1.11 | 0.96 to 1.00 |
+  | 10% | 1.09 to 1.63 | 1.01 to 1.15 |
+  | 20% | 1.27 to 2.70 | 1.18 to 2.00 |
+  | 30% | 1.44 to 3.12 | - |
+
+  The shorter the path, the wider the gap. At 30% loss 7 of 500 connections were lost, none on
+  quinn-proto.
+- **Answers on a kept connection, under loss** (before the fix of
+  [#1376](https://github.com/giong-run/Giong/issues/1376)): those of 1 kB are level, those of 10 kB
   take 8 to 24% longer at 5 to 20% loss and those of 100 kB 15 to 49% longer from 5% on. At 30% loss
   13 of 600 such connections that carry 100 kB answers were lost, 8 on quinn-proto.
 - **On a path that reorders packets** (1% of them overtaken by 1 to 20 later ones, 100 Mbit/s, 50

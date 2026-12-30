@@ -31,7 +31,7 @@ Crates that need the Tokio runtime itself (its reactor, timers or `tokio::spawn`
 - **Reading a directory is a direct system call** on the worker (io_uring cannot read directories): quick on a local disk, a network round trip on NFS.
 - **On the epoll driver files run on a pool of blocking threads**, and an operation that is cancelled while it runs finishes there.
 - **Zero-copy send covers only bytes that cannot change** (`&'static`, `Rc<[u8]>`, `Arc<[u8]>`); a `Vec` is copied.
-- **HTTP/3 and QUIC are slower on giong's own engine than on quinn-proto over paths that lose 3% of their packets or more**, the more the longer the transfer: 1 MiB takes 1.15 to 1.69 times as long at 10% loss ([measured](BENCHMARKS.md#the-native-engine)). `GIONG_QUIC_ENGINE=quinn` in the environment of a process runs it on quinn-proto.
+- **HTTP/3 and QUIC are slower on giong's own engine than on quinn-proto over paths that lose 3% of their packets or more**, the more the longer the transfer: 1 MiB takes up to 1.63 times as long at 10% loss and up to 2.70 times at 20%, the most on short paths ([measured](BENCHMARKS.md#the-native-engine)). `GIONG_QUIC_ENGINE=quinn` in the environment of a process runs it on quinn-proto.
 - **Not there**: multicast, `set_len`, file locks, `O_DIRECT` with registered buffers. Fixed files would save 0.6% of a request and are not used; nor is `SQPOLL`, which cost more CPU than it saved on bare metal.
 
 ## Outside the 1.x promise
