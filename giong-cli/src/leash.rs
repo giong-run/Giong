@@ -8,6 +8,25 @@ use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::process::{Child, Command as Process, Stdio};
+use std::sync::{Mutex, MutexGuard};
+
+/// While it is held, no other thread starts a program ([`start`]).
+///
+/// What a program is to have of this process alone, another one that is started
+/// just then gets too: a listening socket that is handed down and, off Linux,
+/// where a pipe is made first and kept from programs after, each end of the
+/// pipes of that start. `Command::spawn` may wait until one of them is closed
+/// (after a `pre_exec`), so for as long as that other program runs.
+pub(crate) fn starts_alone() -> MutexGuard<'static, ()> {
+    static STARTS: Mutex<()> = Mutex::new(());
+    STARTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `cmd.spawn()`, one at a time ([`starts_alone`]).
+pub(crate) fn start(cmd: &mut Process) -> std::io::Result<Child> {
+    let _alone = starts_alone();
+    cmd.spawn()
+}
 
 /// How a leashed command competes for the processor.
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -15,7 +15,7 @@ use crate::buildbox::{self, Build, Switch, Unready};
 use crate::cmd::test::LEFT_OPEN;
 use crate::code::Code;
 use crate::leash::{
-    kill_family, kill_tree, leashed, leashed_apart, let_go, stopped_to_ask, Priority,
+    kill_family, kill_tree, leashed, leashed_apart, let_go, start, stopped_to_ask, Priority,
 };
 use crate::project::{cargo, cargo_missing};
 use crate::report::{Edit, Failure, Finding, Severity};
@@ -535,7 +535,7 @@ fn begin(mut cmd: Command, boxed: bool, terminal: Terminal) -> std::io::Result<S
     if boxed {
         // Nothing in it can ask at the terminal.
         return Ok(Started {
-            child: in_a_group(&mut cmd).spawn()?,
+            child: start(in_a_group(&mut cmd))?,
             end: |child| stop(child, true),
             with_us: None,
         });
@@ -545,7 +545,7 @@ fn begin(mut cmd: Command, boxed: bool, terminal: Terminal) -> std::io::Result<S
         Terminal::Written => Some(leashed(cmd.get_program(), Priority::Normal)),
         Terminal::None => Some(leashed_apart(cmd.get_program())),
     };
-    let held = held.map(|held| on_a_leash(&cmd, held).spawn());
+    let held = held.map(|held| start(&mut on_a_leash(&cmd, held)));
     if let Some(Ok(child)) = held {
         return Ok(Started {
             child,
@@ -554,7 +554,7 @@ fn begin(mut cmd: Command, boxed: bool, terminal: Terminal) -> std::io::Result<S
         });
     }
     // Also without a `sh` to hold the leash.
-    let child = cmd.spawn()?;
+    let child = start(&mut cmd)?;
     let with_us = Some(EndsWithUs::new(&child));
     Ok(Started {
         child,

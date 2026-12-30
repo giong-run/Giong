@@ -186,7 +186,7 @@ impl Does {
         // Ctrl-C that ends giong dev.
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut opener, 0);
-        match opener.spawn() {
+        match crate::leash::start(&mut opener) {
             Ok(mut child) => {
                 self.screen.hint(&format!("opening {url}"));
                 // It can last as long as the browser does.
