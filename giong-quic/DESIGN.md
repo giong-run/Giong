@@ -976,11 +976,11 @@ loss and 5% lower at 5%, and higher up to 1%; the native engine on both sides
 is ahead up to 3% and level at 5% ([measured, with the
 account](../bench/results/quic/native-engine-2026-12/README.md#heavy-loss-where-the-difference-comes-from)).
 With more random loss quinn-proto is still faster with a long transfer: 1 MiB
-from the native engine takes 12% longer at 5% and 2 ms of round trip and 6% at
-10 ms, and on every path 1.15 to 1.69 times as long at 10%, 1.39 to 2.97 times
-at 20% and 1.59 to 3.23 times at 30%, the most at 2 ms (a quinn-proto
-receiver, 40 seeds). quinn-proto's window grows with time,
-also while the sender waits for a probe timeout; RFC 9438 lets it grow with
+from the native engine takes up to 11% longer at 5%, 1.09 to 1.63 times as
+long at 10%, 1.27 to 2.70 times at 20% and 1.44 to 3.12 times at 30%, the most
+at 2 ms of round trip (a quinn-proto receiver,
+[100 seeds](../bench/results/quic/heavy-loss-1.6.44/README.md)). quinn-proto's
+window grows with time, also while the sender waits for a probe timeout; RFC 9438 lets it grow with
 what is acknowledged. Answers of 1 kB take the same time on both within the
 error, or a little less on the native engine; those of 10 kB take 8 to 24%
 longer on it at 5 to 20% loss, those of 100 kB 15 to 49% longer from 5% on
