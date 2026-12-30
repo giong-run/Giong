@@ -405,6 +405,51 @@ fn a_client_that_takes_a_little_all_the_time_is_not_cut_off_over_tls() {
     });
 }
 
+/// `write_timeout` goes by the kernel's count over TLS too: without it every
+/// poll of a write would pass for progress.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_the_client_acknowledged_is_known_over_tls() {
+    use giong_http::Transport;
+    let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let (cert, private) = (key.cert.pem(), key.key_pair.serialize_pem());
+    let certificates = Certificates::from_pem(cert.as_bytes(), private.as_bytes()).unwrap();
+    let acceptor = TlsAcceptor::with_certificates(&certificates).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(key.cert.der().to_vec()))
+        .unwrap();
+    let config = client_config(roots, rustls::ALL_VERSIONS);
+    giong::block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let name = ServerName::try_from("localhost").unwrap();
+            let conn = ClientConnection::new(config, name).unwrap();
+            let mut stream = StreamOwned::new(conn, TcpStream::connect(addr).unwrap());
+            let mut got = [0; 5];
+            stream.read_exact(&mut got).unwrap();
+            got
+        });
+        let stream = acceptor
+            .accept(listener.accept().await.unwrap())
+            .await
+            .unwrap();
+        stream.write_all(b"hello".to_vec()).await.0.unwrap();
+        // Between two looks at the socket that found the same.
+        let tcp = || Transport::acknowledged(stream.tcp());
+        let mut looks = (tcp(), Transport::acknowledged(&stream), tcp());
+        while looks.0 != looks.2 {
+            looks = (tcp(), Transport::acknowledged(&stream), tcp());
+        }
+        // gVisor has no such count, whatever was acknowledged.
+        let gvisor = std::env::var_os("GIONG_TEST_GVISOR").is_some();
+        assert_eq!(looks.0.is_some(), !gvisor, "the handshake was acknowledged");
+        assert_eq!(looks.1, looks.0);
+        assert_eq!(client.join().unwrap(), *b"hello");
+    });
+}
+
 #[test]
 fn file_bodies_are_encrypted_and_sent_over_tls() {
     let data: Vec<u8> = (0..1_500_007u32).map(|i| (i * 13 % 251) as u8).collect();

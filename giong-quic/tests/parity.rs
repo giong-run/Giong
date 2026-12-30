@@ -961,25 +961,43 @@ fn an_address_nobody_has_answered_from_is_not_the_peers() {
         let (first, second) = (home.local_addr().unwrap(), other.local_addr().unwrap());
         let moved = Arc::new(AtomicBool::new(false));
         let answers = Arc::new(AtomicBool::new(false));
+        // The threads end with the test. A port they kept would be missed by
+        // a test that waits for its own to be free, if it was that one.
+        let over = Arc::new(AtomicBool::new(false));
+        let next = {
+            let over = over.clone();
+            move |socket: &UdpSocket, buf: &mut [u8]| loop {
+                use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+                match socket.recv_from(buf) {
+                    _ if over.load(Ordering::SeqCst) => return None,
+                    Err(e) if matches!(e.kind(), Interrupted | TimedOut | WouldBlock) => {}
+                    got => return got.ok(),
+                }
+            }
+        };
+        for socket in [&front, &home, &other] {
+            let look = Duration::from_millis(50);
+            socket.set_read_timeout(Some(look)).unwrap();
+        }
         let client = Arc::new(Mutex::new(None));
         let back = |from: Arc<UdpSocket>, open: Arc<AtomicBool>| {
-            let (front, client) = (front.clone(), client.clone());
+            let (front, client, next) = (front.clone(), client.clone(), next.clone());
             std::thread::spawn(move || {
                 let mut buf = [0; 65536];
-                while let Ok((n, _)) = from.recv_from(&mut buf) {
+                while let Some((n, _)) = next(&from, &mut buf) {
                     let client = *client.lock().unwrap();
                     if let Some(client) = client.filter(|_| open.load(Ordering::SeqCst)) {
                         let _ = front.send_to(&buf[..n], client);
                     }
                 }
-            });
+            })
         };
-        back(home.clone(), Arc::new(AtomicBool::new(true)));
-        back(other.clone(), answers.clone());
+        let there = back(home.clone(), Arc::new(AtomicBool::new(true)));
+        let elsewhere = back(other.clone(), answers.clone());
         let on = moved.clone();
-        std::thread::spawn(move || {
+        let forth = std::thread::spawn(move || {
             let mut buf = [0; 65536];
-            while let Ok((n, from)) = front.recv_from(&mut buf) {
+            while let Some((n, from)) = next(&front, &mut buf) {
                 *client.lock().unwrap() = Some(from);
                 let by = [&home, &other][usize::from(on.load(Ordering::SeqCst))];
                 let _ = by.send_to(&buf[..n], to);
@@ -1006,6 +1024,10 @@ fn an_address_nobody_has_answered_from_is_not_the_peers() {
             }
         })
         .await;
+        over.store(true, Ordering::SeqCst);
+        for thread in [there, elsewhere, forth] {
+            thread.join().unwrap();
+        }
     });
 }
 
@@ -1508,7 +1530,7 @@ async fn free(addr: SocketAddr, what: &str) {
             giong::time::sleep(Duration::from_millis(5)).await;
         }
     };
-    within(10, what, unbound).await;
+    within(10, &format!("{what}: {addr} is still taken"), unbound).await;
 }
 
 /// A connection outlives its endpoint; one nobody accepted does not. The
@@ -1681,7 +1703,10 @@ fn a_runtime_ends(how: &'static str) -> (String, Duration) {
         send.write_all(b"x").await.unwrap();
         let start = Instant::now();
         let _ = recv.read().await;
-        let r = within(10, how, c.accept_bi()).await;
+        // Not the idle timeout alone: a connection waits three times its
+        // probe timeout at least (RFC 9000, 10.1). Where the machine stood
+        // still for most of a second in the handshake that is over 10 s.
+        let r = within(60, how, c.accept_bi()).await;
         let after = start.elapsed();
         runtime.join().unwrap();
         free(addr, how).await;
