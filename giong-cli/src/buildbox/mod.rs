@@ -1484,7 +1484,7 @@ mod linux {
         let target_dir = path("target_directory").unwrap_or_else(|| root.join("target"));
         let build_dir = path("build_directory").unwrap_or_else(|| target_dir.clone());
         for d in [&target_dir, &build_dir] {
-            as_cargo_makes(d).map_err(|e| {
+            crate::build::as_cargo_makes(d).map_err(|e| {
                 unusable(
                     switch,
                     format!("{} cannot be made: {e}", d.display()),
@@ -2776,21 +2776,6 @@ mod linux {
         assert_eq!(mine[1], [""; 0]);
         assert_eq!(mine[2], [""; 0]);
         assert_eq!(mine[3], ["theirs-link-other/.git", git]);
-    }
-
-    /// Makes a target directory with the tag that cargo gives one that it
-    /// makes: programs that back files up go by it, and so does giong's store.
-    fn as_cargo_makes(dir: &Path) -> std::io::Result<()> {
-        if dir.is_dir() {
-            return Ok(());
-        }
-        fs::create_dir_all(dir)?;
-        fs::write(
-            dir.join("CACHEDIR.TAG"),
-            "Signature: 8a477f597d28d172789f06886806bc55\n\
-             # This file is a cache directory tag created by giong, in cargo's place.\n\
-             # For information about cache directory tags see https://bford.info/cachedir/\n",
-        )
     }
 
     /// `secrets`, and the files that those of them which are links lead to

@@ -2479,6 +2479,13 @@ impl Dev {
             (false, false) if cfg!(windows) => Terminal::Asks,
             (false, _) => Terminal::Written,
         };
+        // Cargo would make one under another name and rename it. Windows refuses
+        // that while anything has a file in it open: a virus scanner, or the
+        // look for changes here. Where this fails too, cargo says why.
+        #[cfg(windows)]
+        for dir in [&self.project.target_dir, &self.project.build_dir] {
+            let _ = build::as_cargo_makes(dir);
+        }
         let began = Instant::now();
         let mut told = 0;
         let mut again = false;

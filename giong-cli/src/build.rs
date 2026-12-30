@@ -21,6 +21,26 @@ use crate::project::{cargo, cargo_missing};
 use crate::report::{Edit, Failure, Finding, Severity};
 use crate::watch;
 
+/// Makes a target directory with what cargo gives one that it makes: a tag,
+/// by which programs that back files up go, and giong's store, and on Windows
+/// the mark that keeps its files out of the search index. Not on macOS, where
+/// cargo tells Time Machine too.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+pub fn as_cargo_makes(dir: &Path) -> std::io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)?;
+    #[cfg(windows)]
+    crate::winproc::leave_out_of_index(dir);
+    std::fs::write(
+        dir.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n\
+         # This file is a cache directory tag created by giong, in cargo's place.\n\
+         # For information about cache directory tags see https://bford.info/cachedir/\n",
+    )
+}
+
 /// What one cargo run produced.
 #[derive(Debug, Default)]
 pub struct Outcome {
@@ -1695,6 +1715,34 @@ pub fn strip_ansi(s: &str) -> String {
 mod tests {
     use super::*;
     use giong_json::json;
+
+    #[test]
+    fn a_target_directory_is_made_as_cargo_makes_it() {
+        let top = std::env::temp_dir().join(format!("giong-cli-made-{}", std::process::id()));
+        let dir = top.join("of/a/build");
+        as_cargo_makes(&dir).unwrap();
+        let tag = || std::fs::read_to_string(dir.join("CACHEDIR.TAG"));
+        assert!(tag()
+            .unwrap()
+            .starts_with("Signature: 8a477f597d28d172789f06886806bc55\n# "));
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            let attributes = |p: &Path| std::fs::metadata(p).unwrap().file_attributes();
+            assert_ne!(attributes(&dir) & 0x2000, 0, "in the search index");
+            // What it is made for: cargo's own way is not open to it while
+            // somebody has a file in there open.
+            let open = std::fs::File::open(dir.join("CACHEDIR.TAG")).unwrap();
+            let e = std::fs::rename(&dir, top.join("other")).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+            drop(open);
+        }
+        // One that is there stays as it is.
+        std::fs::remove_file(dir.join("CACHEDIR.TAG")).unwrap();
+        as_cargo_makes(&dir).unwrap();
+        assert!(tag().is_err());
+        std::fs::remove_dir_all(&top).unwrap();
+    }
 
     #[test]
     fn diagnostics_become_findings_with_edits() {
