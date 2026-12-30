@@ -1123,7 +1123,8 @@ fn a_socket_refused_for_want_of_proc_is_in_the_journal() {
         }
         std::env::set_current_dir("/").unwrap();
         // What is mounted beneath a directory cannot be told either.
-        let e = Grant::builder("late").files("/tmp", Access::ReadOnly);
+        let here = socket.parent().unwrap();
+        let e = Grant::builder("late").files(here, Access::ReadOnly);
         let e = e.build().unwrap_err();
         assert_eq!(code(&e), Some(Code::GrantInvalid), "{e}");
         assert!(e.to_string().contains("Fix: mount /proc"), "{e}");
