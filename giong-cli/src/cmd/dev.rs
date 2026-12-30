@@ -3068,15 +3068,14 @@ impl Dev {
             drop(theirs);
             (child, Some(ours))
         } else {
-            let child = cmd
-                .spawn()
+            let child = crate::leash::start(&mut cmd)
                 .map_err(|e| start_failed(format!("{} cannot be started: {e}", exe.display())))?;
             (child, None)
         };
         #[cfg(not(unix))]
         let child = {
             let _ = shared;
-            cmd.spawn()
+            crate::leash::start(&mut cmd)
                 .map_err(|e| start_failed(format!("{} cannot be started: {e}", exe.display())))?
         };
         let mut service = Service {
@@ -3245,8 +3244,8 @@ impl Dev {
     }
 
     /// Spawns with the listening sockets and the ready socket open in the
-    /// child: they are made inheritable for the spawn only (spawns happen on
-    /// this thread alone, so no other child can take them).
+    /// child: they are made inheritable for the spawn only, while no
+    /// other thread starts a program that would take them.
     #[cfg(unix)]
     fn spawn_with_sockets(
         &self,
@@ -3270,6 +3269,7 @@ impl Dev {
             }
             crate::devsock::set_inheritable(theirs.as_fd(), on)
         };
+        let _alone = crate::leash::starts_alone();
         inheritable(true)
             .map_err(|e| start_failed(format!("the sockets cannot be handed down: {e}")))?;
         let spawned = cmd.spawn();

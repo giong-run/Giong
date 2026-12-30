@@ -354,7 +354,7 @@ impl Warm {
             .stderr(Stdio::null());
         #[cfg(test)]
         super::test::without_outer_build(&mut cmd);
-        cmd.spawn()
+        crate::leash::start(&mut cmd)
     }
 
     fn kill(&mut self) {
