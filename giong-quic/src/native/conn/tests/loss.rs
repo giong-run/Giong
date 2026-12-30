@@ -1563,3 +1563,47 @@ fn a_round_trip_that_is_longer_than_the_first_one_is_found_out() {
     assert!(p.sent[0] < 20 && p.sent[1] < 20, "{:?}", p.sent);
     assert_eq!(p.client.pto_count, 0);
 }
+
+/// As much of the backoff stays as makes the next timeout longer than the
+/// sample was, the peer's max_ack_delay being in both, and no more: a client
+/// keeps counting over the ACKs of its Initials, whatever they measured.
+#[test]
+fn an_ack_that_says_nothing_new_leaves_what_the_path_needs_of_the_backoff() {
+    let mut p = pair(Config::default());
+    p.run(|_, _| {});
+    let sends = |c: &mut Connection, now| {
+        let mut buf = vec![0; 1500];
+        let len = c.poll_transmit(now, &mut buf).expect("a datagram");
+        buf.truncate(len);
+        buf
+    };
+    let c = &mut p.client;
+    c.rtt = Rtt::default();
+    assert_eq!(
+        c.rtt.update_across_timeout(p.now, MS, Duration::ZERO),
+        Some(true)
+    );
+    let base = c.rtt.pto_base() + c.peer_max_ack_delay();
+    assert_eq!((c.rtt.pto_base(), base), (3 * MS, 28 * MS));
+    let id = c.open(Dir::Bi).unwrap();
+    // Two packets are acknowledged at once.
+    let mut arrive = Vec::new();
+    for _ in 0..2 {
+        assert!(c.write(id, Bytes::from_static(b"arrives")));
+        arrive.push(sends(c, p.now));
+    }
+    // Something is still on its way when the ACK comes.
+    assert!(c.write(id, Bytes::from_static(b"does not")));
+    sends(c, p.now);
+    c.last_pto = Some(p.now);
+    c.pto_count = 5;
+    p.now += 40 * MS;
+    for mut d in arrive {
+        p.server.handle(p.now, &mut d);
+    }
+    let mut ack = sends(&mut p.server, p.now);
+    p.client.handle(p.now, &mut ack);
+    assert_eq!(p.client.rtt.smoothed, MS);
+    // 28 ms is too short, 56 ms is not.
+    assert_eq!(p.client.pto_count, 1);
+}
