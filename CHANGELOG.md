@@ -8,6 +8,87 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.44] - 2026-12-30
+
+### Changed
+
+- **giong-quic**: giong's own QUIC engine is the default, for giong-http's HTTP/3 too. The one
+  before, quinn-proto, is still built: `GIONG_QUIC_ENGINE=quinn` in the environment of a process
+  runs its endpoints on it. The API is the same on both, and so are the errors but for a few corner
+  cases ([list](giong-quic/DESIGN.md#6-the-native-engine-against-quinn-proto-december-2026)): a
+  stream both sides gave up, for one, says `GIONG-E3604` where it said `GIONG-E3603`. Clients that
+  speak only a draft of QUIC (29 to 34) are no longer served: they are told to speak version 1.
+  A silent HTTP/3 connection is put away, as those of HTTP/2 are (`Server::park_idle_after`), and
+  takes 3.1 KB instead of 32; the first request after 12 s of silence costs about a third more CPU
+  for it. Between two machines, on one core, the new default answers 12% more small requests, 48%
+  more on 256 connections, takes 15% more new connections and moves 12% more in bulk. Where many
+  packets are lost it is slower with large transfers. In a simulator one of 1 MiB to a client on
+  quinn-proto takes up to 11% longer at 5% loss, 1.09 to 1.63 times as long at 10% and 1.27 to 2.70
+  times at 20%, the most on short paths; at 1% it takes 4 to 10% less. With giong at both ends it is
+  level at 5% and takes up to 1.15 times as long at 10% and up to 2.00 times at 20%. Between the two
+  machines, at 10%, 16 downloads at a time were 2 to 7% slower
+  ([measured](docs/BENCHMARKS.md#the-native-engine)). An HTTP/3 program grows by 0.6 MB with both
+  engines in it. The `unstable-native-quic` feature does nothing any more.
+- **giong-tls**, **giong-quic**: rustls 0.23.49 is the oldest version they take (0.23.47 before). Its
+  servers rank the key exchange groups themselves, secp384r1 ahead of X25519, which costs a client
+  without a post-quantum group (OpenSSL before 3.5, Java) one more round trip. Servers made from
+  certificates still go by the client's order, on both QUIC engines too, and clients still send the
+  shares of X25519MLKEM768 and X25519. A configuration given to `from_rustls` or `new`
+  (`unstable-rustls`) does as rustls does.
+- **giong-quic**: `ClientConfig::new` (`unstable-rustls`) refuses cipher suites without
+  `TLS13_AES_128_GCM_SHA256`, as `ServerConfig::new` does: since 0.23.49 rustls refuses such a client
+  too, one that offers ChaCha20 alone for example.
+
+### Fixed
+
+- **giong-cli**: the first build of `giong dev` on Windows could fail with "failed to create
+  directory `target`: Access is denied". Cargo makes that directory under another name and
+  renames it, which Windows refuses while a program has a file in it open, such as a virus
+  scanner, or `giong dev` itself as it looks for changes. `giong dev` makes the directory before
+  cargo runs, with what cargo puts into it.
+- **giong-cli**: a browser that `giong dev` opens (the key `o`) in the moment it starts a build or
+  the service no longer gets their pipes or the listening sockets, which it would hold open for as
+  long as it runs ([#1371](https://github.com/giong-run/Giong/issues/1371)).
+- **giong**: a worker that went to sleep right after a write or read was dropped could keep its buffer
+  until something woke the worker again: with epoll and on macOS always, with io_uring and on Windows
+  when the kernel was done with the operation before it was dropped. A server without further traffic
+  kept the answers of the last clients it had given up, however large. They are freed before the
+  worker sleeps.
+- **giong-quic**: on a path that loses many packets a connection of giong's own engine could be silent
+  for up to half a minute, and end with `GIONG-E3603` (timed out). Where the first acknowledgement was
+  lost, the one that came a second later was taken for the round trip of the path, so that the probe
+  timeout began at three seconds and doubled; and an acknowledgement that was lost later was not sent
+  again with a probe. A sample across a timeout now counts only until there is a better one, without
+  the time for which the peer held the acknowledgement, which giong now also says for the packets of
+  the handshake. No release had this engine as its default.
+- **giong**: with io_uring, a vectored write to a socket whose send buffer has a fixed size
+  (`SO_SNDBUF`) took a whole CPU while the system was at its limit for TCP memory, if the stream had
+  been used with `send_file` or `splice_to` before, or was made from a non-blocking socket of the
+  standard library. It now tries again after 1 to 32 ms.
+- **giong-http**: over HTTP/1.1, `Server::write_timeout` did not end a connection whose client read
+  nothing while the system was at its limit for TCP memory: each try to send counted as progress.
+  Where the kernel says how much the client has taken, only that counts now.
+- **giong-http**: `Server::write_timeout` could end a connection over Multipath TCP (a listener handed
+  over to giong) whose client had gone on over another network path and still read, over HTTP/2.
+- **giong-quic**: a short answer beside downloads that fill the interface waits less, on both engines.
+  Since 1.6.42 one worker's socket that was found empty once had the sockets of all workers hold twice
+  as much, though the interface was never idle, and the answer waited behind the batch that waits for
+  room. Now it goes into the full socket at once. On two machines with a 25 Gbit/s link, 4 and 8
+  workers beside 24 downloads: 1.9 to 5.0 times as many short answers, and a 99th percentile of 19 to
+  52% of what it was; the downloads get 0.4 to 0.8% less
+  ([measured](https://github.com/giong-run/Giong/tree/main/bench/results/quic/two-machines-2026-12)).
+
+### Security
+
+- **giong**: with io_uring, a send to a peer that had closed its sending side (as `nc -N` does) and
+  did not read waited in a thread of the kernel's, one for each such connection, up to Linux 7.3.4.
+  These threads count among those of the process: a server with 40 such clients had 44 threads until
+  `Server::write_timeout` ended the connections. With more of them than its limit on threads
+  (`pids.max`) allowed, it could start none of its own. A send that finds no room now comes back from
+  the kernel and waits as other operations do, whatever the peer has closed; as with epoll, it then
+  goes on only while its future is polled. With epoll, and on macOS and Windows, there was no such
+  fault.
+
 ## [1.6.43] - 2026-12-29
 
 ### Added
@@ -9587,7 +9668,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.43...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.44...HEAD
+[1.6.44]: https://github.com/giong-run/Giong/compare/v1.6.43...v1.6.44
 [1.6.43]: https://github.com/giong-run/Giong/compare/v1.6.42...v1.6.43
 [1.6.42]: https://github.com/giong-run/Giong/compare/v1.6.41...v1.6.42
 [1.6.41]: https://github.com/giong-run/Giong/compare/v1.6.40...v1.6.41

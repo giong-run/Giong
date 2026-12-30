@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "giong-flate"
-version = "1.6.43"
+version = "1.6.44"
 
 [[package]]
 name = "giong-flate-fuzz"
