@@ -3956,9 +3956,19 @@ mod files {
         let t = Tree::new("dropped-send");
         let path = t.inside.join("full.sock");
         let _full = std_unix::UnixDatagram::bind(&path).unwrap();
-        let filler = std_unix::UnixDatagram::unbound().unwrap();
-        filler.set_nonblocking(true).unwrap();
-        while filler.send_to(b"full", &path).is_ok() {}
+        // With a long queue (`net.unix.max_dgram_qlen`) the send buffer of one
+        // socket is used up first: it is full when a new one can send nothing.
+        let mut fillers = Vec::new();
+        loop {
+            let filler = std_unix::UnixDatagram::unbound().unwrap();
+            filler.set_nonblocking(true).unwrap();
+            let sent = std::iter::repeat_with(|| filler.send_to(b"full", &path));
+            let sent = sent.take_while(|r| r.is_ok()).count();
+            fillers.push(filler);
+            if sent == 0 {
+                break;
+            }
+        }
         // Descriptors of the file, not of the socket bound there.
         let open = || {
             let fds = std::fs::read_dir("/proc/self/fd").unwrap();
