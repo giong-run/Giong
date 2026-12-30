@@ -370,6 +370,11 @@ all. The kernel resolves the rest, `..` included, and refuses with `EXDEV` (repo
 and those with a `..` where a grant has several file rules, since the path may leave the
 directory of one rule for that of another. The order of the rules does not matter.
 
+For a path with `..` the kernel answers `EAGAIN` when any rename on the machine raced with the lookup,
+and giong tries again, up to 128 times. Beside three processes that did nothing but rename, that was
+enough for each of 5.9 million opens of a path with 20 `..`. With 100 of them 1.6% of the opens failed
+with that error, so write a path without `..` where many files are renamed all the time.
+
 Both hold for every operation by path of `giong::fs`, on both Linux drivers and on macOS:
 
 - *Opens* go beneath the descriptor: `openat2` on io_uring and on epoll; where a seccomp

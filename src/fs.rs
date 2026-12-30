@@ -1446,10 +1446,11 @@ pub struct Root {
     absolute: Option<PathBuf>,
 }
 
-/// How many times an open beneath a root is tried when `openat2` answers
+/// How many times an open beneath a directory is tried when `openat2` answers
 /// `EAGAIN`: it may for a path with `..` when any rename on the machine raced
-/// with the lookup. 16 times were not enough beside programs that rename all
-/// the time.
+/// with the lookup. [`Root`] refuses such a path before it asks, so only an
+/// open under a capability grant meets it. 16 times were not enough beside
+/// programs that rename all the time.
 const ROOT_ATTEMPTS: u32 = 128;
 
 impl Root {
