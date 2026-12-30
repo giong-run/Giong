@@ -154,11 +154,19 @@ impl Mounts {
 /// The mount that `path` is in, by its number in the table. Blocking.
 #[cfg(target_os = "linux")]
 fn mount_of(path: &Path) -> Option<Vec<u8>> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut how = std::fs::File::options();
-    let how = how.read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW);
-    let open = how.open(path).ok()?;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // Not through `custom_flags` of the standard library, which takes `O_PATH`
+    // for a part of the access mode on musl and leaves it out: a socket could
+    // not be opened then, and a FIFO would wait for its other end.
+    let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: the path ends in a NUL.
+    let open = match unsafe { libc::open(path.as_ptr(), flags) } {
+        -1 => return None,
+        // SAFETY: the descriptor is new and nobody else has it.
+        fd => unsafe { OwnedFd::from_raw_fd(fd) },
+    };
     let info = std::fs::read(format!("/proc/thread-self/fdinfo/{}", open.as_raw_fd())).ok()?;
     let mut lines = info.split(|&b| b == b'\n');
     let id = lines.find_map(|line| line.strip_prefix(b"mnt_id:"))?;
@@ -168,6 +176,24 @@ fn mount_of(path: &Path) -> Option<Vec<u8>> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    /// The mount of a file is known whatever kind of file it is.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no mkfifo")]
+    fn a_socket_and_a_fifo_have_the_mount_of_their_directory() {
+        let dir = std::env::temp_dir().join(format!("giong-mount-of-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (socket, fifo) = (dir.join("socket"), dir.join("fifo"));
+        let _listening = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let made = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the path ends in a NUL.
+        assert_eq!(unsafe { libc::mkfifo(made.as_ptr(), 0o600) }, 0);
+        let of = mount_of(&dir);
+        assert!(of.is_some());
+        assert_eq!(mount_of(&socket), of);
+        assert_eq!(mount_of(&fifo), of);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_other_paths_are_those_of_its_file_system() {

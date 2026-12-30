@@ -765,11 +765,18 @@ fn bind_unix(path: &Path, given: &Path) -> io::Result<(UnixListener, FileId)> {
 /// write in its directory can put a link in its place at any moment.
 #[cfg(target_os = "linux")]
 fn only_ours(path: &Path) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let mut how = std::fs::File::options();
-    let how = how.read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW);
-    let file = how.open(path)?;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+    let at = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // Not through `custom_flags` of the standard library, which takes `O_PATH`
+    // for a part of the access mode on musl and leaves it out.
+    let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: the path ends in a NUL.
+    let file = match unsafe { libc::open(at.as_ptr(), flags) } {
+        -1 => return Err(io::Error::last_os_error()),
+        // SAFETY: the descriptor is new and nobody else has it.
+        fd => unsafe { std::fs::File::from_raw_fd(fd) },
+    };
     if !file.metadata()?.file_type().is_socket() {
         return Err(io::Error::other("something took the socket file's place"));
     }
