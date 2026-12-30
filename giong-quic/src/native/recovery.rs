@@ -123,33 +123,40 @@ impl Rtt {
         self.var = sample / 2;
     }
 
-    /// Takes a sample of a packet that a probe timeout came after, and says
-    /// whether that was all to do with it: it is where there is no better one.
+    /// Takes a sample of a packet that a probe timeout came after. `None`: it
+    /// is a sample like any other, as there is an estimate without a timeout
+    /// in it. Else whether it said anything new.
+    ///
     /// The first ACK was probably lost, and this one came when the peer's own
     /// timeout sent it again: a second on a path of a millisecond. Taken as it
     /// is, the next timeout would be three seconds away and double from there.
     /// So the time that the peer says it held the ACK counts here, also of an
     /// Initial packet (which RFC 9002, 5.3 allows), and the next sample that
-    /// no timeout came in between of sets the estimate anew. A peer that says
-    /// too much draws a few probes early, no more: they back off.
+    /// no timeout came in between of sets the estimate anew.
+    ///
+    /// That sample has to come, though the estimate may be far too short: the
+    /// peer said too much, or the path is another one by now. Where every ACK
+    /// comes after a timeout, one that says nothing new may not end the backoff,
+    /// so that a timeout is longer than the path soon (Karn's algorithm).
     pub fn update_across_timeout(
         &mut self,
         now: Instant,
         sample: Duration,
         ack_delay: Duration,
-    ) -> bool {
+    ) -> Option<bool> {
         let first = self.first_sample.is_none();
         if !first && !self.unsure {
-            return false;
+            return None;
         }
         let sample = sample
             .saturating_sub(ack_delay)
             .max(GRANULARITY.min(sample));
-        if first || sample < self.smoothed {
+        let better = first || sample < self.smoothed;
+        if better {
             self.set(now, sample);
         }
         self.unsure = true;
-        true
+        Some(better)
     }
 
     /// After persistent congestion the shortest round trip is measured
@@ -1264,26 +1271,29 @@ mod tests {
     fn a_sample_across_a_timeout_holds_until_a_better_one() {
         let (mut r, t) = (Rtt::default(), Instant::now());
         // Sent again after a second, as the peer says.
-        assert!(r.update_across_timeout(t, 1020 * MS, 1000 * MS));
+        assert_eq!(r.update_across_timeout(t, 1020 * MS, 1000 * MS), Some(true));
         assert_eq!((r.smoothed, r.var, r.min), (20 * MS, 10 * MS, 20 * MS));
         // A longer one of that kind says nothing new, a shorter one does.
-        assert!(r.update_across_timeout(t, 3000 * MS, Duration::ZERO));
+        assert_eq!(
+            r.update_across_timeout(t, 3000 * MS, Duration::ZERO),
+            Some(false)
+        );
         assert_eq!(r.smoothed, 20 * MS);
-        assert!(r.update_across_timeout(t, 1015 * MS, 1000 * MS));
+        assert_eq!(r.update_across_timeout(t, 1015 * MS, 1000 * MS), Some(true));
         assert_eq!(r.smoothed, 15 * MS);
         r.update(t, 40 * MS, 25 * MS, 25 * MS, true);
         assert_eq!((r.smoothed, r.var, r.min), (40 * MS, 20 * MS, 40 * MS));
         // From then on it is a sample like others.
-        assert!(!r.update_across_timeout(t, 1000 * MS, 900 * MS));
+        assert_eq!(r.update_across_timeout(t, 1000 * MS, 900 * MS), None);
         assert_eq!(r.smoothed, 40 * MS);
 
         // A peer cannot say that the path takes no time.
         let mut r = Rtt::default();
-        assert!(r.update_across_timeout(t, 1000 * MS, Duration::MAX));
+        r.update_across_timeout(t, 1000 * MS, Duration::MAX);
         assert_eq!(r.smoothed, GRANULARITY);
         // One that does not say how long it held the ACK is believed.
         let mut r = Rtt::default();
-        assert!(r.update_across_timeout(t, 1000 * MS, Duration::ZERO));
+        r.update_across_timeout(t, 1000 * MS, Duration::ZERO);
         assert_eq!(r.smoothed, 1000 * MS);
     }
 

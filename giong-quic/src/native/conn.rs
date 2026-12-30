@@ -2972,6 +2972,9 @@ impl Connection {
                     _ => (0, 0),
                 };
                 let unused = |pn| pn >= filled && (limited || pn < held);
+                // How far the backoff goes back: to nothing, but for a sample
+                // that came after a timeout which may be too short.
+                let mut backoff = 0;
                 if let Some(sample) = acked.rtt_sample.filter(|_| newest_here) {
                     let exp = match (space, &self.peer_params) {
                         (SpaceId::Data, Some(p)) => p.ack_delay_exponent,
@@ -2982,7 +2985,25 @@ impl Connection {
                     );
                     let sent = now.checked_sub(sample);
                     let late = self.last_pto.is_some_and(|t| sent.is_some_and(|s| s <= t));
-                    if !(late && self.rtt.update_across_timeout(now, sample, delay)) {
+                    let across = late
+                        .then(|| self.rtt.update_across_timeout(now, sample, delay))
+                        .flatten();
+                    if let Some(better) = across {
+                        if !better {
+                            // The path takes no longer than that, so the next
+                            // timeout is not to be shorter. Reset by each such
+                            // ACK it would be too short every time, and move
+                            // the data to a new packet before the ACK of the
+                            // last one is there, without end.
+                            let mut base = self.rtt.pto_base();
+                            if space == SpaceId::Data {
+                                base += self.peer_max_ack_delay();
+                            }
+                            backoff = (0..self.pto_count)
+                                .find(|&n| recovery::pto(base, n) > sample)
+                                .unwrap_or(self.pto_count);
+                        }
+                    } else {
                         // The peer's ack delay counts in the application space
                         // only (RFC 9002, 5.3).
                         let delay = match space {
@@ -3022,10 +3043,18 @@ impl Connection {
                 // A client's PTO backoff survives an Initial ACK until it
                 // knows the server validated its address (RFC 9002, 6.2.1).
                 if !(self.side == Initiator::Client && space == SpaceId::Initial) {
-                    self.pto_count = 0;
+                    self.pto_count = backoff;
                 }
                 self.path_given_up = None;
                 self.detect_lost(now, space);
+                if backoff > 0
+                    && space == SpaceId::Data
+                    && self.spaces[2].oldest_eliciting().is_none()
+                    && !self.has_frames(space)
+                {
+                    // Nothing is left that a timeout is for.
+                    self.pto_count = 0;
+                }
             }
             Frame::Crypto { offset, data } => {
                 // CRYPTO data we had already: the peer sent it again, so it

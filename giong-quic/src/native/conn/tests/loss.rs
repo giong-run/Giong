@@ -1524,3 +1524,42 @@ fn an_ack_sent_again_does_not_measure_the_timeout() {
     assert!(base < 50 * MS, "{base:?}");
     assert!(known, "{:?}", p.client.rtt);
 }
+
+/// All that an endpoint knows is a round trip measured across a timeout, and
+/// the path takes ten times that. Every probe timeout is over before the ACK
+/// is there, and each moved the data to a new packet: with the backoff gone at
+/// every ACK that went on for ever, 250 times a second.
+#[test]
+fn a_round_trip_that_is_longer_than_the_first_one_is_found_out() {
+    let mut p = pair(Config::default());
+    p.server.remote = Some(at(CLIENT_AT));
+    p.client.remote = Some(at(SERVER_AT));
+    p.run(|_, _| {});
+    assert!(p.client.confirmed);
+    for c in [&mut p.client, &mut p.server] {
+        c.rtt = Rtt::default();
+        let taken = c.rtt.update_across_timeout(p.now, MS, Duration::ZERO);
+        assert_eq!(taken, Some(true));
+    }
+    p.sent = [0; 2];
+    let id = p.client.open(Dir::Bi).unwrap();
+    assert!(p.client.write(id, Bytes::from_static(b"ask")));
+    p.client.finish(id);
+    let done = p.run_delayed(
+        50 * MS,
+        Duration::from_secs(5),
+        |_| at(CLIENT_AT),
+        |_, _| false,
+        |c, s, _| {
+            if let Some(id) = s.accept_stream() {
+                assert!(s.write(id, Bytes::from_static(b"answer")));
+                s.finish(id);
+            }
+            c.read(id, |_| {});
+            c.rtt.min >= 100 * MS && c.spaces[2].oldest_eliciting().is_none()
+        },
+    );
+    assert!(done, "{:?} {:?}", p.client.rtt, p.sent);
+    assert!(p.sent[0] < 20 && p.sent[1] < 20, "{:?}", p.sent);
+    assert_eq!(p.client.pto_count, 0);
+}
