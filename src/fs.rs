@@ -1447,8 +1447,10 @@ pub struct Root {
 }
 
 /// How many times an open beneath a root is tried when `openat2` answers
-/// `EAGAIN`: it may when a rename elsewhere raced with the lookup.
-const ROOT_ATTEMPTS: u32 = 16;
+/// `EAGAIN`: it may for a path with `..` when any rename on the machine raced
+/// with the lookup. 16 times were not enough beside programs that rename all
+/// the time.
+const ROOT_ATTEMPTS: u32 = 128;
 
 impl Root {
     /// Opens the directory `dir` as a root.
