@@ -1547,7 +1547,8 @@ jobs:
     needs: plan
     if: needs.plan.outputs.heavy == 'true'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+    # ThreadSanitizer on epoll takes up to 57 (December 2026).
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -1598,7 +1599,7 @@ jobs:
           CHECK: ${{ matrix.check }}
         run: |
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
-          watch="scripts/ci-watch.py --job-minutes 60 --"
+          watch="scripts/ci-watch.py --job-minutes 75 --"
           case "$CHECK" in
               "tsan io_uring") ROUNDS=1 $watch scripts/check.sh tsan "all but flate" ;;
               "tsan epoll") GIONG_DRIVER=epoll ROUNDS=1 $watch scripts/check.sh tsan "all but flate" ;;

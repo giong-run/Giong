@@ -870,6 +870,8 @@ pub struct Connection {
     pub(crate) burst: u64,
     /// Probe timeouts in a row without an acknowledgement.
     pto_count: u32,
+    /// When the last packet before the latest PTO was sent.
+    last_pto: Option<Instant>,
     /// Ack-eliciting probe packets owed per space after a PTO.
     probes: [u8; 3],
     /// Handshake probes left that go before the PTO: with our CRYPTO data
@@ -1202,6 +1204,7 @@ impl Connection {
             in_flight: 0,
             burst: 0,
             pto_count: 0,
+            last_pto: None,
             probes: [0; 3],
             speedups: HANDSHAKE_SPEEDUPS,
             last_sent: now,
@@ -2969,20 +2972,47 @@ impl Connection {
                     _ => (0, 0),
                 };
                 let unused = |pn| pn >= filled && (limited || pn < held);
+                // How far the backoff goes back: to nothing, but for a sample
+                // that came after a timeout which may be too short.
+                let mut backoff = 0;
                 if let Some(sample) = acked.rtt_sample.filter(|_| newest_here) {
-                    // The peer's ack delay counts in the application space
-                    // only (RFC 9002, 5.3).
-                    let delay = if space == SpaceId::Data {
-                        let exp = self
-                            .peer_params
-                            .as_ref()
-                            .map_or(3, |p| p.ack_delay_exponent);
-                        Duration::from_micros(ack.delay.checked_shl(exp as u32).unwrap_or(u64::MAX))
-                    } else {
-                        Duration::ZERO
+                    let exp = match (space, &self.peer_params) {
+                        (SpaceId::Data, Some(p)) => p.ack_delay_exponent,
+                        _ => 3,
                     };
-                    let max = self.peer_max_ack_delay();
-                    self.rtt.update(now, sample, delay, max, self.confirmed);
+                    let delay = Duration::from_micros(
+                        ack.delay.checked_shl(exp as u32).unwrap_or(u64::MAX),
+                    );
+                    let sent = now.checked_sub(sample);
+                    let late = self.last_pto.is_some_and(|t| sent.is_some_and(|s| s <= t));
+                    let across = late
+                        .then(|| self.rtt.update_across_timeout(now, sample, delay))
+                        .flatten();
+                    if let Some(better) = across {
+                        if !better {
+                            // The path takes no longer than that, so the next
+                            // timeout is not to be shorter. Reset by each such
+                            // ACK it would be too short every time, and move
+                            // the data to a new packet before the ACK of the
+                            // last one is there, without end.
+                            let mut base = self.rtt.pto_base();
+                            if space == SpaceId::Data {
+                                base += self.peer_max_ack_delay();
+                            }
+                            backoff = (0..self.pto_count)
+                                .find(|&n| recovery::pto(base, n) > sample)
+                                .unwrap_or(self.pto_count);
+                        }
+                    } else {
+                        // The peer's ack delay counts in the application space
+                        // only (RFC 9002, 5.3).
+                        let delay = match space {
+                            SpaceId::Data => delay,
+                            _ => Duration::ZERO,
+                        };
+                        let max = self.peer_max_ack_delay();
+                        self.rtt.update(now, sample, delay, max, self.confirmed);
+                    }
                     if space == SpaceId::Data && !unused(ack.largest) {
                         let next = self.spaces[sidx(space)].next_pn();
                         self.cc.on_sample(sample, ack.largest, next);
@@ -3013,10 +3043,18 @@ impl Connection {
                 // A client's PTO backoff survives an Initial ACK until it
                 // knows the server validated its address (RFC 9002, 6.2.1).
                 if !(self.side == Initiator::Client && space == SpaceId::Initial) {
-                    self.pto_count = 0;
+                    self.pto_count = backoff;
                 }
                 self.path_given_up = None;
                 self.detect_lost(now, space);
+                if backoff > 0
+                    && space == SpaceId::Data
+                    && self.spaces[2].oldest_eliciting().is_none()
+                    && !self.has_frames(space)
+                {
+                    // Nothing is left that a timeout is for.
+                    self.pto_count = 0;
+                }
             }
             Frame::Crypto { offset, data } => {
                 // CRYPTO data we had already: the peer sent it again, so it
@@ -3659,6 +3697,7 @@ impl Connection {
     /// comes first in it, so there the oldest goes again in any case.
     fn on_pto(&mut self, space: SpaceId) {
         self.pto_count += 1;
+        self.last_pto = Some(self.last_sent);
         tell!(
             trace,
             self,
@@ -3679,6 +3718,10 @@ impl Connection {
             // missing in front of it one probe is acknowledged at once, and
             // does not wait for a second packet (RFC 9000, 13.2.1).
             self.spaces[2].skip_number();
+            // The ACK of what the peer sent may be lost as well, and nothing
+            // else sends it again: the peer would hear these probes, and back
+            // its own PTO off all the while.
+            self.spaces[2].ack_again();
             if self.frames_to_send() {
                 // Most often the ACK was lost, and what is in flight would
                 // arrive twice. If not, the ACK of a probe says what is lost.
@@ -5664,11 +5707,7 @@ impl Connection {
                 &many[..]
             }
         };
-        let delay = if space == SpaceId::Data {
-            (delay.as_micros() as u64) >> ACK_DELAY_EXPONENT
-        } else {
-            0
-        };
+        let delay = (delay.as_micros() as u64) >> ACK_DELAY_EXPONENT;
         let Some((n, _)) = frame::write_ack(out, ranges, delay, sp.ecn_counts()) else {
             return 0;
         };

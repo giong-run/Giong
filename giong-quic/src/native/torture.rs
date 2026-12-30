@@ -1746,6 +1746,8 @@ struct Sim {
     /// Those whose client got a Version Negotiation without the version
     /// spoken: every server lists it, so the network made that one.
     misled: HashSet<u32>,
+    /// Connections whose server gave their place to another client.
+    gave_way: HashSet<u32>,
     next_k: u32,
     next_datagram: u64,
     healed: Option<Duration>,
@@ -1881,6 +1883,7 @@ impl Sim {
             done: HashSet::new(),
             stuck: HashSet::new(),
             misled: HashSet::new(),
+            gave_way: HashSet::new(),
             next_k: 0,
             next_datagram: 0,
             healed: None,
@@ -2360,6 +2363,12 @@ impl Sim {
             // The other side is gone, one way or another. (Refused when the
             // client was through with its handshake.)
             Cause::Reset if !clean || self.sides[1].limits.max_unaccepted < 100 => true,
+            // A server that gave the place away and may send no more to an
+            // address it has not validated cannot say so. If its stateless
+            // resets were used up as well when the client's 1-RTT packets
+            // came, the client hears nothing: until its handshake is confirmed
+            // it probes with Handshake packets only, which draw none.
+            Cause::Idle if client && idle && self.gave_way.contains(&k) => true,
             // Nothing was left to do. (The one to say so last may be told
             // by a stateless reset.)
             Cause::Idle | Cause::Reset if clean => idle && self.done.contains(&k),
@@ -2426,6 +2435,11 @@ impl Sim {
             }
             _ => false,
         };
+        if !client && matches!(why, Cause::Fault(code::CONNECTION_REFUSED, _)) {
+            self.gave_way.insert(k);
+            // Nobody answers its client any more.
+            self.quiet.remove(&k);
+        }
         let when = if self.healed.is_some() { "good" } else { "bad" };
         let what = match &why {
             Cause::Local(_) => "Local".to_string(),

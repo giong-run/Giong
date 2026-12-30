@@ -1388,3 +1388,222 @@ fn an_mtu_probe_waits_its_turn() {
         assert!(c.spaces[2].ack_wanted(p.now));
     }
 }
+
+/// Four requests at once on a path that loses one datagram in five each way:
+/// how long it takes, and whether the connection lives. All of them are small,
+/// as it is the handshake that went wrong.
+fn over_a_path_that_loses(seed: u64) -> (Duration, bool) {
+    // What a request and its answer have, in bytes.
+    const SIZES: [(usize, usize); 4] = [(50, 100), (51, 100), (50, 1300), (5050, 5100)];
+    let mut p = pair(Config::default());
+    p.server.remote = Some(at(CLIENT_AT));
+    p.client.remote = Some(at(SERVER_AT));
+    let start = p.now;
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut open: Option<Vec<StreamId>> = None;
+    let mut heard: Vec<(StreamId, usize)> = Vec::new();
+    let done = p.run_delayed(
+        Duration::from_micros(50),
+        Duration::from_secs(120),
+        |_| at(CLIENT_AT),
+        |_, _| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % 100 < 20
+        },
+        |c, s, _| {
+            if open.is_none() && c.state == State::Established {
+                let ask = |(asks, _): &(usize, usize)| {
+                    let id = c.open(Dir::Bi).unwrap();
+                    assert!(c.write(id, Bytes::from(vec![1; *asks])));
+                    c.finish(id);
+                    id
+                };
+                open = Some(SIZES.iter().map(ask).collect());
+            }
+            while let Some(id) = s.accept_stream() {
+                heard.push((id, 0));
+            }
+            heard.retain_mut(|(id, n)| {
+                s.read(*id, |b| *n += b.len());
+                let (asks, gets) = SIZES[(id.0 / 4) as usize];
+                if *n == asks {
+                    assert!(s.write(*id, Bytes::from(vec![2; gets])));
+                    s.finish(*id);
+                }
+                *n < asks
+            });
+            if let Some(open) = &mut open {
+                open.retain(|&id| c.read(id, |_| {}).is_some());
+            }
+            open.as_ref().is_some_and(|o| o.is_empty()) || c.state == State::Closed
+        },
+    );
+    (p.now - start, done && p.client.state != State::Closed)
+}
+
+/// Where the first ACK was lost its copy came a second later, and that was the
+/// round trip from then on: the PTO was three seconds, and doubled. With the
+/// ACKs that went out once only it could reach the idle timeout, and the
+/// connection was gone. One in a hundred took over ten seconds.
+#[test]
+fn a_path_that_loses_one_in_five_does_not_stop_a_connection() {
+    // One thread, so ThreadSanitizer has nothing to find in more of them.
+    let seeds = if cfg!(giong_tsan) { 40 } else { 400 };
+    let mut all: Vec<_> = (1..=seeds).map(over_a_path_that_loses).collect();
+    assert!(all.iter().all(|(_, lives)| *lives));
+    all.sort();
+    let slow = all[all.len() * 98 / 100].0;
+    assert!(slow < Duration::from_secs(5), "2 in 100 took {slow:?}");
+}
+
+/// What a probe timeout sends has the ACK in it that may be lost.
+#[test]
+fn a_probe_acknowledges_again_what_came() {
+    let mut p = pair(Config::default());
+    p.run(|_, _| {});
+    let id = p.client.open(Dir::Bi).unwrap();
+    p.client.write(id, Bytes::from_static(b"ask"));
+    p.run(|_, _| {});
+    p.server.accept_stream().unwrap();
+    // The answer is lost, and so is the ACK that went with it or before.
+    p.server.write(id, Bytes::from_static(b"answer"));
+    assert!(!drain(&mut p.server, p.now).is_empty());
+    assert!(!p.server.spaces[2].ack_due(p.now));
+    let (due, _, loss) = p.server.loss_timer().unwrap();
+    assert!(!loss);
+    p.server.on_timeout(due);
+    assert!(p.server.spaces[2].ack_due(due));
+}
+
+/// The first ACK is lost, and the server's timeout sends it again before a
+/// probe of the client's arrives. It answers what was sent a second ago, and
+/// says how long it was held: that leaves the round trip of the path.
+#[test]
+fn an_ack_sent_again_does_not_measure_the_timeout() {
+    let mut p = pair(Config::default());
+    p.server.remote = Some(at(CLIENT_AT));
+    p.client.remote = Some(at(SERVER_AT));
+    let start = p.now;
+    // Until its first timeout the client hears nothing, and from then on the
+    // server: until the client has its first sample.
+    let deaf = Cell::new(Some(1));
+    let (mut first, mut asked) = (None, false);
+    let known = p.run_delayed(
+        MS,
+        Duration::from_secs(10),
+        |now| {
+            if deaf.get() == Some(1) && now - start > 500 * MS {
+                deaf.set(Some(0));
+            }
+            at(CLIENT_AT)
+        },
+        |dir, _| deaf.get() == Some(dir),
+        |c, _, now| {
+            if now - start > 500 * MS && deaf.get() == Some(1) {
+                deaf.set(Some(0));
+            }
+            if first.is_none() && c.rtt.first_sample.is_some() {
+                first = Some((now - start, c.rtt.pto_base()));
+                deaf.set(None);
+            }
+            if c.confirmed && !asked {
+                asked = true;
+                let id = c.open(Dir::Bi).unwrap();
+                assert!(c.write(id, Bytes::from_static(b"ask")));
+            }
+            // The first sample without a timeout counts as if there had been
+            // none: the shortest round trip is that of the path, and longer
+            // than the one before.
+            c.rtt.min == 2 * MS
+        },
+    );
+    let (after, base) = first.expect("a sample");
+    assert!(after > 900 * MS, "nothing was lost");
+    assert!(base < 50 * MS, "{base:?}");
+    assert!(known, "{:?}", p.client.rtt);
+}
+
+/// All that an endpoint knows is a round trip measured across a timeout, and
+/// the path takes ten times that. Every probe timeout is over before the ACK
+/// is there, and each moved the data to a new packet: with the backoff gone at
+/// every ACK that went on for ever, 250 times a second.
+#[test]
+fn a_round_trip_that_is_longer_than_the_first_one_is_found_out() {
+    let mut p = pair(Config::default());
+    p.server.remote = Some(at(CLIENT_AT));
+    p.client.remote = Some(at(SERVER_AT));
+    p.run(|_, _| {});
+    assert!(p.client.confirmed);
+    for c in [&mut p.client, &mut p.server] {
+        c.rtt = Rtt::default();
+        let taken = c.rtt.update_across_timeout(p.now, MS, Duration::ZERO);
+        assert_eq!(taken, Some(true));
+    }
+    p.sent = [0; 2];
+    let id = p.client.open(Dir::Bi).unwrap();
+    assert!(p.client.write(id, Bytes::from_static(b"ask")));
+    p.client.finish(id);
+    let done = p.run_delayed(
+        50 * MS,
+        Duration::from_secs(5),
+        |_| at(CLIENT_AT),
+        |_, _| false,
+        |c, s, _| {
+            if let Some(id) = s.accept_stream() {
+                assert!(s.write(id, Bytes::from_static(b"answer")));
+                s.finish(id);
+            }
+            c.read(id, |_| {});
+            c.rtt.min >= 100 * MS && c.spaces[2].oldest_eliciting().is_none()
+        },
+    );
+    assert!(done, "{:?} {:?}", p.client.rtt, p.sent);
+    assert!(p.sent[0] < 20 && p.sent[1] < 20, "{:?}", p.sent);
+    assert_eq!(p.client.pto_count, 0);
+}
+
+/// As much of the backoff stays as makes the next timeout longer than the
+/// sample was, the peer's max_ack_delay being in both, and no more: a client
+/// keeps counting over the ACKs of its Initials, whatever they measured.
+#[test]
+fn an_ack_that_says_nothing_new_leaves_what_the_path_needs_of_the_backoff() {
+    let mut p = pair(Config::default());
+    p.run(|_, _| {});
+    let sends = |c: &mut Connection, now| {
+        let mut buf = vec![0; 1500];
+        let len = c.poll_transmit(now, &mut buf).expect("a datagram");
+        buf.truncate(len);
+        buf
+    };
+    let c = &mut p.client;
+    c.rtt = Rtt::default();
+    assert_eq!(
+        c.rtt.update_across_timeout(p.now, MS, Duration::ZERO),
+        Some(true)
+    );
+    let base = c.rtt.pto_base() + c.peer_max_ack_delay();
+    assert_eq!((c.rtt.pto_base(), base), (3 * MS, 28 * MS));
+    let id = c.open(Dir::Bi).unwrap();
+    // Two packets are acknowledged at once.
+    let mut arrive = Vec::new();
+    for _ in 0..2 {
+        assert!(c.write(id, Bytes::from_static(b"arrives")));
+        arrive.push(sends(c, p.now));
+    }
+    // Something is still on its way when the ACK comes.
+    assert!(c.write(id, Bytes::from_static(b"does not")));
+    sends(c, p.now);
+    c.last_pto = Some(p.now);
+    c.pto_count = 5;
+    p.now += 40 * MS;
+    for mut d in arrive {
+        p.server.handle(p.now, &mut d);
+    }
+    let mut ack = sends(&mut p.server, p.now);
+    p.client.handle(p.now, &mut ack);
+    assert_eq!(p.client.rtt.smoothed, MS);
+    // 28 ms is too short, 56 ms is not.
+    assert_eq!(p.client.pto_count, 1);
+}

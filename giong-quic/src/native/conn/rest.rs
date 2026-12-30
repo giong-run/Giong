@@ -525,6 +525,8 @@ impl Connection {
             // Counted anew: the peer has everything.
             burst: _,
             pto_count: _,
+            // No ACK of what was sent before it can come.
+            last_pto: _,
             probes: _,
             buffered: _,
             // Of the datagram being handled or built, set by each.
@@ -885,7 +887,7 @@ impl Connection {
                 early_short: early_short.len(),
             }
             passing {
-                burst config next_keys raw_keys retx_spare streams
+                burst config last_pto next_keys raw_keys retx_spare streams
                 rx_dcid rx_from rx_len rx_non_probing rx_refused rx_zero_rtt rx_ecn
                 path_only ack_only probe_only tx_ecn tx_eliciting
                 reserved_out no_packets_in
