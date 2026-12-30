@@ -1,19 +1,22 @@
 //! The parent and the program of a process on Windows, from a Toolhelp32
-//! snapshot, the identity and link count of a file, and a console that shows
-//! colours.
+//! snapshot, the identity and link count of a file, a directory that the
+//! search index leaves out, and a console that shows colours.
 //!
 //! `giong dev status` and `stop` trust a service pid from `.giong/dev.json`
 //! only when the verified runner is its parent; Windows offers no command
 //! that tells a parent quickly, so this asks the system directly (#385), and
 //! for the program too, which would take a start of `tasklist` (#1220).
 //! The build store (src/store.rs) needs to know which files are hard links
-//! of one another, which std tells only on Unix. `giong dev` (src/term.rs)
+//! of one another, which std tells only on Unix. A target directory that giong
+//! makes in cargo's place (src/build.rs) is left out of the search index, as
+//! cargo's own are; std sets no attribute but "read-only". `giong dev` (src/term.rs)
 //! writes escape sequences, which a console shows only when asked to.
 //!
 //! `[lints.rust]` in Cargo.toml lists the modules that may use `unsafe`.
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
+use std::path::Path;
 
 const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
 const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
@@ -50,10 +53,29 @@ extern "system" {
     fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry) -> i32;
     fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry) -> i32;
     fn CloseHandle(handle: *mut c_void) -> i32;
+    fn GetFileAttributesW(path: *const u16) -> u32;
+    fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32;
     fn GetFileInformationByHandle(file: *mut c_void, info: *mut FileInformation) -> i32;
     fn GetConsoleMode(console: *mut c_void, mode: *mut u32) -> i32;
     fn SetConsoleMode(console: *mut c_void, mode: u32) -> i32;
     fn GetConsoleScreenBufferInfo(console: *mut c_void, info: *mut ScreenBuffer) -> i32;
+}
+
+/// Has the search index leave out what is made in `dir` from now on. It is
+/// for speed alone, so nothing is said where the file system refuses it.
+pub fn leave_out_of_index(dir: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+    const FILE_ATTRIBUTE_NOT_CONTENT_INDEXED: u32 = 0x2000;
+    let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: `path` ends with a zero and lives through both calls, which
+    // only read it.
+    unsafe {
+        let now = GetFileAttributesW(path.as_ptr());
+        if now != INVALID_FILE_ATTRIBUTES {
+            SetFileAttributesW(path.as_ptr(), now | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED);
+        }
+    }
 }
 
 /// CONSOLE_SCREEN_BUFFER_INFO, laid out as in wincon.h.

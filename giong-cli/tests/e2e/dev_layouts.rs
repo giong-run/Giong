@@ -258,6 +258,12 @@ fn a_patched_package_is_watched() {
         at: "app",
     };
     dev.start();
+    if cfg!(windows) {
+        // Not cargo, which renames one: Windows refuses that while a virus
+        // scanner has a file in it open.
+        let tag = std::fs::read_to_string(dir.join("app/target/CACHEDIR.TAG")).unwrap();
+        assert!(tag.contains("created by giong"), "{tag}");
+    }
     dev.answers(port, "one");
     dir.write("fork/src/lib.rs", &word("two"));
     dev.wait(0);
