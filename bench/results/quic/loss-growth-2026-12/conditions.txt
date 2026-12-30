@@ -19,9 +19,9 @@ What it says, for 1 MB and more:
   loss      giong over quinn-proto    what the patch does to giong's time
   0%        0 to 2% longer            nothing
   1%        1 to 11% shorter          1 to 10% longer
-  5%        4% shorter to 1% longer   5% shorter to 4% longer
-  10%       1 to 20% longer           2 to 29% shorter
-  20%       17 to 112% longer         13 to 56% shorter
+  5%        4% shorter to 1% longer   5% shorter to 3% longer
+  10%       1 to 19% longer           3 to 28% shorter
+  20%       17 to 111% longer         13 to 55% shorter
 
 The gap is widest with a round trip of 1 ms and shrinks as the path gets
 longer. Nobody sends more bytes for the same payload ("sent" is the same); the
