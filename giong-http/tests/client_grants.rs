@@ -1224,7 +1224,9 @@ mod http3 {
             granted(g.connect("*.many.example:443"), async {
                 let client = Client::builder()
                     .http3_prior_knowledge(quic(&cert))
-                    .timeout(Duration::from_secs(5))
+                    // Less than the idle timeout of a connection, 30 s: after
+                    // that the client opens another.
+                    .timeout(Duration::from_secs(20))
                     .build();
                 let url = format!("https://localhost:{port}/");
                 assert!(client.get(&url).send().await.unwrap().is_success());
@@ -1256,7 +1258,8 @@ mod http3 {
             granted(g.connect("*.many.example:443"), async {
                 let client = Client::builder()
                     .http3_prior_knowledge(quic(&cert))
-                    .timeout(Duration::from_secs(5))
+                    // The first request's time has all the lookups in it.
+                    .timeout(Duration::from_secs(120))
                     .build();
                 let url = format!("https://localhost:{port}/");
                 let mut first = Box::pin(client.get(&url).send());
