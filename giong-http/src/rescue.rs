@@ -1427,7 +1427,9 @@ mod tests {
             stream.write_all(b"x".to_vec()).await.0.unwrap();
             std::io::Read::read_exact(&mut client, &mut [0]).unwrap();
             let count = stream.acknowledged();
-            assert!(count.is_some());
+            // gVisor has no such count.
+            let gvisor = std::env::var_os("GIONG_TEST_GVISOR").is_some();
+            assert_eq!(count.is_some(), !gvisor);
             let Some(joined) = join(addr, Duration::from_millis(1), Box::new(|_| {})) else {
                 assert!(!giong::net::readable_when_shared());
                 return;

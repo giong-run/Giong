@@ -5666,6 +5666,10 @@ mod tests {
             // Before the first byte is acknowledged the count says nothing.
             stream.write_all(b"x".to_vec()).await.0.unwrap();
             assert_eq!(client.recv().await.unwrap()[..], b"x"[..]);
+            if std::env::var_os("GIONG_TEST_GVISOR").is_some() {
+                // It never says anything there.
+                return assert_eq!(stream.acknowledged(), None);
+            }
 
             let server = Server::new().write_timeout(TIMEOUT);
             let conn = Conn::new(stream, shared_config(&server.cfg), None);

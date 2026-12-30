@@ -119,7 +119,8 @@ impl Stall {
 /// Only that it moves means something. Over Multipath TCP (a listener made
 /// with `IPPROTO_MPTCP` and handed over) it is the sum of two counts: that of
 /// the first path, which stands still once the peer goes on over another, and
-/// that of the whole connection.
+/// that of the whole connection. `None` where the system does not say the
+/// second (Linux before 5.16).
 #[cfg(target_os = "linux")]
 pub(crate) fn taken(fd: i32) -> Option<u32> {
     // The kernel's `struct tcp_info` up to `tcpi_bytes_acked` (Linux 4.1 and
@@ -129,8 +130,13 @@ pub(crate) fn taken(fd: i32) -> Option<u32> {
     if first_path == 0 {
         return None;
     }
-    // Any other TCP socket has no such option.
-    let connection = count_of::<32>(fd, SOL_MPTCP, MPTCP_INFO).unwrap_or(0);
+    let protocol = option_of::<4>(fd, libc::SOL_SOCKET, libc::SO_PROTOCOL)?;
+    let connection = if i32::from_ne_bytes(protocol) == libc::IPPROTO_MPTCP {
+        // Without it no count: that of the first path alone may stand still.
+        count_of::<32>(fd, SOL_MPTCP, MPTCP_INFO)?
+    } else {
+        0
+    };
     Some(first_path.wrapping_add(connection) as u32)
 }
 
@@ -140,20 +146,24 @@ const SOL_MPTCP: i32 = 284;
 #[cfg(target_os = "linux")]
 const MPTCP_INFO: i32 = 1;
 
-/// The u64 that ends the first `LEN` bytes of a socket option of `fd`. `None`
-/// if `fd` has no such option, or a shorter one.
+/// The u64 that ends the first `LEN` bytes of a socket option of `fd`.
 #[cfg(target_os = "linux")]
 fn count_of<const LEN: usize>(fd: i32, level: i32, option: i32) -> Option<u64> {
+    let info = option_of::<LEN>(fd, level, option)?;
+    info.last_chunk().map(|count| u64::from_ne_bytes(*count))
+}
+
+/// The first `LEN` bytes of a socket option of `fd`. `None` if `fd` has no
+/// such option, or a shorter one.
+#[cfg(target_os = "linux")]
+fn option_of<const LEN: usize>(fd: i32, level: i32, option: i32) -> Option<[u8; LEN]> {
     let mut info = [0u8; LEN];
     let mut len = LEN as libc::socklen_t;
     // SAFETY: the kernel writes at most `len` bytes to `info`, which has
     // that many. A descriptor without such an option only fails the call.
     let failed =
         unsafe { libc::getsockopt(fd, level, option, info.as_mut_ptr().cast(), &mut len) } != 0;
-    if failed || (len as usize) < LEN {
-        return None;
-    }
-    info.last_chunk().map(|count| u64::from_ne_bytes(*count))
+    (!failed && len as usize >= LEN).then_some(info)
 }
 
 #[cfg(test)]
@@ -239,6 +249,9 @@ mod tests {
         // Nothing was sent from this side, so its count is 0. That says
         // nothing: gVisor's is 0 whatever the peer took.
         assert_eq!(taken(theirs.as_raw_fd()), None);
+        if std::env::var_os("GIONG_TEST_GVISOR").is_some() {
+            return assert_eq!(taken(ours.as_raw_fd()), None);
+        }
         let before = taken(ours.as_raw_fd()).unwrap();
         ours.write_all(&[7; 3000]).unwrap();
         // Acknowledged as soon as the other side's kernel has them.
@@ -294,7 +307,14 @@ mod tests {
         assert_eq!(connected, 0, "{}", std::io::Error::last_os_error());
         let ours = TcpStream::from(ours);
         let _theirs = listener.accept().unwrap();
-        let connection = || count_of::<32>(ours.as_raw_fd(), SOL_MPTCP, MPTCP_INFO).unwrap();
+        let count = || count_of::<32>(ours.as_raw_fd(), SOL_MPTCP, MPTCP_INFO);
+        if count().is_none() {
+            // Linux before 5.16, which counts the first path alone.
+            assert!(count_of::<128>(ours.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_INFO).is_some());
+            assert_eq!(taken(ours.as_raw_fd()), None);
+            return eprintln!("skipped: no count of a whole connection");
+        }
+        let connection = || count().unwrap();
         let before = (connection(), taken(ours.as_raw_fd()).unwrap());
         (&ours).write_all(&[7; 3000]).unwrap();
         // Both counts move by what the peer acknowledged.
