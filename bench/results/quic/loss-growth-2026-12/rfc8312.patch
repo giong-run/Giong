@@ -1,0 +1,19 @@
+diff --git a/giong-quic/src/native/recovery.rs b/giong-quic/src/native/recovery.rs
+index 49951d15..281f6143 100644
+--- a/giong-quic/src/native/recovery.rs
++++ b/giong-quic/src/native/recovery.rs
+@@ -554,6 +554,14 @@ impl Cubic {
+             1.0
+         };
+         self.w_est += alpha * (bytes as f64) / (cwnd / seg).floor();
++        // Experiment: quinn-proto's estimate (RFC 8312, 4.2), which goes by
++        // the time since the cut, and its bound of one datagram an ACK.
++        let since = self.recovery_start.unwrap_or(epoch);
++        let rounds =
++            now.saturating_duration_since(since).as_secs_f64() / rtt.smoothed.as_secs_f64();
++        let friendly = self.w_max * CUBIC_BETA
++            + 3.0 * (1.0 - CUBIC_BETA) / (1.0 + CUBIC_BETA) * rounds * seg;
++        self.w_est = friendly.min(cwnd + seg);
+         // Where the curve will be one RTT from now, kept between the
+         // current window and 1.5 times it (RFC 9438, 4.2).
+         let t = now.saturating_duration_since(epoch) + rtt.smoothed;

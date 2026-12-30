@@ -1,0 +1,32 @@
+How the congestion window grows where a path loses many packets: three ways
+compared, for #1376.
+
+  giong          giong's own engine with the fix of #1376: CUBIC of RFC 9438,
+                 whose Reno-friendly window grows by what is acknowledged
+  giong-rfc8312  the same with rfc8312.patch: that window grows by the time
+                 since the last cut over the round trip, as in quinn-proto
+  quinn-proto    0.11.19
+
+bench/quic's `path`: both sides of a connection in one thread, on virtual
+time. 100 Mbit/s, a queue of 50 ms, each datagram lost with the same chance
+in both directions, no reordering, one stream. 100 seeds for each row; a seed
+is not the same pattern of loss for two engines, which send other datagrams.
+The time begins with the first byte written, after the handshake. How to make
+it: run.py. Raw data: runs.csv.
+
+What it says, for 1 MB and more:
+
+  loss      giong over quinn-proto    what the patch does to giong's time
+  0%        0 to 2% longer            nothing
+  1%        1 to 11% shorter          1 to 10% longer
+  5%        4% shorter to 1% longer   5% shorter to 4% longer
+  10%       1 to 20% longer           2 to 29% shorter
+  20%       17 to 112% longer         13 to 56% shorter
+
+The gap is widest with a round trip of 1 ms and shrinks as the path gets
+longer. Nobody sends more bytes for the same payload ("sent" is the same); the
+patch sends them sooner. The patch is not better everywhere: at 1% loss giong
+is ahead of quinn-proto on all three paths, and the patch gives that up.
+
+quinn-proto lost the connection ("timed out") with seed 21 at 1 ms and 20%;
+giong's engine lost none.
