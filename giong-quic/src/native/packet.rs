@@ -593,7 +593,7 @@ mod tests {
     use super::*;
 
     fn initial_keys(version: Version, side: Side) -> Keys {
-        let suite = rustls::crypto::ring::default_provider()
+        let suite = crate::config::ring_provider()
             .cipher_suites
             .iter()
             .find_map(|s| match s {

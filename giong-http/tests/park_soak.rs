@@ -307,6 +307,7 @@ fn settle(handle: &giong::Handle, tasks: usize, fds: usize) {
 
 #[test]
 #[ignore = "runs for GIONG_SOAK_SECS (default 60); run with --ignored"]
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn parked_connections_soak() {
     let secs: u64 = std::env::var("GIONG_SOAK_SECS")
         .ok()

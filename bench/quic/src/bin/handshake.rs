@@ -643,6 +643,7 @@ impl rustls::client::ClientSessionStore for Forgets {
     }
 }
 
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn tls_configs(pq: bool, kind: &str) -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
     let early = kind == "early";
     let ring = rustls::crypto::ring::default_provider();
@@ -727,7 +728,8 @@ fn main() {
         let other = if client { server_at } else { client_at };
         match who {
             "native" => {
-                let mut c = NConfig::new(Config::default(), (!client).then(|| st.clone()), 0);
+                let mut c =
+                    NConfig::new(Config::default(), (!client).then(|| st.clone().into()), 0);
                 if kind == "half" {
                     c.retry_above = usize::MAX;
                     c.max_unaccepted = usize::MAX;

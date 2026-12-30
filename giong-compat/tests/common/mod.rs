@@ -42,6 +42,7 @@ pub fn pki() -> Pki {
     }
 }
 
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

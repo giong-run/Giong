@@ -823,7 +823,7 @@ fn configs_of(names: usize) -> (crate::ServerConfig, [Arc<rustls::ClientConfig>;
     let server = server.unwrap().alpn(&[b"giong"]).early_data(true);
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert.der().clone()).unwrap();
-    let plain = Arc::new(rustls::crypto::ring::default_provider());
+    let plain = Arc::new(crate::config::ring_provider());
     let clients = [crate::native::tls::tests::post_quantum_provider(), plain].map(|provider| {
         let mut tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])

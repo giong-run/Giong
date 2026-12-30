@@ -239,7 +239,7 @@ fn public_key(cert: &CertificateDer<'_>) -> Vec<u8> {
 /// *ring* with this crate's post-quantum algorithms, whatever the
 /// features: the default provider of giong-tls without `post-quantum`.
 fn ring_with_ours() -> CryptoProvider {
-    crate::pq::post_quantum(rustls::crypto::ring::default_provider())
+    crate::pq::post_quantum(crate::ring_provider())
 }
 
 fn roots() -> Arc<RootCertStore> {
@@ -271,7 +271,7 @@ fn check_server_chain(provider: CryptoProvider, leaf: &CertificateDer<'_>) -> Re
 #[test]
 fn a_chain_of_the_three_sets_verifies() {
     check_server_chain(ring_with_ours(), &cert("server.pem")).unwrap();
-    let ring = rustls::crypto::ring::default_provider();
+    let ring = crate::ring_provider();
     assert!(check_server_chain(ring, &cert("server.pem")).is_err());
 }
 
@@ -424,7 +424,7 @@ fn openssl_keys_sign_for_their_certificates() {
         // Hedged: the next signature of the same message is another one.
         assert_ne!(signer.sign(b"a TLS 1.3 CertificateVerify").unwrap(), first);
         // *ring* alone cannot load the key.
-        assert!(rustls::crypto::ring::default_provider()
+        assert!(crate::ring_provider()
             .key_provider
             .load_private_key(key(key_file))
             .is_err());
@@ -509,7 +509,7 @@ fn the_schemes_are_offered_last() {
             SignatureScheme::ML_DSA_87
         ]
     );
-    let ring = rustls::crypto::ring::default_provider()
+    let ring = crate::ring_provider()
         .signature_verification_algorithms
         .supported_schemes();
     assert_eq!(schemes[..n - 3], ring[..]);

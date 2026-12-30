@@ -34,7 +34,11 @@ pub(crate) const PANICKED: &str = "code of the TLS configuration panicked";
 /// A server's TLS configuration whose sessions refuse a version 1
 /// ClientHello that has its transport parameters only under the codepoint
 /// of the drafts.
-pub(crate) struct ServerCrypto<C>(pub(crate) Arc<C>);
+pub(crate) struct ServerCrypto<C> {
+    pub(crate) all: Arc<C>,
+    /// See [`crate::config::ServerTls`].
+    pub(crate) fast_curves: Option<Arc<C>>,
+}
 
 impl<C: crypto::ServerConfig + 'static> crypto::ServerConfig for ServerCrypto<C> {
     fn initial_keys(
@@ -42,11 +46,11 @@ impl<C: crypto::ServerConfig + 'static> crypto::ServerConfig for ServerCrypto<C>
         version: u32,
         dst_cid: &ConnectionId,
     ) -> Result<Keys, UnsupportedVersion> {
-        self.0.initial_keys(version, dst_cid)
+        self.all.initial_keys(version, dst_cid)
     }
 
     fn retry_tag(&self, version: u32, orig_dst_cid: &ConnectionId, packet: &[u8]) -> [u8; 16] {
-        self.0.retry_tag(version, orig_dst_cid, packet)
+        self.all.retry_tag(version, orig_dst_cid, packet)
     }
 
     fn start_session(
@@ -54,29 +58,34 @@ impl<C: crypto::ServerConfig + 'static> crypto::ServerConfig for ServerCrypto<C>
         version: u32,
         params: &TransportParameters,
     ) -> Box<dyn Session> {
-        // rustls asks the application here already, whether a client is to
-        // show a certificate.
-        let config = self.0.clone();
-        let made = quietly(|| config.clone().start_session(version, params));
-        let checking = version == VERSION_1 && made.is_some();
-        let inner = made.unwrap_or_else(|| {
-            Box::new(Unmade {
+        let params = *params;
+        let config = self.all.clone();
+        let start = move |hello: &[u8]| {
+            let config = match &self.fast_curves {
+                Some(other) if crate::pq::wants_fast_curve(hello) => other,
+                _ => &self.all,
+            };
+            // rustls asks the application here already, whether a client is to
+            // show a certificate.
+            quietly(|| config.clone().start_session(version, &params))
+        };
+        Box::new(Checked {
+            inner: Box::new(Unmade {
                 config,
                 version,
                 hello: Vec::new(),
-            })
-        });
-        Box::new(Checked {
-            inner,
-            checking,
+            }),
+            start: Some(Box::new(start)),
+            checking: version == VERSION_1,
             held: Vec::new(),
         })
     }
 }
 
-/// Stands for the session of a server that a panic kept from being made:
-/// enough for quinn-proto to take the client's first message and to answer it
-/// with the error of a panic.
+/// Stands for the session of a server until the client's first message is
+/// there, by which its configuration is chosen, and after that if a panic
+/// kept the session from being made: enough for quinn-proto to take the
+/// message and to answer it with the error of a panic.
 struct Unmade<C> {
     config: Arc<C>,
     version: u32,
@@ -173,6 +182,7 @@ impl<C: crypto::ClientConfig + 'static> crypto::ClientConfig for ClientCrypto<C>
         let inner = self.0.clone().start_session(version, server_name, params)?;
         Ok(Box::new(Checked {
             inner,
+            start: None,
             checking: false,
             held: Vec::new(),
         }))
@@ -188,14 +198,21 @@ impl<C: crypto::ClientConfig + 'static> crypto::ClientConfig for ClientCrypto<C>
 /// of the endpoint along. Caught here, it is a handshake that failed.
 struct Checked {
     inner: Box<dyn Session>,
+    /// Makes a server's session, by the ClientHello; `inner` is
+    /// [`Unmade`] until then. `None` if a panic keeps it from being made.
+    start: Option<Box<Start>>,
     /// The ClientHello has not been seen whole yet.
     checking: bool,
     /// Its bytes so far, when it came in more than one piece.
     held: Vec<u8>,
 }
 
+type Start = dyn FnOnce(&[u8]) -> Option<Box<dyn Session>> + Send + Sync;
+
 impl Checked {
-    fn check(&mut self, buf: &[u8]) -> Result<(), TransportError> {
+    /// `None` until the ClientHello is whole. Then what was held of it, `buf`
+    /// included; nothing if all of it is in `buf`.
+    fn check(&mut self, buf: &[u8]) -> Result<Option<Vec<u8>>, TransportError> {
         let found = if self.held.is_empty() {
             hello::params(buf)
         } else {
@@ -210,7 +227,7 @@ impl Checked {
                 // `params` judges a message at `MAX_HELLO` and four bytes
                 // at the latest, so this is all that is ever held.
                 debug_assert!(self.held.len() < hello::MAX_HELLO + 4);
-                return Ok(());
+                return Ok(None);
             }
             Params::DraftOnly => {
                 return Err(TransportError {
@@ -225,8 +242,7 @@ impl Checked {
             Params::Final | Params::Neither | Params::Malformed => {}
         }
         self.checking = false;
-        self.held = Vec::new();
-        Ok(())
+        Ok(Some(std::mem::take(&mut self.held)))
     }
 }
 
@@ -256,8 +272,19 @@ impl Session for Checked {
     }
 
     fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
-        if self.checking {
-            self.check(buf)?;
+        // A server's session gets the ClientHello in one piece, which says by
+        // which configuration it is made.
+        let held = if self.checking {
+            match self.check(buf)? {
+                Some(held) => held,
+                None => return Ok(false),
+            }
+        } else {
+            Vec::new()
+        };
+        let buf = if held.is_empty() { buf } else { &held };
+        if let Some(made) = self.start.take().and_then(|start| start(buf)) {
+            self.inner = made;
         }
         // A panic leaves the session half way. The error ends the connection:
         // nothing drives it any more.
@@ -430,7 +457,7 @@ mod tests {
     use rustls::quic::Version;
 
     fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-        Arc::new(rustls::crypto::ring::default_provider())
+        Arc::new(crate::config::ring_provider())
     }
 
     fn server() -> Arc<ServerCrypto<QuicServerConfig>> {
@@ -443,9 +470,10 @@ mod tests {
             .with_single_cert(vec![cert.cert.der().clone()], key.into())
             .unwrap();
         tls.alpn_protocols = vec![b"t".to_vec()];
-        Arc::new(ServerCrypto(Arc::new(
-            QuicServerConfig::try_from(tls).unwrap(),
-        )))
+        Arc::new(ServerCrypto {
+            all: Arc::new(QuicServerConfig::try_from(tls).unwrap()),
+            fast_curves: None,
+        })
     }
 
     /// The ClientHello rustls writes for QUIC `version`: the final

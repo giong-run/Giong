@@ -14,6 +14,7 @@ use giong_quic::{ClientConfig, Endpoint, ServerConfig};
 const ALPN: &[u8] = b"giong-test";
 
 /// *ring*'s classical provider: a peer that has never heard of ML-KEM.
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn classical() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

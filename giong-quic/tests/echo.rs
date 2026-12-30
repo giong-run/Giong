@@ -20,6 +20,7 @@ const ALPN: &[u8] = b"giong-test";
 /// backed off past its 10 s timeout (#478).
 const WAVE: usize = 25;
 
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
@@ -228,6 +229,7 @@ fn a_wrong_server_name_fails_with_its_code() {
 }
 
 /// A provider with ChaCha20 as its only cipher suite.
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn chacha20_alone() -> Arc<rustls::crypto::CryptoProvider> {
     let mut p = rustls::crypto::ring::default_provider();
     p.cipher_suites
@@ -235,23 +237,48 @@ fn chacha20_alone() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(p)
 }
 
-/// ChaCha20 alone, offered by the client (the interop runner's `chacha20`
-/// case): Initial packets still take AES-128-GCM, which QUIC prescribes
-/// for them whatever the handshake picks, so such a configuration is taken.
+/// A configuration has to have AES-128-GCM for Initial packets, whatever the
+/// handshake picks: rustls refuses its connections otherwise, so it is refused
+/// before.
 #[test]
-fn a_client_that_offers_chacha20_alone() {
+fn a_config_without_aes_128_gcm_is_refused() {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+    let mut server = rustls::ServerConfig::builder_with_provider(chacha20_alone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.der().clone()], key.into())
+        .unwrap();
+    server.alpn_protocols = vec![ALPN.to_vec()];
+    let mut client = rustls::ClientConfig::builder_with_provider(chacha20_alone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    client.alpn_protocols = vec![ALPN.to_vec()];
+    for (side, e) in [
+        ("server's", ServerConfig::new(server).err().unwrap()),
+        ("client's", ClientConfig::new(client).err().unwrap()),
+    ] {
+        assert_eq!(
+            giong::error::code(&e),
+            Some(giong::error::Code::QuicConfig),
+            "{e}"
+        );
+        let e = e.to_string();
+        assert!(e.contains("TLS13_AES_128_GCM_SHA256"), "{e}");
+        assert!(e.contains(side), "{e}");
+    }
+}
+
+/// ChaCha20 before the rest in a client's list, and a server that goes by it.
+#[test]
+fn a_client_that_prefers_chacha20() {
     giong::Builder::new()
         .block_on(async {
-            let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-            let der = cert.cert.der().clone();
-            let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-            let mut tls = rustls::ServerConfig::builder_with_provider(provider())
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![der.clone()], key.into())
-                .unwrap();
-            tls.alpn_protocols = vec![ALPN.to_vec()];
+            let (mut tls, ca) = server_tls();
+            tls.ignore_client_order = false;
             let server = Endpoint::server(
                 "127.0.0.1:0".parse().unwrap(),
                 ServerConfig::new(tls).unwrap(),
@@ -260,9 +287,13 @@ fn a_client_that_offers_chacha20_alone() {
             let addr = server.local_addr().unwrap();
             giong::spawn(serve(server));
 
+            let mut provider = (*provider()).clone();
+            provider
+                .cipher_suites
+                .sort_by_key(|s| s.suite() != rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
             let mut roots = rustls::RootCertStore::empty();
-            roots.add(der).unwrap();
-            let mut tls = rustls::ClientConfig::builder_with_provider(chacha20_alone())
+            roots.add(ca).unwrap();
+            let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .unwrap()
                 .with_root_certificates(roots)
@@ -271,38 +302,9 @@ fn a_client_that_offers_chacha20_alone() {
             let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
             let cfg = ClientConfig::new(tls).unwrap();
             let conn = client.connect(addr, "localhost", &cfg).await.unwrap();
-            let (mut send, mut recv) = conn.open_bi().await.unwrap();
-            send.write_all(b"chacha").await.unwrap();
-            send.finish().unwrap();
-            let got = giong::time::timeout(Duration::from_secs(10), recv.read_to_end(64))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(got, b"ahcahc");
+            assert_eq!(echo_soon(&conn).await.unwrap(), b"ohce");
         })
         .unwrap();
-}
-
-/// A server has to have AES-128-GCM for Initial packets: rustls refuses its
-/// connections otherwise, so its configuration is refused before.
-#[test]
-fn a_server_config_without_aes_128_gcm_is_refused() {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-    let mut tls = rustls::ServerConfig::builder_with_provider(chacha20_alone())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert.cert.der().clone()], key.into())
-        .unwrap();
-    tls.alpn_protocols = vec![ALPN.to_vec()];
-    let e = ServerConfig::new(tls).err().unwrap();
-    assert_eq!(
-        giong::error::code(&e),
-        Some(giong::error::Code::QuicConfig),
-        "{e}"
-    );
-    assert!(e.to_string().contains("TLS13_AES_128_GCM_SHA256"), "{e}");
 }
 
 #[test]

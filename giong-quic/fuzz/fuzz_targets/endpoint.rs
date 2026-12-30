@@ -19,6 +19,7 @@ use libfuzzer_sys::fuzz_target;
 const CERT: &[u8] = include_bytes!("../certs/localhost.der");
 const KEY: &[u8] = include_bytes!("../certs/localhost.key.der");
 
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let cert = rustls::pki_types::CertificateDer::from(CERT.to_vec());
@@ -68,7 +69,7 @@ fuzz_target!(|data: &[u8]| {
     let (sc, cc) = configs();
     let mut ops = Ops(data);
     let mode = ops.byte();
-    let mut config = EndpointConfig::new(Config::default(), Some(sc), 1);
+    let mut config = EndpointConfig::new(Config::default(), Some(sc.into()), 1);
     config.retry_above = usize::from(mode & 3);
     config.max_unaccepted = usize::from(mode >> 2 & 7);
     let mut server = Endpoint::new(config);

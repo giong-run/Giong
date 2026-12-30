@@ -35,7 +35,6 @@ fn dir(var: &str, default: &str) -> PathBuf {
 /// What a test case asks of this endpoint.
 struct Case {
     h3: bool,
-    chacha: bool,
     /// Client: one connection per file.
     one_per_file: bool,
     /// Client: the first file on one connection, the rest on a second
@@ -46,10 +45,9 @@ struct Case {
     small_windows: bool,
 }
 
-fn case(name: &str) -> Option<Case> {
+fn case(name: &str, server: bool) -> Option<Case> {
     let mut c = Case {
         h3: false,
-        chacha: false,
         one_per_file: false,
         resume: false,
         early: false,
@@ -62,7 +60,10 @@ fn case(name: &str) -> Option<Case> {
         // The key update itself: `GIONG_QUIC_KEY_UPDATE_AFTER`, from
         // `run_endpoint.sh`, in a build with `--cfg giong_quic_interop`.
         "keyupdate" => {}
-        "chacha20" => c.chacha = true,
+        // The client is to offer ChaCha20 alone, and rustls takes no QUIC
+        // configuration without AES-128-GCM. A server can only take what the
+        // client offers.
+        "chacha20" if server => {}
         "http3" => c.h3 = true,
         "multiconnect" | "handshakeloss" | "handshakecorruption" => c.one_per_file = true,
         "resumption" => c.resume = true,
@@ -75,23 +76,16 @@ fn case(name: &str) -> Option<Case> {
     Some(c)
 }
 
-/// With `chacha` a client offers ChaCha20 alone, as the test case asks. A
-/// server has the others too, since one without AES-128-GCM is refused, and
-/// can only take what the client offers.
-fn provider(chacha: bool) -> Arc<CryptoProvider> {
-    let mut p = rustls::crypto::ring::default_provider();
-    if chacha {
-        p.cipher_suites
-            .retain(|s| s.suite() == rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
-    }
-    Arc::new(p)
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
+fn provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
 }
 
 fn main() {
     let role = std::env::var("ROLE").unwrap_or_default();
     let testcase = std::env::var("TESTCASE").unwrap_or_default();
     let server = role == "server";
-    let Some(c) = case(&testcase) else {
+    let Some(c) = case(&testcase, server) else {
         eprintln!("test case {testcase:?} not supported");
         std::process::exit(127);
     };
@@ -134,7 +128,7 @@ async fn serve(testcase: &str, c: &Case) -> io::Result<()> {
     let key =
         <PrivateKeyDer as rustls::pki_types::pem::PemObject>::from_pem_file("/certs/priv.key")
             .map_err(io::Error::other)?;
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider(false))
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(io::Error::other)?
         .with_no_client_auth()
@@ -293,7 +287,7 @@ fn wants() -> io::Result<Vec<Want>> {
 }
 
 fn client_config(c: &Case) -> io::Result<ClientConfig> {
-    let provider = provider(c.chacha);
+    let provider = provider();
     let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(io::Error::other)?

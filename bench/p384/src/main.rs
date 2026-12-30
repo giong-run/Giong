@@ -75,6 +75,7 @@ fn main() {
 // rustls marks *ring*'s provider as without post-quantum algorithms:
 // giong-tls brings its own.
 #[allow(deprecated)]
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn provider(who: &str) -> CryptoProvider {
     match who {
         "giong" => pq::post_quantum(rustls::crypto::ring::default_provider()),

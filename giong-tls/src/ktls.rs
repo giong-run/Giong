@@ -1244,12 +1244,12 @@ pub(crate) enum Outcome {
 
 /// The server or client connection, before the handshake.
 pub(crate) enum Start {
-    /// The configuration, and the one for clients that list ChaCha20
-    /// first if it differs (see `TlsAcceptor::with_certificates`), and the
-    /// certificates if an ACME client keeps them (see [`crate::acme`]).
+    /// The configuration, those to choose from by the ClientHello if it
+    /// depends on that (see [`crate::which_config`]), and the certificates
+    /// if an ACME client keeps them (see [`crate::acme`]).
     Server(
         Arc<ServerConfig>,
-        Option<Arc<ServerConfig>>,
+        Option<Arc<crate::ByHello>>,
         Option<crate::Certificates>,
     ),
     Client(Arc<ClientConfig>, ServerName<'static>),
@@ -1278,18 +1278,17 @@ pub(crate) async fn handshake(
     tcp.recv_stops_short();
     let run = async {
         match start {
-            Start::Server(config, chacha, kept) => {
+            Start::Server(config, by_hello, kept) => {
                 let mut handshake = Handshake::new(&tcp);
-                let config = match chacha {
-                    // The configuration depends on the ClientHello: read its
-                    // start first, as the handshake would.
-                    Some(chacha) => {
+                let config = match by_hello {
+                    // The configuration depends on the ClientHello: read it
+                    // first, as the handshake would.
+                    Some(by_hello) => {
                         handshake.read(MAX_RECORD).await?;
-                        if crate::prefers_chacha(&handshake.incoming) {
-                            chacha
-                        } else {
-                            config
+                        while crate::hello_goes_on(&handshake.incoming) {
+                            handshake.read(MAX_RECORD).await?;
                         }
+                        by_hello[crate::which_config(&handshake.incoming)].clone()
                     }
                     None => config,
                 };
@@ -2744,7 +2743,7 @@ mod tests {
     /// stays in the process, both allowing `suite` only.
     fn kernel_server(suite: SupportedCipherSuite) -> (crate::TlsAcceptor, crate::TlsConnector) {
         let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let mut provider = rustls::crypto::ring::default_provider();
+        let mut provider = crate::ring_provider();
         provider.cipher_suites = vec![suite];
         let provider = Arc::new(provider);
         let der = rustls::pki_types::PrivatePkcs8KeyDer::from(key.key_pair.serialize_der());

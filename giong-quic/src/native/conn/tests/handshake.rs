@@ -438,7 +438,7 @@ fn a_closing_server_sends_at_most_three_times_what_it_received() {
     let config = Config::default();
     let name = "localhost".try_into().unwrap();
     let mut client = Connection::connect(cc, config.clone(), name, cid(1), cid(7), now).unwrap();
-    let mut server = Endpoint::new(EndpointConfig::new(config, Some(sc), 1));
+    let mut server = Endpoint::new(EndpointConfig::new(config, Some(sc.into()), 1));
     let mut buf = vec![0; 65536];
     let (mut into, mut out, mut closes) = (0, 0, 0);
     // A ClientHello, an Initial with a frame it may not hold

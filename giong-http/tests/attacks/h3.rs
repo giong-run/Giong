@@ -21,6 +21,7 @@ use crate::{App, Seen};
 
 const MS: Duration = Duration::from_millis(1);
 
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

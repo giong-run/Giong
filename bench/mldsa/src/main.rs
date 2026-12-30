@@ -86,6 +86,7 @@ fn cert(name: &str) -> CertificateDer<'static> {
     CertificateDer::from_pem_slice(&file(name)).unwrap()
 }
 
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn client_provider(client: &str) -> CryptoProvider {
     let mut provider = match client {
         // rustls marks *ring*'s provider as without post-quantum

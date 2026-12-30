@@ -24,8 +24,8 @@ use bytes::Bytes;
 use giong::net::{SendOptions, UdpSocket};
 
 use crate::common::{
-    add_waker, datagrams, made, room_to_receive, sent, wake_all, IfPanics, Line, Refused, Tokens,
-    Waiters, ANSWERS_WAITING,
+    add_waker, datagrams, made, room_to_receive, sent, wake_all, IfPanics, Line, Past, Refused,
+    Tokens, Waiters, ANSWERS_WAITING,
 };
 use crate::config::{ClientConfig, ServerConfig, TransportConfig};
 use crate::depth::Depth;
@@ -312,6 +312,8 @@ struct Send {
     segment: usize,
     ecn: u8,
     src: Option<IpAddr>,
+    /// It does not wait behind the others (see [`Past`]).
+    past: bool,
 }
 
 struct State {
@@ -356,6 +358,7 @@ struct State {
     /// to the peer as if the others were lost.
     full: bool,
     waiting: VecDeque<Send>,
+    past: Past,
     /// The socket had no room for it (see [`sent`]), and there are still
     /// some in line since.
     slow: bool,
@@ -492,6 +495,7 @@ impl State {
                         segment: 0,
                         ecn: 0,
                         src: local,
+                        past: false,
                     });
                 }
                 Received::Dropped => {}
@@ -504,6 +508,7 @@ impl State {
     /// deadline, and whether that was the last turn.
     fn turn(&mut self, sock: &UdpSocket, now: Instant, driver: bool) -> (Option<Instant>, bool) {
         self.look_at_the_socket(sock, now);
+        self.past.turn(&self.depth, sock, self.slow);
         let deadline = if driver {
             self.process(now)
         } else {
@@ -841,7 +846,11 @@ impl State {
     /// the batch it is at, waits: the socket is full, or this turn has made
     /// enough. The one datagram that says it is closed does not, as the
     /// connection may be gone by then.
-    fn waits(&mut self, i: usize, now: Instant, used: usize) -> bool {
+    /// Nor do datagrams that go `past` all that waits.
+    fn waits(&mut self, i: usize, now: Instant, used: usize, past: bool) -> bool {
+        if past && self.past.takes(self.ep.conn(i).burst) {
+            return false;
+        }
         let busy = self.full || self.made + used >= self.depth.at_once();
         if !busy || self.ep.in_turn(i).is_closing() {
             return false;
@@ -854,6 +863,29 @@ impl State {
             self.line.push(i, sent, now);
         }
         true
+    }
+
+    /// Whether what the connection has to send now goes past all that waits.
+    fn goes_past(&mut self, i: usize) -> bool {
+        let sent = self.ep.conn(i).burst;
+        if !self.past.takes(sent) {
+            return false;
+        }
+        let Some(to) = self.ep.in_turn(i).remote_addr() else {
+            return false;
+        };
+        let waiting = self.waiting.iter().chain(&self.sends);
+        let waiting = waiting.filter(|s| !s.past).map(|s| s.to);
+        self.past.opens(sent, to, waiting)
+    }
+
+    /// A batch of `bytes` is made.
+    fn goes(&mut self, bytes: usize, past: bool) {
+        if past {
+            self.past.took(bytes);
+        } else {
+            self.made += made(bytes);
+        }
     }
 
     /// The connection's datagrams, those of one size to one place batched
@@ -869,7 +901,8 @@ impl State {
         let mut head: Option<(SocketAddr, u8, usize)> = None;
         let mut count = 0;
         let mut ended = false;
-        while !self.waits(i, now, used) {
+        let past = self.goes_past(i);
+        while !self.waits(i, now, used, past) {
             let at = used;
             if batch.len() < at + MAX_UDP {
                 batch.resize(at + MAX_UDP, 0);
@@ -897,13 +930,14 @@ impl State {
                 next.extend_from_slice(&batch[at..at + t.len]);
                 batch.truncate(at);
                 let (hto, hecn, size) = head.expect("not the first");
-                self.made += made(batch.len());
+                self.goes(batch.len(), past);
                 self.sends.push(Send {
                     data: std::mem::replace(&mut batch, next),
                     to: hto,
                     segment: if count > 1 { size } else { 0 },
                     ecn: hecn,
                     src,
+                    past,
                 });
                 head = Some((to, ecn, t.len));
                 count = 1;
@@ -914,13 +948,14 @@ impl State {
         match head {
             Some((to, ecn, size)) => {
                 batch.truncate(used);
-                self.made += made(used);
+                self.goes(used, past);
                 self.sends.push(Send {
                     data: batch,
                     to,
                     segment: if count > 1 { size } else { 0 },
                     ecn,
                     src,
+                    past,
                 });
             }
             None => self.spare.push(batch),
@@ -972,6 +1007,10 @@ async fn drive((sh, sock, route): Bound<Shared>) {
             (deadline, std::mem::take(&mut st.sends), done)
         };
         for s in sends {
+            if s.past {
+                send_past(&sh, &sock, s);
+                continue;
+            }
             if sh.st.borrow().full {
                 sh.st.borrow_mut().waiting.push_back(s);
                 continue;
@@ -1102,8 +1141,30 @@ fn here(
     st.recv = buf;
 }
 
+/// Sends a batch past those that wait for room in the socket.
+fn send_past(sh: &Rc<Shared>, sock: &Rc<UdpSocket>, s: Send) {
+    let mut send = Box::pin(send(sh.clone(), sock.clone(), s));
+    let mut cx = std::task::Context::from_waker(Waker::noop());
+    let opened = sh.st.borrow().depth.opens(sock);
+    let waits = send.as_mut().poll(&mut cx).is_pending();
+    if opened {
+        sh.st.borrow().depth.is_full_again(sock);
+    }
+    if waits {
+        sh.st.borrow_mut().past.waits(true);
+        let sh = sh.clone();
+        giong::budget::outside(|| {
+            giong::spawn(async move {
+                send.await;
+                sh.st.borrow_mut().past.waits(false);
+            })
+        });
+    }
+}
+
 /// Sends one batch, or has it wait in a task of its own.
 fn send_now(sh: &Rc<Shared>, sock: &Rc<UdpSocket>, s: Send) {
+    sh.st.borrow_mut().past.waits_next(Some(s.to));
     let mut send = Box::pin(send(sh.clone(), sock.clone(), s));
     let mut cx = std::task::Context::from_waker(Waker::noop());
     if send.as_mut().poll(&mut cx).is_pending() {
@@ -1138,16 +1199,19 @@ async fn send_waiting(sh: Rc<Shared>, sock: Rc<UdpSocket>, first: impl Future<Ou
     loop {
         let next = sh.st.borrow_mut().waiting.pop_front();
         if let Some(next) = next {
+            sh.st.borrow_mut().past.waits_next(Some(next.to));
             sent(send(sh.clone(), sock.clone(), next), full).await;
             continue;
         }
         let mut st = sh.st.borrow_mut();
         st.full = false;
+        st.past.waits_next(None);
         if st.broken || st.line.is_empty() {
             return;
         }
         let (deadline, done) = st.turn(&sock, Instant::now(), false);
         let sends = std::mem::take(&mut st.sends);
+        let (past, sends): (Vec<_>, Vec<_>) = sends.into_iter().partition(|s| s.past);
         st.waiting.extend(sends);
         st.full = true;
         // What the driver has to come for: not those in line.
@@ -1156,6 +1220,8 @@ async fn send_waiting(sh: Rc<Shared>, sock: Rc<UdpSocket>, first: impl Future<Ou
         if done || deadline.is_some_and(before) {
             st.mark(usize::MAX);
         }
+        drop(st);
+        past.into_iter().for_each(|s| send_past(&sh, &sock, s));
     }
 }
 
@@ -1180,7 +1246,11 @@ async fn send(sh: Rc<Shared>, sock: Rc<UdpSocket>, s: Send) {
         }
     }
     let mut st = sh.st.borrow_mut();
-    st.depth.took(&sock, v.len(), datagrams(v.len(), s.segment));
+    if s.past {
+        st.depth.tell(v.len());
+    } else {
+        st.depth.took(&sock, v.len(), datagrams(v.len(), s.segment));
+    }
     st.give_back(v);
 }
 
@@ -1283,6 +1353,7 @@ fn on(sock: Rc<UdpSocket>, at: SocketAddr, server: Option<Rc<ServerConfig>>) -> 
             slow: false,
             depth: Depth::new(&sock, route.as_ref().map(|(member, _)| member.pool())),
             waiting: VecDeque::new(),
+            past: Past::default(),
             line: Line::default(),
             segments,
             spare: Vec::new(),
@@ -2147,12 +2218,42 @@ mod tests {
                 all.push((s, ep.local_addr().unwrap(), ep, c.unwrap()));
             }
             giong::time::sleep(Duration::from_millis(100)).await;
-            // From here on nothing waits: the driver does not come between.
+            // From here on nothing waits: the driver does not come between, nor
+            // does the time, once the timers due until then have fired.
+            let now = Instant::now() + Duration::from_secs(1);
             let turn = || {
                 let mut st = listener.st.borrow_mut();
-                st.process(Instant::now());
+                st.process(now);
                 std::mem::take(&mut st.sends)
             };
+            turn();
+            // Short answers go past what waits, but not past their own.
+            for (s, ..) in all.iter().take(3).skip(1) {
+                let id = listener.stream(*s, true, Dir::Uni).await.unwrap();
+                listener.write(*s, id, &[7; 100]).await.unwrap();
+            }
+            {
+                let mut st = listener.st.borrow_mut();
+                (st.full, st.slow, st.past) = (true, true, Past::of(50_000));
+                st.waiting.push_back(Send {
+                    data: Vec::new(),
+                    to: all[2].1,
+                    segment: 0,
+                    ecn: 0,
+                    src: None,
+                    past: false,
+                });
+            }
+            let sends: Vec<_> = turn().iter().map(|s| (s.to, s.past)).collect();
+            assert_eq!(sends, [(all[1].1, true)]);
+            {
+                let mut st = listener.st.borrow_mut();
+                assert_eq!(st.line.iter().count(), 1);
+                st.waiting.clear();
+                (st.full, st.slow, st.past) = (false, false, Past::default());
+            }
+            assert_eq!(turn().len(), 1);
+
             let id = listener.stream(all[1].0, true, Dir::Uni).await.unwrap();
             listener.write(all[1].0, id, &[7; 100]).await.unwrap();
             assert_eq!(turn().len(), 1);
@@ -2189,7 +2290,7 @@ mod tests {
             assert_eq!(sends, [all[0].1]);
             let mut st = listener.st.borrow_mut();
             // Timers that are over are not looked at every millisecond.
-            let late = Instant::now() + Duration::from_secs(2);
+            let late = now + Duration::from_secs(2);
             let next = st.process(late).expect("a deadline") - late;
             assert!(st.sends.is_empty() && next > Duration::from_millis(10));
             for _ in 0..2 * ANSWERS_WAITING {
@@ -2266,6 +2367,48 @@ mod tests {
                 giong::time::sleep(Duration::from_millis(5)).await;
             }
             assert_eq!((slow::held_most(), slow::holds()), (2 << 20, 1 << 20));
+            slow::socket(None);
+        });
+    }
+
+    /// A batch that goes past the others leaves the socket no larger than it
+    /// was, and says nothing of the one that waits. Once that has gone too, so
+    /// much may go past the next.
+    #[test]
+    fn what_goes_past_the_others_changes_nothing_for_them() {
+        giong::block_on(async {
+            let (sh, _s, _ep, _c) = native_pair().await;
+            let to: SocketAddr = "127.0.0.1:9".parse().unwrap();
+            let batch = |past| Send {
+                data: vec![7; 100],
+                to,
+                segment: 0,
+                ecn: 0,
+                src: None,
+                past,
+            };
+            let sock = sh.sock();
+            slow::socket(Some(sh.local_addr().unwrap().port()));
+            {
+                let mut st = sh.st.borrow_mut();
+                st.depth = Depth::less(100_000, Instant::now());
+                slow::stands(100_000, 120_000);
+                st.depth.waits(&sock, Instant::now());
+            }
+            send_past(&sh, &sock, batch(true));
+            assert_eq!((slow::held_most(), slow::holds()), (200_000, 100_000));
+            slow::stands(100_000, 50_000);
+            send(sh.clone(), sock.clone(), batch(true)).await;
+            assert!(sh.st.borrow().depth.is_waiting());
+            send(sh.clone(), sock.clone(), batch(false)).await;
+            assert!(!sh.st.borrow().depth.is_waiting());
+
+            sh.st.borrow_mut().past = Past::of(50_000);
+            sh.st.borrow_mut().past.waits_next(Some(to));
+            let opens = || sh.st.borrow().past.opens(0, to, [].into_iter());
+            assert!(!opens());
+            send_waiting(sh.clone(), sock, async {}).await;
+            assert!(opens());
             slow::socket(None);
         });
     }
@@ -3652,7 +3795,7 @@ mod tests {
             .unwrap()
             .alpn(&[b"t"]);
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = crate::config::ring_provider();
         let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()

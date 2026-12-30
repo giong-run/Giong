@@ -1905,7 +1905,7 @@ fn a_flood_of_tokens_is_not_remembered() {
 fn handshakes_kept_up_and_never_finished() {
     let (sc, cc) = configs();
     let mut now = Instant::now();
-    let mut config = EndpointConfig::new(Config::default(), Some(sc), 1);
+    let mut config = EndpointConfig::new(Config::default(), Some(sc.into()), 1);
     config.max_unaccepted = 4;
     let mut server = Endpoint::new(config);
     let connect = |n: u8, now| {

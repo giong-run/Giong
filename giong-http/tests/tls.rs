@@ -30,6 +30,7 @@ struct TestServer {
     client_config: Arc<ClientConfig>,
 }
 
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn client_config(
     roots: RootCertStore,
     versions: &[&'static rustls::SupportedProtocolVersion],

@@ -19,13 +19,23 @@ use crate::sessions::Sessions;
 /// accepted.
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     #[allow(unused_mut)]
-    let mut provider = crate::pq::post_quantum(rustls::crypto::ring::default_provider());
+    let mut provider = crate::pq::post_quantum(ring_provider());
     // The native engine puts the keys of silent connections away.
     #[cfg(feature = "unstable-native-quic")]
     if crate::engine::native().unwrap_or(false) {
         provider.cipher_suites = crate::native::keys::suites(provider.cipher_suites);
     }
     Arc::new(provider)
+}
+
+/// *ring*'s algorithms, all of them classical.
+///
+/// rustls calls the function deprecated because of that and has no other way
+/// to its list of signature algorithms; [`crate::pq`] adds the post-quantum
+/// ones.
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 fn alpn_list(protocols: &[&[u8]]) -> Vec<Vec<u8>> {
@@ -236,11 +246,39 @@ impl ResetSecret {
     }
 }
 
+/// A server's TLS configuration, and which one answers a client.
+#[derive(Clone, Debug)]
+pub struct ServerTls {
+    pub(crate) all: Arc<rustls::ServerConfig>,
+    /// For clients that rank X25519 or secp256r1 first
+    /// ([`crate::pq::fast_curves_alone`]). `None` for a configuration that is
+    /// not giong-quic's own, which is followed as given.
+    pub(crate) fast_curves: Option<Arc<rustls::ServerConfig>>,
+}
+
+impl From<Arc<rustls::ServerConfig>> for ServerTls {
+    fn from(all: Arc<rustls::ServerConfig>) -> Self {
+        ServerTls {
+            all,
+            fast_curves: None,
+        }
+    }
+}
+
+impl ServerTls {
+    /// Applies `change` to both.
+    fn change(&mut self, change: impl Fn(&mut rustls::ServerConfig)) {
+        for tls in [Some(&mut self.all), self.fast_curves.as_mut()] {
+            tls.into_iter().for_each(|tls| change(Arc::make_mut(tls)));
+        }
+    }
+}
+
 /// What a server endpoint needs: its TLS 1.3 configuration (certificate,
 /// ALPN protocols) and transport settings.
 #[derive(Clone)]
 pub struct ServerConfig {
-    pub(crate) tls: Arc<rustls::ServerConfig>,
+    pub(crate) tls: ServerTls,
     pub(crate) transport: TransportConfig,
     pub(crate) early_data: bool,
     pub(crate) reset_key: ResetSecret,
@@ -277,17 +315,30 @@ impl ServerConfig {
         chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> io::Result<Self> {
-        let tls = rustls::ServerConfig::builder_with_provider(provider())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .and_then(|b| b.with_no_client_auth().with_single_cert(chain, key))
-            .map_err(|e| {
-                error::config(
-                    format!("the server's certificate and key cannot be used: {e}"),
-                    "pass the certificate chain with the private key that belongs to its \
-                     first certificate (PKCS#8, PKCS#1 or SEC1).",
-                )
-            })?;
-        Self::build(tls)
+        let refused = |e| {
+            error::config(
+                format!("the server's certificate and key cannot be used: {e}"),
+                "pass the certificate chain with the private key that belongs to its \
+                 first certificate (PKCS#8, PKCS#1 or SEC1).",
+            )
+        };
+        let tls = |provider| {
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .map(|b| b.with_no_client_auth())
+                .map_err(refused)
+        };
+        let provider = provider();
+        let other = Arc::new(crate::pq::fast_curves_alone(&provider));
+        let all = tls(provider)?
+            .with_single_cert(chain, key)
+            .map_err(refused)?;
+        let mut other = tls(other)?.with_cert_resolver(all.cert_resolver.clone());
+        other.session_storage = all.session_storage.clone();
+        Self::build(ServerTls {
+            all: Arc::new(all),
+            fast_curves: Some(Arc::new(other)),
+        })
     }
 
     /// As [`with_single_cert`](Self::with_single_cert), from PEM text: the
@@ -316,22 +367,18 @@ impl ServerConfig {
         if tls.alpn_protocols.is_empty() {
             return Err(no_alpn_server());
         }
-        let cfg = Self::build(tls)?;
+        let cfg = Self::build(Arc::new(tls).into())?;
         cfg.check()?;
         // Which versions a configuration allows it does not say; that TLS
         // for QUIC starts with it does, before a client is there to see it
         // fail (quinn-proto panics then).
-        rustls::quic::ServerConnection::new(cfg.tls.clone(), rustls::quic::Version::V1, Vec::new())
-            .map_err(
-                |_| match provided_initial_suite(cfg.tls.crypto_provider()) {
-                    Some(_) => no_tls13("server"),
-                    None => no_aes_128_gcm(),
-                },
-            )?;
+        let tls = cfg.tls.all.clone();
+        rustls::quic::ServerConnection::new(tls, rustls::quic::Version::V1, Vec::new())
+            .map_err(|_| no_tls13("server"))?;
         Ok(cfg)
     }
 
-    fn build(tls: rustls::ServerConfig) -> io::Result<Self> {
+    fn build(tls: ServerTls) -> io::Result<Self> {
         let mut reset_key = [0; 32];
         let mut token_key = [0; 64];
         let random = ring::rand::SystemRandom::new();
@@ -345,7 +392,7 @@ impl ServerConfig {
                 )
             })?;
         let cfg = Self {
-            tls: Arc::new(tls),
+            tls,
             transport: TransportConfig::default(),
             early_data: false,
             reset_key: ResetSecret::new(reset_key),
@@ -361,9 +408,9 @@ impl ServerConfig {
     /// configuration without one is refused by
     /// [`Endpoint::server`](crate::Endpoint::server) with `GIONG-E3601`.
     pub fn alpn(mut self, protocols: &[&[u8]]) -> Self {
-        let mut tls = (*self.tls).clone();
-        tls.alpn_protocols = alpn_list(protocols);
-        self.tls = Arc::new(tls);
+        let protocols = alpn_list(protocols);
+        self.tls
+            .change(|tls| tls.alpn_protocols = protocols.clone());
         self
     }
 
@@ -391,10 +438,9 @@ impl ServerConfig {
     /// and those connections count towards the bound past which clients
     /// must prove their address with a Retry.
     pub fn early_data(mut self, on: bool) -> Self {
-        let mut tls = (*self.tls).clone();
         // QUIC allows no other values (RFC 9001, section 4.6.1).
-        tls.max_early_data_size = if on { u32::MAX } else { 0 };
-        self.tls = Arc::new(tls);
+        let size = if on { u32::MAX } else { 0 };
+        self.tls.change(|tls| tls.max_early_data_size = size);
         self.early_data = on;
         self
     }
@@ -423,35 +469,41 @@ impl ServerConfig {
 
     /// Refuses, with `GIONG-E3601`, a configuration that cannot carry QUIC.
     pub(crate) fn check(&self) -> io::Result<()> {
-        if self.tls.alpn_protocols.is_empty() {
+        if self.tls.all.alpn_protocols.is_empty() {
             return Err(no_alpn_server());
         }
-        if initial_suite(self.tls.crypto_provider()).is_none() {
-            return Err(no_tls13("server"));
-        }
+        initial_suite(self.tls.all.crypto_provider(), "server")?;
         self.transport.check()
     }
 
     /// The TLS configuration of an endpoint. With early data its session
     /// store goes by the transport settings, which are settled only now.
-    pub(crate) fn endpoint_tls(&self) -> Arc<rustls::ServerConfig> {
-        if !self.early_data {
-            return self.tls.clone();
+    pub(crate) fn endpoint_tls(&self) -> ServerTls {
+        let mut tls = self.tls.clone();
+        if self.early_data {
+            let store = tls.all.session_storage.clone();
+            let sessions = Arc::new(Sessions::new(store, &self.transport));
+            tls.change(|tls| tls.session_storage = sessions.clone());
         }
-        let mut tls = (*self.tls).clone();
-        tls.session_storage = Arc::new(Sessions::new(tls.session_storage, &self.transport));
-        Arc::new(tls)
+        tls
     }
 
     pub(crate) fn to_proto(&self) -> io::Result<quinn_proto::ServerConfig> {
         use quinn_proto::crypto::rustls::QuicServerConfig;
         self.check()?;
-        let crypto = initial_suite(self.tls.crypto_provider())
-            .and_then(|suite| QuicServerConfig::with_initial(self.endpoint_tls(), suite).ok())
-            .ok_or_else(|| no_tls13("server"))?;
+        let quic = |tls: Arc<rustls::ServerConfig>| {
+            let suite = initial_suite(tls.crypto_provider(), "server")?;
+            QuicServerConfig::with_initial(tls, suite)
+                .map(Arc::new)
+                .map_err(|_| no_tls13("server"))
+        };
+        let tls = self.endpoint_tls();
         // With the check of the ClientHello that rustls leaves open, and
         // sessions that stand a panic in the application's code.
-        let crypto = crate::crypto::ServerCrypto(Arc::new(crypto));
+        let crypto = crate::crypto::ServerCrypto {
+            all: quic(tls.all)?,
+            fast_curves: tls.fast_curves.map(quic).transpose()?,
+        };
         let token_key =
             ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, &[]).extract(&*self.token_key);
         let mut cfg = quinn_proto::ServerConfig::new(Arc::new(crypto), Arc::new(token_key));
@@ -492,11 +544,12 @@ impl ClientConfig {
                 "pass at least one certificate, for example giong_tls::system_roots()?.",
             ));
         }
-        let tls = rustls::ClientConfig::builder_with_provider(provider())
+        let mut tls = rustls::ClientConfig::builder_with_provider(provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| error::config(format!("TLS 1.3 is not available: {e}"), "report this."))?
             .with_root_certificates(store)
             .with_no_client_auth();
+        tls.kx_selector = &crate::pq::FirstShares;
         Ok(Self::build(tls))
     }
 
@@ -574,18 +627,16 @@ impl ClientConfig {
         if self.tls.alpn_protocols.is_empty() {
             return Err(no_alpn_client());
         }
-        if initial_suite(self.tls.crypto_provider()).is_none() {
-            return Err(no_tls13("client"));
-        }
+        initial_suite(self.tls.crypto_provider(), "client")?;
         self.transport.check()
     }
 
     pub(crate) fn to_proto(&self) -> io::Result<quinn_proto::ClientConfig> {
         use quinn_proto::crypto::rustls::QuicClientConfig;
         self.check()?;
-        let crypto = initial_suite(self.tls.crypto_provider())
-            .and_then(|suite| QuicClientConfig::with_initial(self.tls.clone(), suite).ok())
-            .ok_or_else(|| no_tls13("client"))?;
+        let suite = initial_suite(self.tls.crypto_provider(), "client")?;
+        let crypto = QuicClientConfig::with_initial(self.tls.clone(), suite)
+            .map_err(|_| no_tls13("client"))?;
         // Whose sessions stand a panic in the application's code.
         let crypto = crate::crypto::ClientCrypto(Arc::new(crypto));
         let mut cfg = quinn_proto::ClientConfig::new(Arc::new(crypto));
@@ -596,32 +647,29 @@ impl ClientConfig {
 }
 
 /// The suite of Initial packets, AES-128-GCM: QUIC protects them with it
-/// whatever the handshake then picks (RFC 9001, 5.2). None for a provider
-/// without any TLS 1.3 suite. One that has others but not this (ChaCha20
-/// alone) gets ring's: Initial keys come from public values, so which library
-/// seals those few packets does not matter, and ring is always there. Only a
-/// client gets as far: rustls refuses such a server (since 0.23.47).
-fn initial_suite(provider: &rustls::crypto::CryptoProvider) -> Option<rustls::quic::Suite> {
-    provider.cipher_suites.iter().find_map(|s| s.tls13())?;
-    let ring = &rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256;
-    provided_initial_suite(provider).or_else(|| ring.tls13()?.quic_suite())
-}
-
-/// The provider's own suite for Initial packets.
-fn provided_initial_suite(
+/// whatever the handshake then picks (RFC 9001, 5.2). A provider that has
+/// others but not this (ChaCha20 alone) is refused: rustls makes no connection
+/// with it, for a server since 0.23.47 and for a client since 0.23.49.
+fn initial_suite(
     provider: &rustls::crypto::CryptoProvider,
-) -> Option<rustls::quic::Suite> {
+    side: &str,
+) -> io::Result<rustls::quic::Suite> {
     let mut tls13 = provider.cipher_suites.iter().filter_map(|s| s.tls13());
+    if tls13.clone().next().is_none() {
+        return Err(no_tls13(side));
+    }
     tls13
-        .find(|s| s.common.suite == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256)?
-        .quic_suite()
+        .find(|s| s.common.suite == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256)
+        .and_then(|s| s.quic_suite())
+        .ok_or_else(|| no_aes_128_gcm(side))
 }
 
-#[cfg(any(test, feature = "unstable-rustls"))]
-fn no_aes_128_gcm() -> io::Error {
+fn no_aes_128_gcm(side: &str) -> io::Error {
     error::config(
-        "the server's TLS configuration cannot carry QUIC: its cipher suites are without \
-         TLS13_AES_128_GCM_SHA256, which protects the first packets of every connection",
+        format!(
+            "the {side}'s TLS configuration cannot carry QUIC: its cipher suites are without \
+             TLS13_AES_128_GCM_SHA256, which protects the first packets of every connection"
+        ),
         "keep TLS13_AES_128_GCM_SHA256 in the provider's cipher suites; put the one you want \
          before it.",
     )
@@ -655,7 +703,7 @@ fn no_alpn_client() -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::ResetSecret;
+    use super::{ClientConfig, ResetSecret, ServerConfig};
 
     /// The second address has its own key, and the same one on another
     /// server or after a restart that binds as many addresses in the same
@@ -673,5 +721,36 @@ mod tests {
         let other = ResetSecret::new([7; 32]);
         assert_eq!(other.at(at("10.0.0.2:443")), [7; 32]);
         assert_eq!(other.at(at("[2001:db8::2]:443")), second);
+    }
+
+    /// Whichever configuration answers a client: the same protocols, the same
+    /// sessions, and early data or not.
+    #[test]
+    fn what_a_client_lists_changes_nothing_but_the_curves() {
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let pem = (key.cert.pem(), key.key_pair.serialize_pem());
+        let config = ServerConfig::from_pem(pem.0.as_bytes(), pem.1.as_bytes());
+        let config = config.unwrap().alpn(&[b"h3"]);
+        for config in [config.clone(), config.early_data(true)] {
+            for tls in [config.tls.clone(), config.endpoint_tls()] {
+                let (all, fast) = (tls.all, tls.fast_curves.unwrap());
+                assert_eq!(all.alpn_protocols, [b"h3"]);
+                assert_eq!(fast.alpn_protocols, all.alpn_protocols);
+                assert_eq!(fast.max_early_data_size, all.max_early_data_size);
+                let sessions = &all.session_storage;
+                assert!(std::sync::Arc::ptr_eq(sessions, &fast.session_storage));
+                assert_eq!(fast.crypto_provider().kx_groups.len(), 2);
+            }
+        }
+    }
+
+    /// The key shares of the first group and of X25519, which nearly every
+    /// server takes: `pq::FirstShares` picks them, not rustls.
+    #[test]
+    fn a_client_picks_its_key_shares_itself() {
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let config = ClientConfig::with_root_pem(key.cert.pem().as_bytes()).unwrap();
+        let picks = format!("{:?}", config.tls.kx_selector);
+        assert_eq!(picks, "FirstShares");
     }
 }

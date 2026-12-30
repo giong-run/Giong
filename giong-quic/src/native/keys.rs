@@ -572,7 +572,7 @@ mod tests {
     /// they still do.
     #[test]
     fn keys_are_those_of_rustls_before_and_after_a_rest() {
-        let theirs = rustls::crypto::ring::default_provider().cipher_suites;
+        let theirs = crate::config::ring_provider().cipher_suites;
         let ours = suites(theirs.clone());
         let mut seen = 0;
         for (theirs, ours) in theirs.into_iter().zip(ours) {
@@ -655,7 +655,7 @@ mod tests {
     /// Secrets nobody picks up are few and do not stay.
     #[test]
     fn secrets_left_behind_are_bounded() {
-        let ours = suites(rustls::crypto::ring::default_provider().cipher_suites);
+        let ours = suites(crate::config::ring_provider().cipher_suites);
         let suite = ours.into_iter().find(|s| s.tls13().is_some()).unwrap();
         for _ in 0..3 {
             keys(suite, Side::Client);

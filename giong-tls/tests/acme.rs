@@ -63,6 +63,7 @@ impl ServerCertVerifier for Anyone {
         Ok(HandshakeSignatureValid::assertion())
     }
 
+    #[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         rustls::crypto::ring::default_provider()
             .signature_verification_algorithms
@@ -85,6 +86,7 @@ fn retry<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
 
 /// An authority's check of `name`, its bytes sent `piece` at a time: the
 /// certificate it is shown, once the server has ended the connection.
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn check(
     addr: SocketAddr,
     name: &str,

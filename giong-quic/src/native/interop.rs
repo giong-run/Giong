@@ -807,7 +807,7 @@ fn a_quinn_client_keeps_its_early_data_across_the_switch() {
         client.c().send_stream(id).write(b"early hello").unwrap();
         client.c().send_stream(id).finish().unwrap();
         let config = crate::config::TransportConfig::default().to_native();
-        let mut server = Endpoint::new(EndpointConfig::new(config, Some(Arc::new(sc)), 1));
+        let mut server = Endpoint::new(EndpointConfig::new(config, Some(Arc::new(sc).into()), 1));
         let from: SocketAddr = "127.0.0.1:7000".parse().unwrap();
         let mut out = vec![0; 65536];
         let mut got = Vec::new();

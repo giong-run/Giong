@@ -437,6 +437,7 @@ impl Pki {
         }
     }
 
+    #[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
     fn acceptor(&self, mode: Ktls) -> TlsAcceptor {
         let key = PrivateKeyDer::from_pem_slice(self.key_pem.as_bytes()).unwrap();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -455,6 +456,7 @@ impl Pki {
     /// `Ktls::Auto` asks the kernel about every suite of the provider. With
     /// `resume` it takes up earlier sessions; without, every handshake is a
     /// full one.
+    #[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
     fn connector(
         &self,
         version: &'static rustls::SupportedProtocolVersion,

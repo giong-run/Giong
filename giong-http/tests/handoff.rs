@@ -332,6 +332,7 @@ fn read_response(r: &mut impl Read) -> std::io::Result<String> {
 
 const GET: &[u8] = b"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n";
 
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn tls_client(addr: SocketAddr, roots: RootCertStore) -> StreamOwned<ClientConnection, TcpStream> {
     let config =
         ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))

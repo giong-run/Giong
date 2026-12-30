@@ -132,6 +132,7 @@ fn streams_reset_before_they_are_taken_are_bounded() {
 /// new path is validated.
 #[cfg(feature = "unstable-native-quic")]
 #[test]
+#[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn a_client_that_moves_does_not_stop_the_worker() {
     use giong_quic::native::conn::Config;
     use giong_quic::native::endpoint;
