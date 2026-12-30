@@ -14,6 +14,7 @@
 //! asks to start and stop it.
 
 use std::future::{poll_fn, Future};
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
@@ -167,15 +168,15 @@ pub(crate) fn fill(s: &str, port: &str, model: &str) -> String {
 }
 
 /// A free TCP port on loopback, for `{port}`, kept for the engine's
-/// every start. It is taken from below the ephemeral range (20000 up to
-/// 32767, or to the start of Linux's range when that is lower), which the
-/// kernel never hands out for `bind(0)` or for outgoing connections, so it
+/// every start. It is one of [`ports_beside`] the ephemeral range, which the
+/// kernel hands out for `bind(0)` and for outgoing connections, so it
 /// stays free between starts unless a program asks for it by number; each
 /// start checks that ([`Launcher`]). A port given out before by this
 /// process is not given again.
 pub(crate) fn free_port() -> Result<u16, Error> {
     static GIVEN: Mutex<Vec<u16>> = Mutex::new(Vec::new());
-    let top = ephemeral_start().clamp(20_001, 32_768);
+    let ports = ports_beside(ephemeral());
+    let many = u32::from(ports.end() - ports.start()) + 1;
     let mut given = lock(&GIVEN);
     let mut seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -187,7 +188,7 @@ pub(crate) fn free_port() -> Result<u16, Error> {
         seed ^= seed << 13;
         seed ^= seed >> 17;
         seed ^= seed << 5;
-        let port = 20_000 + (seed % u32::from(top - 20_000)) as u16;
+        let port = ports.start() + (seed % many) as u16;
         if !given.contains(&port) && bind_exactly("127.0.0.1", port).is_ok() {
             given.push(port);
             return Ok(port);
@@ -195,17 +196,35 @@ pub(crate) fn free_port() -> Result<u16, Error> {
     }
     Err(Error::new(
         ErrorKind::Config,
-        format!("no free port on 127.0.0.1 between 20000 and {top} for an engine's {{port}}"),
+        format!(
+            "no free port on 127.0.0.1 between {} and {} for an engine's {{port}}",
+            ports.start(),
+            ports.end()
+        ),
     ))
 }
 
-/// The first port of the kernel's ephemeral range: Linux's own setting,
-/// else 49152 (macOS, Windows).
-fn ephemeral_start() -> u16 {
-    std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
-        .ok()
-        .and_then(|r| r.split_whitespace().next()?.parse().ok())
-        .unwrap_or(49_152)
+/// Ports from 20000 to 32767 that are not in the `ephemeral` range: those below
+/// it, else those above it. Where neither are a thousand, as with the
+/// `1024 65535` of many busy servers, all of them: such a port can be in use
+/// when its engine starts, but a few would not do for the engines.
+fn ports_beside(ephemeral: RangeInclusive<u16>) -> RangeInclusive<u16> {
+    const ALL: RangeInclusive<u16> = 20_000..=32_767;
+    let below = *ALL.start()..=ephemeral.start().saturating_sub(1).min(*ALL.end());
+    let above = ephemeral.end().saturating_add(1).max(*ALL.start())..=*ALL.end();
+    let enough = |ports: &RangeInclusive<u16>| ports.len() >= 1000;
+    [below, above].into_iter().find(enough).unwrap_or(ALL)
+}
+
+/// The kernel's ephemeral range: Linux's own setting, else from 49152 (macOS,
+/// Windows).
+fn ephemeral() -> RangeInclusive<u16> {
+    let set = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").ok();
+    let range = set.and_then(|r| {
+        let mut ends = r.split_whitespace().map(|end| end.parse().ok());
+        Some(ends.next()??..=ends.next()??)
+    });
+    range.unwrap_or(49_152..=u16::MAX)
 }
 
 /// Whether something already listens on the loopback `host:port` of a
@@ -899,5 +918,26 @@ mod tests {
     #[test]
     fn a_free_port_is_found() {
         assert_ne!(free_port().unwrap(), 0);
+    }
+
+    /// Also where the ephemeral range begins low: with one that began below
+    /// 20001 a single engine had a port.
+    #[test]
+    fn there_are_ports_for_many_engines_beside_every_ephemeral_range() {
+        for (ephemeral, ports) in [
+            (32_768..=60_999, 20_000..=32_767),
+            (49_152..=65_535, 20_000..=32_767),
+            (30_000..=60_999, 20_000..=29_999),
+            (21_000..=65_535, 20_000..=20_999),
+            (10_000..=25_000, 25_001..=32_767),
+            (1024..=4999, 20_000..=32_767),
+            // As busy servers have it, and gVisor.
+            (1024..=65_535, 20_000..=32_767),
+            (16_000..=65_535, 20_000..=32_767),
+            (20_001..=65_535, 20_000..=32_767),
+            (0..=0, 20_000..=32_767),
+        ] {
+            assert_eq!(ports_beside(ephemeral.clone()), ports, "{ephemeral:?}");
+        }
     }
 }
