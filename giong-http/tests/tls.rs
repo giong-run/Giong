@@ -442,7 +442,9 @@ fn what_the_client_acknowledged_is_known_over_tls() {
         while looks.0 != looks.2 {
             looks = (tcp(), Transport::acknowledged(&stream), tcp());
         }
-        assert!(looks.0.is_some(), "the handshake was acknowledged");
+        // gVisor has no such count, whatever was acknowledged.
+        let gvisor = std::env::var_os("GIONG_TEST_GVISOR").is_some();
+        assert_eq!(looks.0.is_some(), !gvisor, "the handshake was acknowledged");
         assert_eq!(looks.1, looks.0);
         assert_eq!(client.join().unwrap(), *b"hello");
     });
