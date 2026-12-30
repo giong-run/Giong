@@ -1,6 +1,6 @@
-//! What an application sees must not depend on the engine: every test
-//! here passes on quinn-proto; run them with `GIONG_QUIC_ENGINE=native`
-//! for the native one.
+//! What an application sees must not depend on the engine: every test here
+//! passes on both. They run on giong's own; `GIONG_QUIC_ENGINE=quinn` runs
+//! them on quinn-proto.
 
 use std::cell::RefCell;
 use std::future::Future;
@@ -22,7 +22,6 @@ struct Ends {
     client: Endpoint,
     cfg: ClientConfig,
     addr: SocketAddr,
-    #[cfg_attr(not(feature = "unstable-native-quic"), allow(dead_code))]
     ca: rustls::pki_types::CertificateDer<'static>,
 }
 
@@ -130,7 +129,6 @@ fn streams_reset_before_they_are_taken_are_bounded() {
 /// One small packet from another port of a client 40 ms away (a NAT that
 /// rebound it): the server's worker goes on with everything else while the
 /// new path is validated.
-#[cfg(feature = "unstable-native-quic")]
 #[test]
 #[allow(deprecated)] // *ring* alone: a peer without post-quantum groups
 fn a_client_that_moves_does_not_stop_the_worker() {

@@ -1638,6 +1638,9 @@ mod tests {
             (w * 122 / 100..w * 128 / 100).contains(&(sent * d)),
             "{sent}"
         );
+        // On a short path 1 ms is too long: 1.25 windows a round trip, for a
+        // 32nd of one.
+        assert_eq!(Pacer::batch(d, 960_000, 5 * MS, d), 37_500 / d * d);
     }
 
     fn counts(ect0: u64, ce: u64) -> Option<Ecn> {

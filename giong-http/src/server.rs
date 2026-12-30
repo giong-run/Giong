@@ -1084,8 +1084,7 @@ impl Server {
     /// `rescue_after`.
     ///
     /// `serve_h3` parks its connections too, on giong-quic's own engine
-    /// (`unstable-native-quic`), but not those with a QPACK table
-    /// (`qpack_table_size`).
+    /// (the default), but not those with a QPACK table (`qpack_table_size`).
     pub fn park_idle_after(mut self, after: Duration) -> Self {
         self.park_idle_after = crate::bounded(after);
         self

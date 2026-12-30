@@ -391,7 +391,6 @@ impl Tokens {
 /// than its senders. Loopback takes everything at once, so tests put this in
 /// front of it.
 #[cfg(test)]
-#[cfg_attr(not(feature = "unstable-native-quic"), allow(dead_code))]
 pub(crate) mod slow {
     use std::cell::Cell;
     use std::time::{Duration, Instant};
@@ -496,11 +495,14 @@ pub(crate) mod slow {
         Duration::from_nanos(bytes as u64 * 1_000_000_000 / RATE)
     }
 
-    /// When the socket will be empty, if it is this one.
-    fn busy(sock: &giong::net::UdpSocket) -> Option<Instant> {
+    /// How long the socket still takes from `now` on until it is empty, if it is
+    /// this one. The clock is read once for all that is asked: a thread may be
+    /// kept from its processor between two looks.
+    fn busy(sock: &giong::net::UdpSocket, now: Instant) -> Option<Duration> {
         let (port, busy) = BUSY.get()?;
-        let busy = STANDS.get().map_or(busy, |left| Instant::now() + left);
-        (sock.local_addr().unwrap().port() == port).then_some(busy)
+        let left = STANDS.get();
+        let left = left.unwrap_or_else(|| busy.saturating_duration_since(now));
+        (sock.local_addr().unwrap().port() == port).then_some(left)
     }
 
     pub(crate) fn says(bytes: usize) {
@@ -509,7 +511,7 @@ pub(crate) mod slow {
 
     /// What is still in it.
     pub(crate) fn queued(sock: &giong::net::UdpSocket) -> Option<usize> {
-        let left = leaves(busy(sock)?.saturating_duration_since(Instant::now()));
+        let left = leaves(busy(sock, Instant::now())?);
         Some(SAYS.get().unwrap_or(left))
     }
 
@@ -520,7 +522,7 @@ pub(crate) mod slow {
 
     /// It holds `bytes` from now on.
     pub(crate) fn resize(sock: &giong::net::UdpSocket, bytes: usize) {
-        if busy(sock).is_some() {
+        if busy(sock, Instant::now()).is_some() {
             HOLDS_NOW.set(bytes);
             HELD_LEAST.set(bytes.min(held_least()));
             HELD_MOST.set(bytes.max(held_most()));
@@ -531,12 +533,13 @@ pub(crate) mod slow {
     /// asks first when there is some gets it.
     pub(crate) async fn room(sock: &giong::net::UdpSocket, len: usize) {
         let mut waits = false;
-        while let Some(until) = busy(sock) {
+        loop {
             let now = Instant::now();
-            let (left, full) = (until.saturating_duration_since(now), time(holds()));
+            let Some(left) = busy(sock, now) else { break };
+            let full = time(holds());
             if left < full {
                 let port = sock.local_addr().unwrap().port();
-                BUSY.set(Some((port, until.max(now) + time(len))));
+                BUSY.set(Some((port, now + left + time(len))));
                 break;
             }
             if !waits {
@@ -640,7 +643,6 @@ mod tests {
     /// datagrams, as nobody reads the client's socket for a while. The
     /// endpoints are a tenant's, and what waits for the socket is not: it is to
     /// need none of the tenant's I/O slots.
-    #[cfg(feature = "unstable-native-quic")]
     fn on_both<F, Fut>(f: F)
     where
         F: Fn(crate::Endpoint, crate::Connection, crate::Connection) -> Fut + Copy + 'static,
@@ -650,7 +652,6 @@ mod tests {
     }
 
     /// The same with so many connections, each from a socket of its own.
-    #[cfg(feature = "unstable-native-quic")]
     fn on_both_with<const N: usize, F, Fut>(f: F)
     where
         F: Fn(crate::Endpoint, [(crate::Connection, crate::Connection); N]) -> Fut + Copy + 'static,
@@ -707,7 +708,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "unstable-native-quic")]
     async fn give(c: &crate::Connection, len: usize) {
         let mut tx = c.open_uni().await.unwrap();
         tx.write_chunk(vec![7; len].into()).await.unwrap();
@@ -715,7 +715,6 @@ mod tests {
         tx.acknowledged().await.unwrap();
     }
 
-    #[cfg(feature = "unstable-native-quic")]
     async fn take(c: &crate::Connection, len: usize) {
         let mut rx = c.accept_uni().await.unwrap();
         assert_eq!(rx.read_to_end(len).await.unwrap().len(), len);
@@ -810,13 +809,10 @@ mod tests {
         };
         giong::block_on(async move {
             let at = "127.0.0.1:0".parse().unwrap();
-            let bound = crate::proto::bind(at, None).unwrap();
-            check(bound.0.local_addr().unwrap().port());
-            #[cfg(feature = "unstable-native-quic")]
-            {
-                let bound = crate::drive::bind(at, None).unwrap();
-                check(bound.0.local_addr().unwrap().port());
-            }
+            let quinn = crate::proto::bind(at, None).unwrap();
+            check(quinn.0.local_addr().unwrap().port());
+            let native = crate::drive::bind(at, None).unwrap();
+            check(native.0.local_addr().unwrap().port());
         });
     }
 
@@ -842,7 +838,6 @@ mod tests {
                 );
             };
             check(&crate::proto::bind(at, None).unwrap().1);
-            #[cfg(feature = "unstable-native-quic")]
             check(&crate::drive::bind(at, None).unwrap().1);
         });
     }
@@ -914,7 +909,6 @@ mod tests {
     /// kept from its processor. If that is for long, the client's socket gets
     /// more at once than it has room for, and the kernel drops the rest.
     #[test]
-    #[cfg(feature = "unstable-native-quic")]
     fn a_full_socket_neither_reorders_nor_piles_up() {
         use crate::engine::Engine;
 
@@ -969,7 +963,7 @@ mod tests {
     /// A short answer does not wait behind what another connection has in
     /// line for a full socket.
     #[test]
-    #[cfg(all(feature = "unstable-native-quic", target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     fn a_short_answer_goes_past_what_waits() {
         let Some(own) = giong::block_on(async {
             let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1075,7 +1069,7 @@ mod tests {
     /// A worker with something else to do comes late to a socket that holds
     /// little: it is empty by then, and is to hold more.
     #[test]
-    #[cfg(all(feature = "unstable-native-quic", target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     fn a_driver_that_comes_late_gets_a_fuller_socket() {
         // Under ThreadSanitizer the socket is slower than that.
         const LATE: Duration = Duration::from_millis(if cfg!(giong_tsan) { 200 } else { 12 });

@@ -2294,6 +2294,10 @@ fn a_busy_runner_whose_state_was_deleted_is_found_again() {
         "src/main.rs",
         "fn main() { std::thread::sleep(std::time::Duration::from_secs(500)); }\n",
     );
+    // Before cargo makes it: it renames one of its own to that, also over an
+    // empty one made since, and a file on its way into that one has nowhere to
+    // go. What is there when cargo starts stays.
+    std::fs::create_dir_all(dir.join("target")).unwrap();
     let port = free_port();
     known_address(&dir, port);
     let found = |state: &str| {

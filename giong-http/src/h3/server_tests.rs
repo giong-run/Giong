@@ -2054,16 +2054,15 @@ fn an_encoder_stream_that_breaks_rfc_9204_closes_the_connection() {
 const ENGINE: &str = "GIONG_QUIC_ENGINE";
 
 fn native() -> bool {
-    std::env::var_os(ENGINE).is_some_and(|engine| engine == "native")
+    std::env::var_os(ENGINE).map_or(true, |engine| engine != "quinn")
 }
 
-/// All of these tests again, on Gióng's own QUIC engine, which a process
-/// chooses.
+/// All of these tests again, on quinn-proto, which a process chooses.
 #[test]
-fn on_the_native_quic_engine() {
-    if !native() {
+fn on_quinn_proto() {
+    if native() {
         let mut all = std::process::Command::new(std::env::current_exe().unwrap());
-        all.arg("h3::server_tests::").env(ENGINE, "native");
+        all.arg("h3::server_tests::").env(ENGINE, "quinn");
         assert!(all.status().unwrap().success());
     }
 }
@@ -2190,7 +2189,7 @@ fn a_connection_with_a_qpack_table_never_parks() {
 }
 
 #[test]
-fn a_connection_of_the_default_quic_engine_does_not_park() {
+fn a_connection_on_quinn_proto_does_not_park() {
     if native() {
         return;
     }

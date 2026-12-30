@@ -108,13 +108,14 @@ feature and keeps the old one; nothing is taken away in 1.x. Every other depende
 `prost`, `prost-types`, `libdeflater`) is private: giong can move to its next version in a minor release without
 anyone noticing. rustls in particular is kept out of `giong-tls`'s stable API for this
 reason; its types are reachable only through the `unstable-rustls` feature. The same holds
-for `giong-quic`, whose engine underneath (quinn-proto) never appears in its API either.
+for `giong-quic`: neither of its engines (its own, and quinn-proto) appears in its API.
 
 ## Rust version (MSRV)
 
 The libraries build with **Rust 1.80** and newer, checked by the `msrv` CI job, with three
-exceptions. giong-quic, and with it giong-http's `http3` feature, need **Rust 1.85**: the QUIC engine underneath, quinn-proto, needs it from the version that fixes
-a remote memory exhaustion (GHSA-4w2j-m93h-cj5j) on. giong-gateway's `jobs` feature needs
+exceptions. giong-quic, and with it giong-http's `http3` feature, need **Rust 1.85**: quinn-proto,
+the engine giong-quic keeps beside its own, needs it from the version that fixes a remote memory
+exhaustion (GHSA-4w2j-m93h-cj5j) on. giong-gateway's `jobs` feature needs
 **Rust 1.89**, for `std`'s file locks. The `allocator-api` feature of giong,
 giong-postgres and giong-mysql (`giong::arena::Arena` and the clients' `query_in`) needs
 **Rust 1.100**, the first release with a stable `Allocator` trait; it is off by default and

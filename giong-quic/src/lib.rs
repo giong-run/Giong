@@ -7,13 +7,12 @@
 //! spreads clients over the workers by their address. A connection then
 //! lives on one worker for its whole life, with no lock anywhere.
 //!
-//! The engine underneath is quinn-proto by default. A native engine built
-//! for io_uring and thread-per-core (encryption in place in the receive and
-//! send buffers, whole flights in one GSO send) lives in this crate behind
-//! this same API: with the `unstable-native-quic` feature, setting
-//! `GIONG_QUIC_ENGINE=native` runs it instead. Nothing of quinn-proto
-//! appears in this API, so making the native engine the default is
-//! invisible to users.
+//! The engine underneath is giong's own, built for io_uring and
+//! thread-per-core: encryption in place in the receive and send buffers,
+//! whole flights in one GSO send. quinn-proto, the engine of earlier
+//! releases, is still there behind this same API: `GIONG_QUIC_ENGINE=quinn` in the
+//! environment of a process runs its endpoints on it. Nothing of either
+//! appears in this API.
 //!
 //! ```no_run
 //! # fn main() -> std::io::Result<()> {
@@ -50,12 +49,11 @@ mod common;
 mod config;
 mod crypto;
 mod depth;
-#[cfg(feature = "unstable-native-quic")]
 mod drive;
 mod engine;
 mod error;
-/// The native engine, work in progress. Public only for its tests and fuzz
-/// target: not part of the API, and outside the semver promise.
+/// giong's own engine. Public only for its tests and fuzz targets: not part
+/// of the API, and outside the semver promise.
 #[doc(hidden)]
 pub mod native;
 mod pq;
@@ -276,8 +274,7 @@ impl Connection {
     /// only says it comes from another address does not change it, as anyone
     /// can write any address on a packet. A client that has moved and does
     /// not answer from there so keeps its old address, though what it sends
-    /// is still read: from eight such addresses in a row, and one more each
-    /// second. Past that it is dropped.
+    /// is still read.
     ///
     /// An endpoint bound to `[::]` has an IPv4 peer mapped into IPv6
     /// (`::ffff:192.0.2.1`): [`IpAddr::to_canonical`] gives the IPv4 address.

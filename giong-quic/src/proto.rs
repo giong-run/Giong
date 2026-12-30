@@ -1884,7 +1884,7 @@ impl Shared {
 
     /// A turn as the task has that sends for a full socket. The connection
     /// that had slot `h` before was in line.
-    #[cfg(all(test, feature = "unstable-native-quic"))]
+    #[cfg(test)]
     pub(crate) fn turn_in_line(&self, h: usize) {
         let sock = self.sock();
         let mut st = self.st.borrow_mut();
@@ -1895,7 +1895,7 @@ impl Shared {
 
     /// Has the driver panic once it has read what comes next, and before it
     /// tells anybody of that.
-    #[cfg(all(test, feature = "unstable-native-quic"))]
+    #[cfg(test)]
     pub(crate) fn break_driver_reading(&self) {
         self.st.borrow_mut().broken = true;
     }
@@ -1992,7 +1992,7 @@ impl Shared {
     }
 
     /// STREAM frames that came on connection `h`.
-    #[cfg(all(test, feature = "unstable-native-quic"))]
+    #[cfg(test)]
     pub(crate) fn stream_frames(&self, h: usize) -> u64 {
         self.st.borrow_mut().conn(h).c.stats().frame_rx.stream
     }
@@ -2751,13 +2751,18 @@ mod tests {
         (server_tls, client_tls)
     }
 
+    /// An endpoint on this engine, whichever the process chose: a client's
+    /// without a configuration.
+    fn endpoint(server: Option<&crate::ServerConfig>) -> crate::Endpoint {
+        let bound = super::bind("127.0.0.1:0".parse().unwrap(), server).unwrap();
+        crate::Endpoint {
+            sh: crate::engine::start(bound),
+        }
+    }
+
     /// An echo server on this worker: its address.
     fn echo_server(server_tls: rustls::ServerConfig) -> std::net::SocketAddr {
-        let server = crate::Endpoint::server(
-            "127.0.0.1:0".parse().unwrap(),
-            crate::ServerConfig::new(server_tls).unwrap(),
-        )
-        .unwrap();
+        let server = endpoint(Some(&crate::ServerConfig::new(server_tls).unwrap()));
         let addr = server.local_addr().unwrap();
         giong::spawn(async move {
             while let Some(conn) = server.accept().await {
@@ -2780,7 +2785,7 @@ mod tests {
             .recv_buffers(64, giong::net::GRO_RECV_BUFFER)
             .block_on(async move {
                 let addr = echo_server(server_tls);
-                let client = crate::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+                let client = endpoint(None);
                 let config = crate::ClientConfig::new(client_tls).unwrap();
                 let mut idle = Vec::new();
                 for _ in 0..100 {
@@ -2799,7 +2804,10 @@ mod tests {
                 // them at every wake of the drivers was over 400 looks a
                 // round trip.
                 let looks = (LOOKS.with(Cell::get) - before) / 100;
-                assert!(looks < 40, "{looks} looks at deadlines a round trip");
+                assert!(
+                    (1..40).contains(&looks),
+                    "{looks} looks at deadlines a round trip"
+                );
                 drop(idle);
             })
             .unwrap();
@@ -2812,7 +2820,7 @@ mod tests {
             .recv_buffers(64, giong::net::GRO_RECV_BUFFER)
             .block_on(async move {
                 let addr = echo_server(server_tls);
-                let client = crate::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+                let client = endpoint(None);
                 let config = crate::ClientConfig::new(client_tls).unwrap();
                 let conn = client.connect(addr, "localhost", &config).await.unwrap();
                 giong::time::sleep(Duration::from_millis(100)).await;
@@ -2828,7 +2836,7 @@ mod tests {
                 // in, the stream's answer out).
                 let turns = (TURNS.with(Cell::get) - turns) / 100;
                 assert!(
-                    turns <= TURNS_A_ROUND_TRIP,
+                    (1..=TURNS_A_ROUND_TRIP).contains(&turns),
                     "{turns} driver turns a round trip"
                 );
                 // A socket with room takes every send in the driver's own
@@ -4503,7 +4511,7 @@ mod tests {
     /// A client over the network gets one of the server's places, which are
     /// all taken.
     async fn gets_a_place(sh: &Rc<Shared>, cc: &crate::ClientConfig) -> crate::Connection {
-        let client = crate::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let client = endpoint(None);
         let to = sh.local_addr().unwrap();
         let conn = client.connect(to, "localhost", cc).await.unwrap();
         let st = sh.st.borrow();
@@ -4522,7 +4530,7 @@ mod tests {
         use crate::native::packet;
         giong::block_on(async {
             let (sh, cc) = server_with(4);
-            let client = crate::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let client = endpoint(None);
             let long = Duration::from_secs(10);
             for len in [1143, 1200] {
                 let wire = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -4613,7 +4621,7 @@ mod tests {
     fn early_connections_that_go_no_further_give_way() {
         giong::block_on(async {
             let (sh, cc) = server_with(4);
-            let client = crate::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let client = endpoint(None);
             let to = sh.local_addr().unwrap();
             let mut taken = Vec::new();
             for port in 1..=4 {
@@ -4707,7 +4715,7 @@ mod tests {
     fn a_closed_endpoint_passes_on_a_whole_first_flight() {
         giong::block_on(async {
             let (sh, cc) = server_with(4);
-            let client = crate::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let client = endpoint(None);
             let to = sh.local_addr().unwrap();
             let _conn = client.connect(to, "localhost", &cc).await.unwrap();
             let h = sh.accept().await.unwrap();
@@ -4849,7 +4857,7 @@ mod tests {
     fn one_the_application_closed_goes_before_a_handshake() {
         giong::block_on(async {
             let (sh, cc) = server_with(2);
-            let client = crate::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let client = endpoint(None);
             let to = sh.local_addr().unwrap();
             let _conn = client.connect(to, "localhost", &cc).await.unwrap();
             let h = sh.accept().await.unwrap();
@@ -4899,7 +4907,7 @@ mod tests {
         giong::block_on(async {
             let (sh, cc) = server_with(4);
             first_flight(&sh, &cc, "203.0.113.66:1");
-            let client = crate::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let client = endpoint(None);
             let to = sh.local_addr().unwrap();
             let _conn = client.connect(to, "localhost", &cc).await.unwrap();
             assert!(sh.accept().await.is_some());
@@ -4936,7 +4944,6 @@ mod tests {
         assert_eq!(handshake_end(&[]), None);
     }
 
-    #[cfg(feature = "unstable-native-quic")]
     mod strangers {
         use super::super::*;
         use crate::native::conn::tests::strangers::{self, Sent};

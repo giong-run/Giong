@@ -1,9 +1,7 @@
 //! A silent connection put away with its streams (`Connection::park`), as
 //! giong-http does with an idle HTTP/3 connection: what wakes it, and that
-//! nothing is lost meanwhile. Gióng's own engine only, which a process
-//! chooses: the tests do nothing but in the one that `on_the_native_engine`
-//! starts.
-#![cfg(feature = "unstable-native-quic")]
+//! nothing is lost meanwhile. Gióng's own engine only: on quinn-proto the
+//! tests do nothing.
 
 use std::future::{poll_fn, Future};
 use std::pin::pin;
@@ -128,7 +126,7 @@ fn put_away(conn: Connection, send: SendStream, mut recv: RecvStream, bell: &Arc
 const ENGINE: &str = "GIONG_QUIC_ENGINE";
 
 fn native() -> bool {
-    std::env::var_os(ENGINE).is_some_and(|engine| engine == "native")
+    std::env::var_os(ENGINE).is_none_or(|engine| engine != "quinn")
 }
 
 fn run<F: Future<Output = ()>>(test: impl FnOnce() -> F) {
@@ -141,14 +139,6 @@ fn run<F: Future<Output = ()>>(test: impl FnOnce() -> F) {
 }
 
 const LONG: Duration = Duration::from_secs(30);
-
-#[test]
-fn on_the_native_engine() {
-    if !native() {
-        let mut all = std::process::Command::new(std::env::current_exe().unwrap());
-        assert!(all.env(ENGINE, "native").status().unwrap().success());
-    }
-}
 
 #[test]
 fn what_the_peer_sends_on_a_stream_wakes_a_connection_put_away() {
