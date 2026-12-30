@@ -3124,37 +3124,52 @@ mod files {
         assert_eq!(std::fs::read_dir(&ro).unwrap().count(), 1);
     }
 
-    /// Runs `work` on a thread that has a working directory of its own, which
-    /// another thread switches between `a` and `b` the whole time.
+    /// Runs the test `files::name` in a process of its own, for what belongs
+    /// to a whole process. True in that process, which is to do the test, and
+    /// false in this one once it has passed there.
     #[cfg(target_os = "linux")]
-    fn between<T: Send + 'static>(a: &Path, b: &Path, work: impl FnOnce() -> T + Send) -> T {
+    fn in_a_process_of_its_own(name: &str) -> bool {
+        const CHILD: &str = "GIONG_GRANT_ESCAPE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let name = format!("files::{name}");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        let why = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && said.contains("1 passed"),
+            "child failed: {said}\n{why}"
+        );
+        eprint!("{why}");
+        false
+    }
+
+    /// Runs `work` while another thread switches the working directory of the
+    /// process between `a` and `b`: in a process of its own.
+    #[cfg(target_os = "linux")]
+    fn between<T>(a: &Path, b: &Path, work: impl FnOnce() -> T) -> T {
         let dirs = [a, b];
-        std::thread::scope(|threads| {
-            let worker = threads.spawn(|| {
-                // SAFETY: from here on this thread, and those it starts,
-                // share no working directory with the rest of the process.
-                assert_eq!(unsafe { libc::unshare(libc::CLONE_FS) }, 0);
-                std::env::set_current_dir(dirs[0]).unwrap();
-                let done = AtomicBool::new(false);
-                std::thread::scope(|threads| {
-                    threads.spawn(|| {
-                        for dir in dirs.iter().cycle() {
-                            if done.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            std::env::set_current_dir(dir).unwrap();
-                        }
-                    });
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
-                    done.store(true, Ordering::Relaxed);
-                    result
-                })
+        std::env::set_current_dir(a).unwrap();
+        let done = AtomicBool::new(false);
+        let result = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                for dir in dirs.iter().cycle() {
+                    if done.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::env::set_current_dir(dir).unwrap();
+                }
             });
-            match worker.join().unwrap() {
-                Ok(result) => result,
-                Err(payload) => std::panic::resume_unwind(payload),
-            }
-        })
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            done.store(true, Ordering::Relaxed);
+            result
+        });
+        result.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
     }
 
     /// The directory that the process works in is gone (a deploy removed the
@@ -3164,6 +3179,9 @@ mod files {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_directory_that_is_gone_leads_nowhere() {
+        if !in_a_process_of_its_own("a_directory_that_is_gone_leads_nowhere") {
+            return;
+        }
         let t = Tree::new("cwd-gone");
         let gone = t.base.join("gone");
         std::fs::create_dir(&gone).unwrap();
@@ -3176,29 +3194,20 @@ mod files {
             refused(read);
         };
         let audit = Grant::builder("audit").audit().build().unwrap();
-        std::thread::scope(|threads| {
-            let worker = threads.spawn(|| {
-                // SAFETY: from here on this thread, and those it starts,
-                // share no working directory with the rest of the process.
-                assert_eq!(unsafe { libc::unshare(libc::CLONE_FS) }, 0);
-                std::env::set_current_dir(&gone).unwrap();
-                std::fs::remove_dir(&gone).unwrap();
-                std::env::current_dir().expect_err("the directory is gone");
-                giong::block_on(async {
-                    t.read_write().scope(tries).await;
-                    let outer = t.read_write();
-                    outer.scope(|| audit.scope(tries)).await;
-                    // Alone it refuses nothing, and the path is used as it is.
-                    // (On epoll a thread for blocking work opens it, which
-                    // may have the working directory of the tests.)
-                    let read = audit.scope(|| fs::read("../outside/victim.txt"));
-                    match read.await {
-                        Ok(read) => assert_eq!(read, b"victim"),
-                        Err(e) => assert!(!grant::is_refusal(&e), "{e}"),
-                    }
-                });
-            });
-            worker.join().unwrap();
+        std::env::set_current_dir(&gone).unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+        std::env::current_dir().expect_err("the directory is gone");
+        giong::block_on(async {
+            t.read_write().scope(tries).await;
+            let outer = t.read_write();
+            outer.scope(|| audit.scope(tries)).await;
+            // Alone it refuses nothing, and the path is used as it is: Linux
+            // still knows what the directory was in.
+            let read = audit.scope(|| fs::read("../outside/victim.txt"));
+            match read.await {
+                Ok(read) => assert_eq!(read, b"victim"),
+                Err(e) => assert!(!grant::is_refusal(&e), "{e}"),
+            }
         });
         t.check_outside();
     }
@@ -3211,6 +3220,11 @@ mod files {
         use giong::net::UnixStream;
         use std::os::unix::net::UnixListener;
 
+        if !in_a_process_of_its_own(
+            "a_change_of_directory_during_a_connect_reaches_no_other_socket",
+        ) {
+            return;
+        }
         let t = Tree::new("chdir-connect");
         let [granted, other] = [&t.inside, &t.outside].map(|dir| {
             let listener = UnixListener::bind(dir.join("s")).unwrap();
@@ -3246,6 +3260,11 @@ mod files {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_change_of_directory_during_an_open_gives_no_root_another_name() {
+        if !in_a_process_of_its_own(
+            "a_change_of_directory_during_an_open_gives_no_root_another_name",
+        ) {
+            return;
+        }
         let t = Tree::new("chdir-root");
         let g = Grant::builder("two")
             .files(&t.inside, Access::ReadWrite)
@@ -3886,27 +3905,22 @@ mod files {
         // In a process of its own: ThreadSanitizer knows one table for each
         // process, and what another test closes would be this one's by the
         // number.
-        const CHILD: &str = "GIONG_OWN_TABLE_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "files::a_thread_with_its_own_descriptors_binds_in_its_own_directory",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            let (said, why) = (
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr),
-            );
-            assert!(
-                out.status.success() && said.contains("1 passed"),
-                "child failed: {said}\n{why}"
-            );
+        let name = "a_thread_with_its_own_descriptors_binds_in_its_own_directory";
+        if !in_a_process_of_its_own(name) {
             return;
+        }
+        // SAFETY: a thread that has no descriptor, and ends.
+        let alone = || match unsafe { libc::unshare(libc::CLONE_FILES) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        };
+        match std::thread::spawn(alone).join().unwrap() {
+            // As by Docker's own seccomp profile.
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
+                eprintln!("left out: unshare(CLONE_FILES) is not allowed here");
+                return;
+            }
+            may => may.unwrap(),
         }
         let t = Tree::new("own-table");
         let (alone, start) = std::sync::mpsc::channel();
