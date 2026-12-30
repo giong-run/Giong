@@ -3488,6 +3488,9 @@ impl Sim {
         let (before, conns) = (self.packets, self.next_k as u64 + 1);
         let asked_before = asked(self);
         let done = self.done.len();
+        // (One may have come late: its client asked and asked. It is counted
+        // here too, as it may be over, idle, before the rest is.)
+        let late = !self.unfinished().is_empty();
         let rest = Duration::from_secs(60);
         self.until(self.now + rest);
         // (With each challenge of quinn-proto's an answer, an ACK of it and
@@ -3508,8 +3511,7 @@ impl Sim {
             .min()
             .map_or(1.0, |t| rest.as_secs_f64() / t.as_secs_f64());
         let most = conns * (60 + (every * 12.0) as u64);
-        // (One may have come late: its client asked and asked.)
-        let late = !self.unfinished().is_empty() || self.done.len() > done;
+        let late = late || !self.unfinished().is_empty() || self.done.len() > done;
         trace!(self, "at rest {said} datagrams of {most}, {conns} {every}");
         assert!(
             said <= most || late,
