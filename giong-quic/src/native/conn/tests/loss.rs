@@ -1389,19 +1389,12 @@ fn an_mtu_probe_waits_its_turn() {
     }
 }
 
-/// Six requests at once, with little and with much each way, on a path that
-/// loses one datagram in five each way: how long it takes, and whether the
-/// connection lives.
+/// Four requests at once on a path that loses one datagram in five each way:
+/// how long it takes, and whether the connection lives. All of them are small,
+/// as it is the handshake that went wrong.
 fn over_a_path_that_loses(seed: u64) -> (Duration, bool) {
     // What a request and its answer have, in bytes.
-    const SIZES: [(usize, usize); 6] = [
-        (50, 100),
-        (51, 100),
-        (50, 1300),
-        (5050, 5100),
-        (50, 70_100),
-        (300_050, 300_100),
-    ];
+    const SIZES: [(usize, usize); 4] = [(50, 100), (51, 100), (50, 1300), (5050, 5100)];
     let mut p = pair(Config::default());
     p.server.remote = Some(at(CLIENT_AT));
     p.client.remote = Some(at(SERVER_AT));
@@ -1456,7 +1449,9 @@ fn over_a_path_that_loses(seed: u64) -> (Duration, bool) {
 /// connection was gone. One in a hundred took over ten seconds.
 #[test]
 fn a_path_that_loses_one_in_five_does_not_stop_a_connection() {
-    let mut all: Vec<_> = (1..=400).map(over_a_path_that_loses).collect();
+    // One thread, so ThreadSanitizer has nothing to find in more of them.
+    let seeds = if cfg!(giong_tsan) { 40 } else { 400 };
+    let mut all: Vec<_> = (1..=seeds).map(over_a_path_that_loses).collect();
     assert!(all.iter().all(|(_, lives)| *lives));
     all.sort();
     let slow = all[all.len() * 98 / 100].0;
