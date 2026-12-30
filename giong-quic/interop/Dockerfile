@@ -4,7 +4,7 @@
 #
 #   RUSTFLAGS="--cfg giong_quic_interop" \
 #       cargo build --release -p giong-http --example qns \
-#       --features http3,client,giong-quic/unstable-native-quic
+#       --features http3,client
 #
 # ENGINE picks the QUIC engine: `native` (giong's own) or `quinn`
 # (quinn-proto).

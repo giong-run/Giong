@@ -1,10 +1,9 @@
-//! The engine behind the public API: quinn-proto (`proto`), or, with the
-//! `unstable-native-quic` feature and `GIONG_QUIC_ENGINE=native` in the
-//! environment, giong's own (`drive`). A value this build has no engine for
-//! is refused, so that nobody measures or tests the other one without
-//! knowing. Both keep one endpoint per worker
-//! and the same handle model: a connection is a slot `h` in its
-//! endpoint, a stream a [`Sid`] in its connection.
+//! The engine behind the public API: giong's own (`drive`), or quinn-proto
+//! (`proto`) with `GIONG_QUIC_ENGINE=quinn` in the environment. A value that
+//! names neither is refused, so that nobody measures or tests the other one
+//! without knowing. Both keep one endpoint per worker and the same handle
+//! model: a connection is a slot `h` in its endpoint, a stream a [`Sid`] in
+//! its connection.
 
 use std::cell::RefCell;
 use std::ffi::OsStr;
@@ -22,7 +21,6 @@ use giong::net::UdpSocket;
 use giong::JoinError;
 
 use crate::config::{ClientConfig, ServerConfig};
-#[cfg(feature = "unstable-native-quic")]
 use crate::drive;
 use crate::proto;
 use crate::route::Route;
@@ -48,7 +46,6 @@ pub(crate) enum Dir {
 #[derive(Clone)]
 pub(crate) enum Engine {
     Quinn(Rc<proto::Shared>),
-    #[cfg(feature = "unstable-native-quic")]
     Native(Rc<drive::Shared>),
 }
 
@@ -143,16 +140,12 @@ pub(crate) fn native() -> io::Result<bool> {
     asks_for_native(std::env::var_os("GIONG_QUIC_ENGINE").as_deref())
 }
 
-/// What `GIONG_QUIC_ENGINE` says, refused with `GIONG-E3601` when this
-/// build has no such engine.
+/// What `GIONG_QUIC_ENGINE` says, refused with `GIONG-E3601` when it names
+/// no engine.
 fn asks_for_native(value: Option<&OsStr>) -> io::Result<bool> {
     match value.map(OsStr::to_str) {
-        None | Some(Some("" | "quinn")) => Ok(false),
-        Some(Some("native")) if cfg!(feature = "unstable-native-quic") => Ok(true),
-        Some(Some("native")) => Err(crate::error::config(
-            "GIONG_QUIC_ENGINE=native, and this build has no native engine",
-            "enable giong-quic's feature `unstable-native-quic`, or unset GIONG_QUIC_ENGINE",
-        )),
+        None | Some(Some("" | "native")) => Ok(true),
+        Some(Some("quinn")) => Ok(false),
         Some(_) => Err(crate::error::config(
             "GIONG_QUIC_ENGINE names no engine",
             "set it to `native` or `quinn`, or unset it",
@@ -196,7 +189,6 @@ macro_rules! each {
     ($self:expr, $sh:ident => $e:expr) => {
         match $self {
             Engine::Quinn($sh) => $e,
-            #[cfg(feature = "unstable-native-quic")]
             Engine::Native($sh) => $e,
         }
     };
@@ -206,7 +198,6 @@ impl Engine {
     /// Binds a server endpoint with `config`, a client's without.
     pub(crate) fn bind(addr: SocketAddr, config: Option<&ServerConfig>) -> io::Result<Current> {
         if native()? {
-            #[cfg(feature = "unstable-native-quic")]
             return Ok(start(drive::bind(addr, config)?));
         }
         Ok(start(proto::bind(addr, config)?))
@@ -216,9 +207,7 @@ impl Engine {
     pub(crate) fn is(&self, other: &Self) -> bool {
         match (self, other) {
             (Engine::Quinn(a), Engine::Quinn(b)) => Rc::ptr_eq(a, b),
-            #[cfg(feature = "unstable-native-quic")]
             (Engine::Native(a), Engine::Native(b)) => Rc::ptr_eq(a, b),
-            #[cfg(feature = "unstable-native-quic")]
             _ => false,
         }
     }
@@ -245,7 +234,6 @@ impl Engine {
         let to = reach(self.local_addr()?, to)?;
         match self {
             Engine::Quinn(sh) => sh.connect(config.to_proto()?, to, name, early).await,
-            #[cfg(feature = "unstable-native-quic")]
             Engine::Native(sh) => sh.connect(config, to, name, early).await,
         }
     }
@@ -275,7 +263,6 @@ impl Engine {
                 };
                 sh.stream(h, open, dir).await
             }
-            #[cfg(feature = "unstable-native-quic")]
             Engine::Native(sh) => sh.stream(h, open, dir).await,
         }
     }
@@ -295,7 +282,6 @@ impl Engine {
     pub(crate) async fn stopped(&self, h: usize, s: Sid, reset: bool) -> io::Result<u64> {
         match self {
             Engine::Quinn(sh) => sh.stopped(h, s, reset).await,
-            #[cfg(feature = "unstable-native-quic")]
             Engine::Native(sh) => sh.stopped(h, s).await,
         }
     }
@@ -346,7 +332,6 @@ impl Engine {
 }
 
 /// Connections put away with their handles.
-#[cfg_attr(not(feature = "unstable-native-quic"), allow(unused_variables))]
 impl Engine {
     /// Whether [`park`](Self::park) can be asked for. Not of quinn-proto: it
     /// keeps nearly all that a silent connection holds, too much for the rest
@@ -358,7 +343,6 @@ impl Engine {
     pub(crate) fn park(&self, h: usize, waker: &std::task::Waker) {
         match self {
             Engine::Quinn(_) => unreachable!("it cannot park"),
-            #[cfg(feature = "unstable-native-quic")]
             Engine::Native(sh) => sh.park(h, waker),
         }
     }
@@ -366,7 +350,6 @@ impl Engine {
     pub(crate) fn unpark(&self, h: usize, streams: impl Iterator<Item = u64>) {
         match self {
             Engine::Quinn(_) => unreachable!("it cannot park"),
-            #[cfg(feature = "unstable-native-quic")]
             Engine::Native(sh) => sh.unpark(h, streams),
         }
     }
@@ -374,7 +357,6 @@ impl Engine {
     pub(crate) fn abandon(&self, h: usize) {
         match self {
             Engine::Quinn(_) => unreachable!("it cannot park"),
-            #[cfg(feature = "unstable-native-quic")]
             Engine::Native(sh) => sh.abandon(h),
         }
     }
@@ -433,17 +415,12 @@ mod tests {
     }
 
     #[test]
-    fn an_engine_this_build_does_not_have_is_refused() {
+    fn a_name_of_no_engine_is_refused() {
         let ask = |v: &str| asks_for_native(Some(OsStr::new(v)));
-        assert!(!asks_for_native(None).unwrap());
-        assert!(!ask("").unwrap());
+        assert!(asks_for_native(None).unwrap());
+        assert!(ask("").unwrap());
+        assert!(ask("native").unwrap());
         assert!(!ask("quinn").unwrap());
-        if cfg!(feature = "unstable-native-quic") {
-            assert!(ask("native").unwrap());
-        } else {
-            let e = ask("native").unwrap_err();
-            assert!(e.to_string().contains("unstable-native-quic"), "{e}");
-        }
         let e = ask("Native").unwrap_err();
         assert!(e.to_string().contains("GIONG-E3601"), "{e}");
     }
@@ -482,7 +459,6 @@ mod tests {
         type Bind = fn(SocketAddr, Option<&ServerConfig>) -> io::Result<Current>;
         let engines: &[Bind] = &[
             |addr, server| Ok(start(proto::bind(addr, server)?)),
-            #[cfg(feature = "unstable-native-quic")]
             |addr, server| Ok(start(drive::bind(addr, server)?)),
         ];
         for bind in engines {
@@ -1051,7 +1027,6 @@ mod tests {
             let to = server.local_addr().unwrap();
             match client.engine() {
                 Engine::Quinn(_) => lost(proto::bind(any, None).unwrap(), to, &config).await,
-                #[cfg(feature = "unstable-native-quic")]
                 Engine::Native(_) => lost(drive::bind(any, None).unwrap(), to, &config).await,
             }
         });

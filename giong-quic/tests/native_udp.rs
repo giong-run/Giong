@@ -1,11 +1,9 @@
-//! The native engine (`giong_quic::native`, work in progress) over real UDP
+//! The native engine (`giong_quic::native`) over real UDP
 //! sockets on giong: our client and our server on loopback, each in its own
 //! task, a stream echoed through them.
 //!
 //! The windows are the default ones, so a burst can overflow a socket's
 //! receive buffer: what loopback drops, loss recovery sends again.
-
-#![cfg(feature = "unstable-native-quic")]
 
 use std::net::SocketAddr;
 use std::sync::Arc;

@@ -19,9 +19,8 @@
 #       giong-epoll   giong with the offloads on the epoll driver.
 #       giong-quic    the giong-quic crate (what users run): one task per
 #                     connection and per stream, write_all from a slice.
-#       giong-native  the same server on giong's own QUIC engine instead of
-#                     quinn-proto (unstable-native-quic,
-#                     GIONG_QUIC_ENGINE=native).
+#       giong-native  the same server on giong's own QUIC engine, the
+#                     default one (GIONG_QUIC_ENGINE=native).
 #       quinn-copy    quinn writing with write_all from a slice too, so the
 #                     copy into quinn-proto matches giong-quic's (quinn's
 #                     default here is the zero-copy write_chunk).
@@ -74,10 +73,10 @@ server_cmd() {
     giong-plain) echo "$BIN/server-proto-giong --offload 0" ;;
     giong) echo "$BIN/server-proto-giong --offload 1" ;;
     giong-epoll) echo "$BIN/server-proto-giong --offload 1 --epoll 1" ;;
-    giong-quic) echo "$BIN/server-giong-quic" ;;
+    giong-quic) echo "env GIONG_QUIC_ENGINE=quinn $BIN/server-giong-quic" ;;
     giong-native) echo "env GIONG_QUIC_ENGINE=native $BIN/server-giong-quic" ;;
     quinn-copy) echo "$BIN/server-quinn --copy 1" ;;
-    giong-quic-chunk) echo "$BIN/server-giong-quic --chunk 1" ;;
+    giong-quic-chunk) echo "env GIONG_QUIC_ENGINE=quinn $BIN/server-giong-quic --chunk 1" ;;
     giong-native-chunk) echo "env GIONG_QUIC_ENGINE=native $BIN/server-giong-quic --chunk 1" ;;
   esac
 }

@@ -487,7 +487,7 @@ jobs:
             c3c5f497153f4ba81f82023791ba7f9a4bc46d4141211e614196f141c5996830 h3spec
           chmod +x h3spec
       # Once on each QUIC engine: quinn-proto's and giong's own.
-      - run: cargo build --release -p giong-http --features http3,giong-quic/unstable-native-quic --example h3
+      - run: cargo build --release -p giong-http --features http3 --example h3
       # 0-RTT on, so h3spec's 0-RTT case runs too. A case h3spec cannot
       # run is reported "pending" with exit status 0: that fails the job,
       # the same as a failure, so no case goes quietly unchecked.
@@ -561,12 +561,12 @@ jobs:
           scripts/ci-net.sh retry -n 4 -t 300 -- "$RUNNER_TEMP/aioquic/bin/pip" install -q \
             --require-hashes --only-binary=:all: -r scripts/interop/requirements.txt
       - run: >
-          cargo build --release -p giong-http --features http3,client,giong-quic/unstable-native-quic
+          cargo build --release -p giong-http --features http3,client
           --example h3 --example h3_get
       - name: Run the interop checks
         run: PYTHON="$RUNNER_TEMP/aioquic/bin/python" CHROME=google-chrome scripts/h3-interop.sh
-      - name: Run them on the native QUIC engine
-        run: PYTHON="$RUNNER_TEMP/aioquic/bin/python" CHROME=google-chrome GIONG_QUIC_ENGINE=native scripts/h3-interop.sh
+      - name: Run them on quinn-proto
+        run: PYTHON="$RUNNER_TEMP/aioquic/bin/python" CHROME=google-chrome GIONG_QUIC_ENGINE=quinn scripts/h3-interop.sh
 
   # The database crates against the other server versions they support; the
   # jobs above use the runner's PostgreSQL 16, MySQL 8.0 and Ubuntu's Redis
@@ -1381,8 +1381,8 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       # As in the `test` job: every runtime of the tests gets io_uring.
       - run: ulimit -l && sudo prlimit --pid $$ --memlock=unlimited:unlimited && ulimit -l && cargo test --all-features
-      # The tests of the public API again on the native engine.
-      - run: sudo prlimit --pid $$ --memlock=unlimited:unlimited && GIONG_QUIC_ENGINE=native cargo test --all-features --tests
+      # The tests of the public API again on quinn-proto.
+      - run: sudo prlimit --pid $$ --memlock=unlimited:unlimited && GIONG_QUIC_ENGINE=quinn cargo test --all-features --tests
 
   # musl, the C library of Alpine and of static Linux binaries: what differs
   # from glibc is only seen by building for it (recvmmsg takes an unsigned

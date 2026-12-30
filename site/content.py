@@ -456,8 +456,8 @@ SCOREBOARD = dict(
         ("HTTPS", "giong-http + giong-tls", "axum + rustls",
          393.2, 304.2, "393.2k", "304.2k", "1.3×", "requests/s, 27-byte answers, bare metal", "bench/tls.sh"),
         ("HTTP/3", "giong-http", "h3 on quinn",
-         395.7, 307.6, "395.7k", "307.6k", "1.3×", "requests/s, 27-byte answers, bare metal",
-         "bench/results/bare-metal-epyc-4345p/linux-7.0/1.5.x/README.md"),
+         466.6, 306.5, "466.6k", "306.5k", "1.5×", "requests/s, 27-byte answers, bare metal",
+         "bench/results/quic/two-machines-2026-12/README.md"),
         ("Routing and JSON", "giong-web", "axum",
          152.5, 118.3, "152.5k", "118.3k", "1.3×", "requests/s", "bench/web.sh"),
         ("Redis", "giong-redis", "redis-rs",
@@ -479,14 +479,13 @@ SCOREBOARD = dict(
         "than reqwest, and posts it over TLS 8% slower.",
         "**WebSocket.** Bun holds an idle one in 0.99 KB against giong's 1.25, and sends bursts to a "
         "thousand subscribers at almost twice the rate.",
-        "**QUIC.** On one bare-metal core quinn moves 14.8 Gbit/s in bulk and a test server on giong's sockets 10.5, "
-        "and quinn answers 680k small requests/s against 498k. giong-quic's own raw streams have been measured only "
-        "in a VM: level on small requests, and in bulk, both sending with `write_chunk`, 5% behind quinn over one "
-        "connection and 12% to 14% ahead over four (with `write_all` on both sides 24% behind, and 3% to 8% ahead).",
+        "**QUIC.** Between two bare-metal machines giong-quic is 4% to 7% slower than quinn where every tenth packet is "
+        "lost, and 5% slower on a clean path of 20 ms. Without a delay it is ahead: 762k small requests/s against 699k "
+        "on one core, and 19.1 Gbit/s in bulk against 14.5.",
     ],
     foot=("In the HTTP/2 and HTTPS rows axum has a router and serialises with serde, and giong-http returns a "
           "fixed string; the upload and routing rows compare like with like. On 8 KB answers HTTP/2 is 2.4 times axum and "
-          "HTTP/3 level with quinn. deadpool gives every statement a connection of its own; giong-postgres sends "
+          "HTTP/3 1.3 times quinn. deadpool gives every statement a connection of its own; giong-postgres sends "
           "the statements of 64 tasks over 3. "
           "One core per side on a 4-vCPU cloud VM, or on an 8-core AMD EPYC 4345P where a row says bare "
           "metal. Most of these runs are from November 2026, before 1.6: they compare designs, they are not a "

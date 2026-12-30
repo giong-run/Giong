@@ -1,7 +1,7 @@
 # The native QUIC engine against quinn-proto, December 2026
 
 Measured on 2026-12-25 in a 4 vCPU cloud VM (Xeon 2.1 GHz, Linux 6.18, Rust 1.100;
-`env.txt` in each folder). `giong-quic` is the crate on quinn-proto, its default engine;
+`env.txt` in each folder). `giong-quic` is the crate on quinn-proto, its default engine then;
 `giong-native` is the same binary with `GIONG_QUIC_ENGINE=native`; `quinn` is quinn 0.11 on a
 current-thread Tokio runtime. `before` is the native engine as it was in main (`07cb7bfa`), before
 the changes listed in [`giong-quic/DESIGN.md`](../../../../giong-quic/DESIGN.md), section 6.

@@ -1,7 +1,6 @@
 //! giong's own QUIC engine (`crate::native`) behind the public API: what
 //! `proto` does for quinn-proto, for the native connection and endpoint.
-//! Chosen with the `unstable-native-quic` feature and
-//! `GIONG_QUIC_ENGINE=native` (see `engine`).
+//! The default (see `engine`).
 //!
 //! One endpoint per giong worker: a driver task owns the socket and the
 //! endpoint; connection and stream handles reach them through an
@@ -3119,7 +3118,7 @@ mod tests {
             assert!(listener.st.borrow_mut().conn(taken[1]).lost.is_some());
             assert!(listener.st.borrow_mut().conn(taken[3]).lost.is_none());
             let e = listener.stream(taken[1], false, Dir::Bi).await;
-            // In the words the default engine has for it.
+            // In the words quinn-proto has for it.
             let e = e.err().map(|e| e.to_string()).unwrap_or_default();
             assert!(e.contains("lost: timed out"), "{e}");
         });

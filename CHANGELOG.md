@@ -396,7 +396,7 @@ packet loss on. The default engine does not change.
   quinn-proto and held to RFC 9000, 9001, 9002, 9221 and 9368 sentence by sentence, and what was
   found wrong is fixed with a test: loss recovery and congestion control, streams, network changes,
   the handshake, key updates, the driver
-  ([list](giong-quic/DESIGN.md#6-the-native-engine-against-the-default-one-december-2026)). Its
+  ([list](giong-quic/DESIGN.md#6-the-native-engine-against-quinn-proto-december-2026)). Its
   sender's CPU no longer grows with what is in flight
   ([measured](bench/results/quic/native-engine-2026-12/README.md)). What it does not meet, or in
   part, stands first in the table of RFC 9000's requirements with their code and tests

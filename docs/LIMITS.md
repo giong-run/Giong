@@ -31,6 +31,7 @@ Crates that need the Tokio runtime itself (its reactor, timers or `tokio::spawn`
 - **Reading a directory is a direct system call** on the worker (io_uring cannot read directories): quick on a local disk, a network round trip on NFS.
 - **On the epoll driver files run on a pool of blocking threads**, and an operation that is cancelled while it runs finishes there.
 - **Zero-copy send covers only bytes that cannot change** (`&'static`, `Rc<[u8]>`, `Arc<[u8]>`); a `Vec` is copied.
+- **HTTP/3 and QUIC are slower on giong's own engine than on quinn-proto over paths that lose 3% of their packets or more**, the more the longer the transfer: 1 MiB takes 1.15 to 1.69 times as long at 10% loss ([measured](BENCHMARKS.md#the-native-engine)). `GIONG_QUIC_ENGINE=quinn` in the environment of a process runs it on quinn-proto.
 - **Not there**: multicast, `set_len`, file locks, `O_DIRECT` with registered buffers. Fixed files would save 0.6% of a request and are not used; nor is `SQPOLL`, which cost more CPU than it saved on bare metal.
 
 ## Outside the 1.x promise
@@ -39,4 +40,3 @@ These are behind features named `unstable-*` and may still change:
 
 - **Record and replay** (`unstable-record`) replays one worker at a time. Work sent to it from another thread (`Handle::spawn_on`, `spawn_balanced`) stops a replay with `GIONG-E0043`; code that reads `std::time::Instant::now`, shares memory with other threads or makes its own system calls can make a replay differ, which it reports. Not on Windows yet.
 - **The UDP offloads** (`unstable-udp-offload`).
-- **giong's own QUIC engine** (`unstable-native-quic` with `GIONG_QUIC_ENGINE=native`). giong-quic runs on quinn-proto's engine by default. Both engines pass h3spec (86 of 86). In the QUIC interop runner (2026-12-26) giong-quic passes 169 cases on the native engine and 157 on quinn-proto; five of the difference are Retry cases, which giong's test endpoint can switch on only for the native engine ([results](../giong-quic/interop/RESULTS.md)). The native engine is slower than quinn-proto on paths that lose 3% of their packets or more ([measured](BENCHMARKS.md#the-native-engine)), its longest soak so far is two hours, and it has not run on bare metal yet. It becomes part of the promise when it becomes the default.

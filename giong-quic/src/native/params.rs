@@ -770,8 +770,7 @@ mod tests {
         assert_eq!(a.v4.unwrap().port(), 443);
     }
 
-    /// Decides as `ours` does on bytes `quinn-proto` (the engine today, and
-    /// the referee once the native engine replaces it) decides on: what we
+    /// Decides as `ours` does on bytes `quinn-proto`, the referee, decides on: what we
     /// take, quinn takes, with the same values; what we refuse and quinn
     /// takes is one of the checks quinn leaves to its connection or does
     /// not make (a missing initial_source_connection_id, version
