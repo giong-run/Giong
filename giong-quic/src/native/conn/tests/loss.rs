@@ -1567,8 +1567,17 @@ fn a_round_trip_that_is_longer_than_the_first_one_is_found_out() {
 /// As much of the backoff stays as makes the next timeout longer than the
 /// sample was, the peer's max_ack_delay being in both, and no more: a client
 /// keeps counting over the ACKs of its Initials, whatever they measured.
+/// Where all is acknowledged nothing is left to wait for, and none stays.
 #[test]
 fn an_ack_that_says_nothing_new_leaves_what_the_path_needs_of_the_backoff() {
+    // 28 ms is too short, 56 ms is not.
+    assert_eq!(backoff_left(true), 1);
+    assert_eq!(backoff_left(false), 0);
+}
+
+/// What five timeouts leave after an ACK that took 40 ms, with an estimate of
+/// 1 ms and with something still on its way or not.
+fn backoff_left(more: bool) -> u32 {
     let mut p = pair(Config::default());
     p.run(|_, _| {});
     let sends = |c: &mut Connection, now| {
@@ -1592,9 +1601,10 @@ fn an_ack_that_says_nothing_new_leaves_what_the_path_needs_of_the_backoff() {
         assert!(c.write(id, Bytes::from_static(b"arrives")));
         arrive.push(sends(c, p.now));
     }
-    // Something is still on its way when the ACK comes.
-    assert!(c.write(id, Bytes::from_static(b"does not")));
-    sends(c, p.now);
+    if more {
+        assert!(c.write(id, Bytes::from_static(b"does not")));
+        sends(c, p.now);
+    }
     c.last_pto = Some(p.now);
     c.pto_count = 5;
     p.now += 40 * MS;
@@ -1604,6 +1614,5 @@ fn an_ack_that_says_nothing_new_leaves_what_the_path_needs_of_the_backoff() {
     let mut ack = sends(&mut p.server, p.now);
     p.client.handle(p.now, &mut ack);
     assert_eq!(p.client.rtt.smoothed, MS);
-    // 28 ms is too short, 56 ms is not.
-    assert_eq!(p.client.pto_count, 1);
+    p.client.pto_count
 }
