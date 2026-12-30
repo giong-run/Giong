@@ -2600,10 +2600,12 @@ mod files {
                     // SAFETY: two valid C strings.
                     #[cfg(target_os = "macos")]
                     let r = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) };
+                    // The system call itself: musl has no function for it.
                     // SAFETY: two valid C strings.
                     #[cfg(target_os = "linux")]
                     let r = unsafe {
-                        libc::renameat2(
+                        libc::syscall(
+                            libc::SYS_renameat2,
                             libc::AT_FDCWD,
                             a.as_ptr(),
                             libc::AT_FDCWD,
