@@ -4558,6 +4558,7 @@ mod tests {
             "64:ff9b::10.0.0.7",
             "64:ff9b:1::10.0.0.7",
             "2002:a00:7::1",
+            "::ffff:0:a00:7",
         ] {
             assert!(!leads(plain, ip) && leads(private, ip), "{ip}");
         }
@@ -4576,6 +4577,7 @@ mod tests {
             "64:ff9b::127.0.0.1",
             "64:ff9b:1::169.254.169.254",
             "2002:7f00:1::1",
+            "::ffff:0:7f00:1",
             "::127.0.0.1",
         ] {
             assert!(!leads(plain, ip) && !leads(private, ip), "{ip}");
@@ -4626,7 +4628,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn rules_read_back() {
+        // A directory of its own: the build may be somewhere beneath the
+        // temporary one, and what may be written is no program of a rule.
         let dir = std::env::temp_dir().canonicalize().unwrap();
+        let dir = dir.join(format!("giong-rules-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
         let program = std::env::current_exe().unwrap().canonicalize().unwrap();
         let text = |access| text::files(&dir, access);
         let secret = Rule::Secret(Secret::new("KEY", "x"), "api.example.com:443".into());
@@ -4663,6 +4669,7 @@ mod tests {
         let more = more.connect("c.example:1").build().unwrap().rules();
         assert!(more.contains("connect b.example:1\n") && more.contains("connect c.example:1\n"));
         assert!(all.lines().all(|line| more.lines().any(|l| l == line)));
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     /// Each task that starts the next under one more grant adds one to the

@@ -418,8 +418,9 @@ const NEVER: [(&str, u8); 9] = [
 ];
 
 /// Ranges whose addresses each stand for an IPv4 one.
-const CARRIERS: [(&str, u8); 4] = [
+const CARRIERS: [(&str, u8); 5] = [
     ("::ffff:0:0", 96),
+    ("::ffff:0:0:0", 96),
     ("64:ff9b::", 96),
     ("64:ff9b:1::", 48),
     ("2002::", 16),

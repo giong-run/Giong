@@ -2296,6 +2296,7 @@ fn a_granted_name_does_not_lead_to_a_metadata_service() {
             ("64:ff9b::a9fe:a9fe", false),
             ("::127.0.0.1", false),
             ("2002:a9fe:a9fe::1", false),
+            ("::ffff:0:a9fe:a9fe", false),
             ("64:ff9b::c000:207", true),
             ("192.0.2.7", true),
         ] {

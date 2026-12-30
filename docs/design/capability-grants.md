@@ -247,8 +247,9 @@ the length, and of the rules of the grant the first eight.
   has a refusal for what was left out. It is the grants that allowed the name which are asked about its
   addresses, also when the work goes on with the connect under another chain than it started it with.
 - **IPv6 addresses that stand for an IPv4 one** are judged by that: `::ffff:a.b.c.d`, which is that
-  address and is in no IPv6 range; NAT64's `64:ff9b::/96`, and `64:ff9b:1::/48` by its last 32 bits; and
-  6to4's `2002::/16`. They are special or private if the IPv4 address is, and ordinary otherwise, so that
+  address and is in no IPv6 range; NAT64's `64:ff9b::/96`, and `64:ff9b:1::/48` by its last 32 bits;
+  6to4's `2002::/16`; and `::ffff:0:0:0/96`, the IPv4-translated addresses of
+  [RFC 2765](https://www.rfc-editor.org/rfc/rfc2765). They are special or private if the IPv4 address is, and ordinary otherwise, so that
   a name works in a network with DNS64. No range gives one, and a range that lies in them is refused.
   The list of these prefixes may grow.
 - **The metadata services at addresses that are not link-local**: `fd00:ec2::254` (Amazon EC2),

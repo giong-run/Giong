@@ -122,11 +122,11 @@ through one that is not said to lead there.
 
 An IPv6 address may stand for an IPv4 one. `::ffff:10.0.0.7` *is*
 `10.0.0.7`, and a rule names it so. An address of NAT64 (`64:ff9b::/96`,
-and `64:ff9b:1::/48` by its last 32 bits) or 6to4 (`2002::/16`) is special
-or private if the IPv4 address in it is; no range gives one. This list of
-prefixes may grow. A NAT64 gateway that uses a prefix of your own network,
-or one shorter than 96 bits, makes addresses that look like any other: giong
-cannot tell what they stand for.
+and `64:ff9b:1::/48` by its last 32 bits), 6to4 (`2002::/16`) or an older
+translator (`::ffff:0:0:0/96`) is special or private if the IPv4 address in
+it is; no range gives one. This list of prefixes may grow. A NAT64 gateway
+that uses a prefix of your own network, or one shorter than 96 bits, makes
+addresses that look like any other: giong cannot tell what they stand for.
 
 # Rules as text
 

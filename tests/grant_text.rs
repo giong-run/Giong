@@ -572,14 +572,15 @@ fn texts_add_up() {
 
 /// Addresses that a name may lead to: those that every rule for it gives,
 /// those that `connect_private` gives, and those that none does.
-const ORDINARY: [&str; 4] = [
+const ORDINARY: [&str; 5] = [
     "192.0.2.7",
     "2001:db8::7",
     // As a DNS64 leads there, for a network without IPv4.
     "64:ff9b::192.0.2.7",
     "2002:c000:207::1",
+    "::ffff:0:c000:207",
 ];
-const PRIVATE: [&str; 11] = [
+const PRIVATE: [&str; 12] = [
     "10.0.0.7",
     "172.16.0.1",
     "172.31.255.255",
@@ -591,8 +592,9 @@ const PRIVATE: [&str; 11] = [
     "64:ff9b:1::10.0.0.7",
     "2002:a00:7::1",
     "2002:c0a8:101::",
+    "::ffff:0:a00:7",
 ];
-const SPECIAL: [&str; 23] = [
+const SPECIAL: [&str; 25] = [
     "127.0.0.1",
     "127.1.2.3",
     "0.0.0.0",
@@ -615,6 +617,8 @@ const SPECIAL: [&str; 23] = [
     "64:ff9b::127.0.0.1",
     "64:ff9b:1::169.254.169.254",
     "2002:7f00:1::1",
+    "::ffff:0:7f00:1",
+    "::ffff:0:a9fe:a9fe",
     "::127.0.0.1",
 ];
 

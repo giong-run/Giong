@@ -39,7 +39,7 @@ yes connect [fd00:a9fe:a9fe::1]:80 -> [fd00:a9fe:a9fe::1]:80
 yes connect [fd00::/8]:80 -> [fd00:42::41]:80
 no connect 100.64.0.0/10:80 -> [::ffff:100.100.100.200]:80
 
-# Addresses that stand for an IPv4 one (NAT64 and 6to4): the same.
+# Addresses that stand for an IPv4 one (NAT64, 6to4, IPv4-translated): the same.
 no connect [2000::/3]:443 -> [2002:808:808::1]:443
 yes connect [2000::/3]:443 -> [2001:db8::1]:443
 yes connect [2000::/3]:443 -> [2003::1]:443
@@ -50,6 +50,10 @@ yes connect [64:ff00::/24]:443 -> [64:ff9b:2::808:808]:443
 yes connect [64:ff9b::808:808]:443 -> [64:ff9b::808:808]:443
 no connect 8.8.8.8:443 -> [64:ff9b::808:808]:443
 no connect 8.0.0.0/8:443 -> [2002:808:808::1]:443
+no connect [::ffff:0:0:0/95]:443 -> [::ffff:0:808:808]:443
+yes connect [::ffff:0:0:0/95]:443 -> [::ffff:1:808:808]:443
+yes connect [::ffff:0:808:808]:443 -> [::ffff:0:808:808]:443
+no connect 8.8.8.8:443 -> [::ffff:0:808:808]:443
 
 # Loopback and the like: by a rule for the one address.
 yes connect 127.0.0.1:80 -> 127.0.0.1:80

@@ -21,7 +21,8 @@
   path of a granted Unix socket is not followed. A granted name cannot lead to the metadata services
   of Alibaba Cloud and Azure, nor to those of Google Cloud, Oracle Cloud, Scaleway and Akamai Cloud over
   IPv6 or to the EKS Pod Identity Agent, nor to an address of `192.0.0.0/24` (that of Oracle Compute Classic
-  is there), nor to a special address written inside an IPv6 one (NAT64, 6to4).
+  is there), nor to a special address written inside an IPv6 one (NAT64, 6to4,
+  IPv4-translated).
 - **giong** (`unstable-grants`): more of them. A connect by name that was polled in one granted
   scope first and in another then could reach a loopback or metadata address that the name led to.
   A change of the working directory by another thread, between two looks at a relative path, let a
