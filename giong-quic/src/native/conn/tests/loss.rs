@@ -1388,3 +1388,144 @@ fn an_mtu_probe_waits_its_turn() {
         assert!(c.spaces[2].ack_wanted(p.now));
     }
 }
+
+/// Six requests at once, with little and with much each way, on a path that
+/// loses one datagram in five each way: how long it takes, and whether the
+/// connection lives.
+fn over_a_path_that_loses(seed: u64) -> (Duration, bool) {
+    // What a request and its answer have, in bytes.
+    const SIZES: [(usize, usize); 6] = [
+        (50, 100),
+        (51, 100),
+        (50, 1300),
+        (5050, 5100),
+        (50, 70_100),
+        (300_050, 300_100),
+    ];
+    let mut p = pair(Config::default());
+    p.server.remote = Some(at(CLIENT_AT));
+    p.client.remote = Some(at(SERVER_AT));
+    let start = p.now;
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut open: Option<Vec<StreamId>> = None;
+    let mut heard: Vec<(StreamId, usize)> = Vec::new();
+    let done = p.run_delayed(
+        Duration::from_micros(50),
+        Duration::from_secs(120),
+        |_| at(CLIENT_AT),
+        |_, _| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % 100 < 20
+        },
+        |c, s, _| {
+            if open.is_none() && c.state == State::Established {
+                let ask = |(asks, _): &(usize, usize)| {
+                    let id = c.open(Dir::Bi).unwrap();
+                    assert!(c.write(id, Bytes::from(vec![1; *asks])));
+                    c.finish(id);
+                    id
+                };
+                open = Some(SIZES.iter().map(ask).collect());
+            }
+            while let Some(id) = s.accept_stream() {
+                heard.push((id, 0));
+            }
+            heard.retain_mut(|(id, n)| {
+                s.read(*id, |b| *n += b.len());
+                let (asks, gets) = SIZES[(id.0 / 4) as usize];
+                if *n == asks {
+                    assert!(s.write(*id, Bytes::from(vec![2; gets])));
+                    s.finish(*id);
+                }
+                *n < asks
+            });
+            if let Some(open) = &mut open {
+                open.retain(|&id| c.read(id, |_| {}).is_some());
+            }
+            open.as_ref().is_some_and(|o| o.is_empty()) || c.state == State::Closed
+        },
+    );
+    (p.now - start, done && p.client.state != State::Closed)
+}
+
+/// Where the first ACK was lost its copy came a second later, and that was the
+/// round trip from then on: the PTO was three seconds, and doubled. With the
+/// ACKs that went out once only it could reach the idle timeout, and the
+/// connection was gone. One in a hundred took over ten seconds.
+#[test]
+fn a_path_that_loses_one_in_five_does_not_stop_a_connection() {
+    let mut all: Vec<_> = (1..=400).map(over_a_path_that_loses).collect();
+    assert!(all.iter().all(|(_, lives)| *lives));
+    all.sort();
+    let slow = all[all.len() * 98 / 100].0;
+    assert!(slow < Duration::from_secs(5), "2 in 100 took {slow:?}");
+}
+
+/// What a probe timeout sends has the ACK in it that may be lost.
+#[test]
+fn a_probe_acknowledges_again_what_came() {
+    let mut p = pair(Config::default());
+    p.run(|_, _| {});
+    let id = p.client.open(Dir::Bi).unwrap();
+    p.client.write(id, Bytes::from_static(b"ask"));
+    p.run(|_, _| {});
+    p.server.accept_stream().unwrap();
+    // The answer is lost, and so is the ACK that went with it or before.
+    p.server.write(id, Bytes::from_static(b"answer"));
+    assert!(!drain(&mut p.server, p.now).is_empty());
+    assert!(!p.server.spaces[2].ack_due(p.now));
+    let (due, _, loss) = p.server.loss_timer().unwrap();
+    assert!(!loss);
+    p.server.on_timeout(due);
+    assert!(p.server.spaces[2].ack_due(due));
+}
+
+/// The first ACK is lost, and the server's timeout sends it again before a
+/// probe of the client's arrives. It answers what was sent a second ago, and
+/// says how long it was held: that leaves the round trip of the path.
+#[test]
+fn an_ack_sent_again_does_not_measure_the_timeout() {
+    let mut p = pair(Config::default());
+    p.server.remote = Some(at(CLIENT_AT));
+    p.client.remote = Some(at(SERVER_AT));
+    let start = p.now;
+    // Until its first timeout the client hears nothing, and from then on the
+    // server: until the client has its first sample.
+    let deaf = Cell::new(Some(1));
+    let (mut first, mut asked) = (None, false);
+    let known = p.run_delayed(
+        MS,
+        Duration::from_secs(10),
+        |now| {
+            if deaf.get() == Some(1) && now - start > 500 * MS {
+                deaf.set(Some(0));
+            }
+            at(CLIENT_AT)
+        },
+        |dir, _| deaf.get() == Some(dir),
+        |c, _, now| {
+            if now - start > 500 * MS && deaf.get() == Some(1) {
+                deaf.set(Some(0));
+            }
+            if first.is_none() && c.rtt.first_sample.is_some() {
+                first = Some((now - start, c.rtt.pto_base()));
+                deaf.set(None);
+            }
+            if c.confirmed && !asked {
+                asked = true;
+                let id = c.open(Dir::Bi).unwrap();
+                assert!(c.write(id, Bytes::from_static(b"ask")));
+            }
+            // The first sample without a timeout counts as if there had been
+            // none: the shortest round trip is that of the path, and longer
+            // than the one before.
+            c.rtt.min == 2 * MS
+        },
+    );
+    let (after, base) = first.expect("a sample");
+    assert!(after > 900 * MS, "nothing was lost");
+    assert!(base < 50 * MS, "{base:?}");
+    assert!(known, "{:?}", p.client.rtt);
+}
