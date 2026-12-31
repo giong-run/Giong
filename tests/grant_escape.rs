@@ -22,6 +22,12 @@ use giong::net::{Resolver, ResolverConfig, TcpListener, TcpStream, UdpSocket};
 use giong::observe::Source;
 use giong::task::{Scope, TaskGroup};
 
+/// The journal is of the process and keeps its last 1,024 decisions, which the
+/// tests that swap a directory all the time can fill in 40 ms. They hold this
+/// together, and a test that reads the journal holds it alone.
+#[cfg(any(unix, feature = "unstable-grants"))]
+static JOURNAL: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 /// A grant that allows nothing.
 fn nothing() -> Grant {
     Grant::builder("nothing").build().unwrap()
@@ -2353,13 +2359,16 @@ fn an_audit_grant_around_opens_no_special_address() {
 #[cfg(feature = "unstable-grants")]
 #[test]
 fn an_audit_tells_of_a_name_that_leads_here() {
+    let _journal = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
     let (l, port) = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         (l, port)
     };
     let audit = |rule: Option<u16>| {
-        let g = Grant::builder("by name").connect("app.localhost:*").audit();
+        let g = Grant::builder("leads here")
+            .connect("app.localhost:*")
+            .audit();
         let g = rule.iter().fold(g, |g, port| {
             g.connect(&format!("127.0.0.1:{port}"))
                 .connect(&format!("[::1]:{port}"))
@@ -2380,7 +2389,9 @@ fn an_audit_tells_of_a_name_that_leads_here() {
         }
         let to = format!("app.localhost -> 127.0.0.1:{port}");
         let journal = grant::recent_decisions();
-        let of_it: Vec<_> = journal.iter().filter(|d| d.target == to).collect();
+        // Another test may have had the port before, under a grant of its own.
+        let ours = |d: &&grant::Decision| d.grant == "leads here" && d.target == to;
+        let of_it: Vec<_> = journal.iter().filter(ours).collect();
         assert_eq!(of_it.len(), 2, "{of_it:?}");
         for d in of_it {
             assert_eq!((d.effect, d.verdict), ("resolve", grant::Verdict::Audited));
@@ -2599,7 +2610,11 @@ mod files {
             let (a, b) = (c(a), c(b));
             let (stop, swaps) = (Arc::<AtomicBool>::default(), Arc::<AtomicU64>::default());
             let (stopped, counter) = (stop.clone(), swaps.clone());
+            let (tell, held) = std::sync::mpsc::channel();
             let thread = std::thread::spawn(move || {
+                // What is tried meanwhile fills the journal.
+                let _journal = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
+                tell.send(()).unwrap();
                 while !stopped.load(Ordering::Relaxed) {
                     // SAFETY: two valid C strings.
                     #[cfg(target_os = "macos")]
@@ -2621,6 +2636,7 @@ mod files {
                     counter.fetch_add(1, Ordering::Relaxed);
                 }
             });
+            held.recv().unwrap();
             let thread = Some(thread);
             Self {
                 stop,
@@ -3301,6 +3317,7 @@ mod files {
     fn a_planted_link_is_in_the_journal() {
         use giong::net::{UnixListener, UnixStream};
 
+        let _journal = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
         let t = Tree::new("journal");
         // A socket when the grant is built, and a link by the time of the
         // connect.
@@ -3369,6 +3386,7 @@ mod files {
     #[cfg(unix)]
     #[test]
     fn an_audit_grant_inside_does_not_tell_where_a_link_leads() {
+        let _journal = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
         let t = Tree::new("audit-link");
         let link = t.inside.join("link");
         symlink(t.outside.join("victim.txt"), &link).unwrap();
