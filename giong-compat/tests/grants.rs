@@ -55,7 +55,11 @@ fn a_waker_the_stream_keeps_has_the_grant() {
         nothing.scope(|| work).await.unwrap();
         assert_eq!(*dropped.lock().unwrap(), []);
         let mut cx = Context::from_waker(noop_waker_ref());
-        assert!(Pin::new(&mut stream).poll_flush(&mut cx).is_pending());
+        // It waits, or the socket has room by now, as macOS makes it when the
+        // buffers of a loopback connection grow: the waker is let go of either way.
+        if let Poll::Ready(sent) = Pin::new(&mut stream).poll_flush(&mut cx) {
+            sent.unwrap();
+        }
         assert_eq!(*dropped.lock().unwrap(), [Some(Code::GrantDenied)]);
     });
 }
