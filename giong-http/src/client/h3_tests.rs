@@ -599,18 +599,22 @@ fn a_request_the_server_rejected_unprocessed_is_sent_again() {
 
 /// A server that rejects its first request with H3_REQUEST_REJECTED,
 /// before or after reading it to its end, then answers the next with the
-/// length of its body.
-fn rejects_first(endpoint: Endpoint, read_first: bool) {
+/// length of its body. Says how many requests it took so far.
+fn rejects_first(endpoint: Endpoint, read_first: bool) -> Rc<Cell<u32>> {
+    let requests = Rc::new(Cell::new(0));
+    let took = requests.clone();
     drop(giong::spawn(async move {
         let conn = endpoint.accept().await.unwrap();
         let _control = control(&conn).await;
         let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        took.set(1);
         if read_first {
             let _ = recv.read_to_end(1 << 20).await;
         }
         send.reset(0x10b);
         recv.stop(0x10b);
         while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+            took.set(took.get() + 1);
             let bytes = recv.read_to_end(1 << 20).await.unwrap_or_default();
             // The HEADERS frame, then the body's DATA frames.
             let mut rest = &bytes[..];
@@ -628,17 +632,21 @@ fn rejects_first(endpoint: Endpoint, read_first: bool) {
             let _ = send.finish();
         }
     }));
+    requests
 }
 
 #[test]
 fn a_streamed_request_rejected_before_its_body_was_taken_is_sent_again() {
     run(|| async {
         let (endpoint, url, client) = pair();
-        rejects_first(endpoint, false);
+        let requests = rejects_first(endpoint, false);
         let (request, body) = client.post(&format!("{url}/")).streamed_body();
         let producer = giong::spawn(async move {
-            // After the rejection: the source is still whole.
-            giong::time::sleep(Duration::from_millis(100)).await;
+            // After the client met the rejection, for it sends the request
+            // again: the source is still whole.
+            while requests.get() < 2 {
+                giong::time::sleep(Duration::from_millis(1)).await;
+            }
             body.send("abc").await.unwrap();
         });
         let res = request.send().await.unwrap();

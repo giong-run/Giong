@@ -121,9 +121,14 @@ fn a_panic_whose_value_panics_when_dropped_costs_no_thread() {
             let closure = move || -> std::future::Ready<()> { std::panic::panic_any(Again(n)) };
             drop(giong::handle().spawn_on(0, closure));
             drop(giong::handle().spawn_balanced(closure));
+            // It panics once its handle is gone: a handle that has the value
+            // already would drop it here, as anything else that has one.
+            let (gone, handle_gone) = std::sync::mpsc::channel::<()>();
             drop(giong::spawn_blocking(move || {
+                let _ = handle_gone.recv();
                 std::panic::panic_any(Again(n))
             }));
+            drop(gone);
         }
         // The lane has one thread, which has done the others by then.
         let lane = giong::spawn_blocking(|| 7);
