@@ -757,7 +757,11 @@ mod configuration {
     }
 
     /// A server that has one client and refuses the next, and then goes.
-    async fn serve_one(at: SocketAddr, config: ServerConfig, cert: &CertificateDer<'static>) {
+    async fn serve_one(
+        at: SocketAddr,
+        config: ServerConfig,
+        cert: &CertificateDer<'static>,
+    ) -> io::Result<()> {
         let work = async { Endpoint::server(at, config) };
         // Its own grant, if any, is one to listen here alone.
         let server = match at.port() {
@@ -767,7 +771,7 @@ mod configuration {
                 listens.build().unwrap().scope(|| work).await
             }
         };
-        let server = server.unwrap();
+        let server = server?;
         let to = server.local_addr().unwrap();
         let config = ClientConfig::with_roots([cert.clone()]).unwrap();
         let (config, client) = (config.alpn(ALPN), client());
@@ -776,6 +780,7 @@ mod configuration {
         drop(server);
         assert!(client.connect(to, "localhost", &config).await.is_err());
         drop((conn, theirs));
+        Ok(())
     }
 
     #[test]
@@ -794,17 +799,24 @@ mod configuration {
             // Granted work's, in the endpoint of other work.
             let tries = Tries::default();
             let theirs = granted(async { server_config(&tries, identity.clone()) }).await;
-            serve_one("127.0.0.1:0".parse().unwrap(), theirs, &cert).await;
+            let any = "127.0.0.1:0".parse().unwrap();
+            serve_one(any, theirs, &cert).await.unwrap();
             assert_eq!(tries.refused(&all).await, Some(true));
 
             // The operator's, in the endpoint of granted work.
-            let tries = Tries::default();
-            let ours = server_config(&tries, identity.clone()).unwrap();
-            let free = std::net::UdpSocket::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap();
-            serve_one(free, ours, &cert).await;
+            // Another program may take the free port first: then on another.
+            let mut left = 20;
+            let tries = loop {
+                let tries = Tries::default();
+                let ours = server_config(&tries, identity.clone()).unwrap();
+                let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let at = free.local_addr().unwrap();
+                drop(free);
+                match serve_one(at, ours, &cert).await {
+                    Err(e) if e.kind() == io::ErrorKind::AddrInUse && left > 0 => left -= 1,
+                    served => break served.map(|()| tries).unwrap(),
+                }
+            };
             assert_eq!(tries.refused(&all).await, Some(false));
 
             // Granted work's, which nobody used.

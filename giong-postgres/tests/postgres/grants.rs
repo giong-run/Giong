@@ -102,10 +102,8 @@ fn a_pool_connects_under_the_grants_it_was_made_in() {
 fn several_hosts_that_are_all_refused_are_a_refusal() {
     use giong_postgres::TargetSessionAttrs;
     // Nobody listens there.
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let down = free.local_addr().unwrap();
-    drop(free);
-    let grant = Grant::builder("one of them").connect(&down.to_string());
+    let (_held, down) = crate::pool::closed_port();
+    let grant = Grant::builder("one of them").connect(&format!("127.0.0.1:{down}"));
     let grant = grant.build().unwrap();
     let config = || Config::new().host("db1.test").port(5432).user("u");
     let connect = async |config: Config| {
@@ -133,7 +131,7 @@ fn several_hosts_that_are_all_refused_are_a_refusal() {
             }
         }
         // That one of them is down may be over soon.
-        let one_down = config().fallback_host("127.0.0.1", down.port());
+        let one_down = config().fallback_host("127.0.0.1", down);
         let e = connect(one_down).await;
         assert!(!grant::is_refusal(&e) && e.is_transient(), "{e}");
         let text = e.to_string();

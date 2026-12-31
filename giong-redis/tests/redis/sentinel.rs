@@ -1543,8 +1543,7 @@ fn who_waits_through_a_refused_attempt_is_not_told_of_an_older_failure() {
     use giong::grant::{is_refusal, Grant};
 
     // Nobody listens on either, and only the first is granted.
-    let ports = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
-    let [down, other] = ports.map(|l| l.local_addr().unwrap().port());
+    let [(_held, down), (_too, other)] = [(); 2].map(|()| crate::server::closed_port());
     let sentinel = scripted_sentinel(down, other, None);
     giong::block_on(async {
         let grant = Grant::builder("the old primary")
