@@ -10,6 +10,7 @@ use std::task::{Poll, Waker};
 
 use super::mpsc::{arm, take_waker, Armed, Copied, SendError, TryRecvError};
 use super::shim::{Mutex, MutexGuard};
+use crate::companion::{kept_waker, wakes_same};
 use crate::executor::quietly;
 use crate::observe::waits;
 
@@ -330,16 +331,16 @@ impl<T> Sender<T> {
                 id
             });
             match state.places.get_mut(&id) {
-                Some(Place::Waiting(w)) if w.will_wake(cx.waker()) => {}
+                Some(Place::Waiting(w)) if wakes_same(w, cx.waker()) => {}
                 Some(place) => {
-                    _old = std::mem::replace(place, Place::Waiting(cx.waker().clone()));
+                    _old = std::mem::replace(place, Place::Waiting(kept_waker(cx.waker())));
                     if waits::on() {
                         waits::send_moved(self.shared.address(), id);
                     }
                 }
                 None => {
                     // Counted after the clone, which may panic.
-                    let place = Place::Waiting(cx.waker().clone());
+                    let place = Place::Waiting(kept_waker(cx.waker()));
                     state.places.insert(id, place);
                     state.waiting += 1;
                 }

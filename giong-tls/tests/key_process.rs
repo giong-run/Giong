@@ -331,3 +331,78 @@ fn a_killed_key_process_fails_handshakes_with_its_code_until_replaced() {
         }
     });
 }
+
+/// The key file is read by another process, for the code that names it: it
+/// needs that code's capability grant, also through a link.
+#[cfg(feature = "unstable-grants")]
+#[test]
+fn a_key_file_needs_a_grant() {
+    use giong::grant::{Access, Grant};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let pair = Pair::new(&rcgen::PKCS_ECDSA_P256_SHA256);
+    let cert = pair.cert.as_bytes();
+    // A rule names no link, and the directory is behind one on macOS.
+    let tmp = std::env::temp_dir().canonicalize().unwrap();
+    let dir = tmp.join(format!("giong-key-grant-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let (inside, link) = (dir.join("key.pem"), dir.join("link.pem"));
+    std::fs::copy(&pair.key_file, &inside).unwrap();
+    std::os::unix::fs::symlink(&pair.key_file, &link).unwrap();
+    let grant = Grant::builder("keys")
+        .files(&dir, Access::ReadOnly)
+        .build()
+        .unwrap();
+    let work = async {
+        let certs = Certificates::from_pem_isolated(cert, &inside).unwrap();
+        for file in [&pair.key_file, &link] {
+            let denied = |r: io::Result<()>| {
+                let e = r.unwrap_err();
+                assert_eq!(code(&e), Some(Code::GrantDenied), "{e}");
+                assert!(giong::grant::is_refusal(&e), "{e}");
+            };
+            denied(Certificates::from_pem_isolated(cert, file).map(drop));
+            denied(certs.add_pem_isolated(cert, file));
+            denied(certs.replace_pem_isolated(&[(cert, file)]));
+        }
+        assert_eq!(certs.len(), 1);
+    };
+    giong::block_on(grant.scope(|| work));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The key process gets the file that was checked, open: not what the path
+/// leads to when it looks, such as a file of another directory that has taken
+/// the granted one's name.
+#[cfg(feature = "unstable-grants")]
+#[test]
+fn a_key_file_is_the_one_of_the_granted_directory() {
+    use giong::grant::{Access, Grant};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let new = || Pair::new(&rcgen::PKCS_ECDSA_P256_SHA256);
+    let (pair, other) = (new(), new());
+    // A rule names no link, and the directory is behind one on macOS.
+    let tmp = std::env::temp_dir().canonicalize().unwrap();
+    let base = tmp.join(format!("giong-key-dir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("keys")).unwrap();
+    let (dir, file) = (base.join("keys"), base.join("keys/key.pem"));
+    std::fs::copy(&pair.key_file, &file).unwrap();
+    let grant = Grant::builder("keys")
+        .files(&dir, Access::ReadOnly)
+        .build()
+        .unwrap();
+    std::fs::rename(&dir, base.join("moved")).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::copy(&other.key_file, &file).unwrap();
+    let load = async {
+        // The key in the granted directory is the one of `pair`, and the
+        // other is not.
+        Certificates::from_pem_isolated(pair.cert.as_bytes(), &file).unwrap();
+        let other = Certificates::from_pem_isolated(other.cert.as_bytes(), &file);
+        other.map(drop).map_err(|e| code(&e))
+    };
+    let other = giong::block_on(grant.scope(|| load));
+    assert_eq!(other, Err(Some(Code::BadCertificateData)));
+    std::fs::remove_dir_all(&base).unwrap();
+}

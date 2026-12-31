@@ -638,7 +638,7 @@ impl Recording {
     /// error of the read otherwise.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Recording> {
         let path = path.as_ref();
-        let data = std::fs::read(path)?;
+        let data = crate::companion::read_granted(path)?;
         Self::from_bytes(data).map_err(|e| {
             if crate::error::code(&e) == Some(Code::RecordingInvalid) {
                 invalid(format_args!("{}: {e}", path.display()))

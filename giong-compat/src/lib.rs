@@ -338,7 +338,7 @@ impl<S: Transport> Compat<S> {
             return;
         }
         let ours = match &write.driver {
-            Some(driver) => driver.will_wake(cx.waker()),
+            Some(driver) => giong::companion::wakes_same(driver, cx.waker()),
             None => write.sending.is_none(),
         };
         if ours && (write.sending.is_some() || !write.buf.is_empty()) {
@@ -386,9 +386,9 @@ impl<S: Transport> Compat<S> {
                 if !write
                     .driver
                     .as_ref()
-                    .is_some_and(|d| d.will_wake(cx.waker()))
+                    .is_some_and(|d| giong::companion::wakes_same(d, cx.waker()))
                 {
-                    write.driver = Some(cx.waker().clone());
+                    write.driver = Some(giong::companion::kept_waker(cx.waker()));
                 }
                 Poll::Pending
             }

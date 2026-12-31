@@ -300,6 +300,9 @@ fn case_port_taken() {
 
 fn case_sealed() {
     let gateway = sealed_gateway();
+    // A file that is there, also in the guests of scripts/kernels.sh: where
+    // Landlock is the one that decides, another is "not found".
+    let exe = std::env::current_exe().unwrap();
     giong::Builder::new()
         .sandbox(Sandbox::best_effort())
         .block_on(async move {
@@ -311,7 +314,7 @@ fn case_sealed() {
             let seccomp = report.layer(Layer::Seccomp).map(|l| l.state);
             assert_eq!(seccomp, Some(LayerState::Applied), "{report:?}");
             // Sealed: no file by path, no program.
-            let e = std::fs::read("/etc/hostname").unwrap_err();
+            let e = std::fs::read(&exe).unwrap_err();
             assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
             assert!(Command::new("/bin/true").status().is_err());
             // The engine keeps answering, with the key.

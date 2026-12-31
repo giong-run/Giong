@@ -1024,10 +1024,17 @@ async fn ask(
     if let Some((kind, body)) = body {
         req = req.header("content-type", kind).body(body);
     }
-    let answer = req.send_streaming().await.map_err(|e| Fault::Later {
-        e: engine_error(&url, &e),
-        after: None,
-        maybe: true,
+    let answer = req.send_streaming().await.map_err(|e| {
+        let e = engine_error(&url, e);
+        // Another try under the same capability grant is refused again.
+        if giong::grant::is_refusal(&e) {
+            return Fault::Stop(e);
+        }
+        Fault::Later {
+            e,
+            after: None,
+            maybe: true,
+        }
     })?;
     let status = answer.status();
     if answer.is_success() {
@@ -1181,7 +1188,7 @@ impl<'a> Lines<'a> {
             return Ok(());
         };
         let piece = answer.chunk().await.map_err(|e| Fault::Later {
-            e: engine_error(&self.backend.url, &e),
+            e: engine_error(&self.backend.url, e),
             after: None,
             maybe: true,
         })?;

@@ -143,6 +143,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use crate::budget::ComputeCharge;
+use crate::companion::Untaken;
 use crate::error::{raise, Code};
 use crate::executor::{drop_quietly, store_waker, wake, JoinError};
 pub use crate::pool::PoolStats;
@@ -316,7 +317,9 @@ struct Slot<T> {
 }
 
 struct SlotState<T> {
-    result: Option<Result<T, JoinError>>,
+    /// Until the handle takes it. Of the work that ran the closure: when
+    /// nobody does, it is dropped as that would have dropped it.
+    result: Option<Untaken<Result<T, JoinError>>>,
     waker: Option<Waker>,
     finished: bool,
     /// The handle took the result.
@@ -331,7 +334,7 @@ impl<T> Slot<T> {
                 return;
             }
             state.finished = true;
-            state.result = Some(result);
+            state.result = Some(Untaken::new(result));
             state.waker.take()
         };
         // Woken outside the lock: giong's wakers are thread-safe, so this
@@ -370,9 +373,10 @@ where
     // The closure runs under the capability grant of the work that started
     // it: giong's I/O panics on a lane thread, but a `Handle` it was given
     // starts tasks (`spawn_on`, `spawn_balanced`), which would otherwise
-    // run with no grant at all.
+    // run with no grant at all. Its destructor does too, when it is
+    // dropped without having run.
     #[cfg(feature = "unstable-grants")]
-    let grant = crate::grant::current_node();
+    let f = crate::grant::Untaken::new(f);
     let job: Job = Box::new(move || {
         let slot = &pending.0;
         if slot
@@ -383,6 +387,8 @@ where
             // Aborted: the handle already resolved.
             return;
         }
+        #[cfg(feature = "unstable-grants")]
+        let (f, grant) = f.take();
         #[cfg(feature = "unstable-grants")]
         let _grant = grant.as_ref().map(crate::grant::enter);
         let result = panic::catch_unwind(AssertUnwindSafe(f)).map_err(JoinError::Panic);
@@ -460,7 +466,8 @@ impl<T> Future for BlockingHandle<T> {
         }
         if let Some(result) = state.result.take() {
             state.taken = true;
-            return Poll::Ready(result);
+            drop(state);
+            return Poll::Ready(result.into_result());
         }
         assert!(!state.taken, "BlockingHandle polled after completion");
         _old = store_waker(&mut state.waker, cx.waker());

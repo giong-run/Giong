@@ -105,6 +105,7 @@ impl WebSocketBuilder {
             }
         }
         let route = client.route(&url);
+        super::granted(&route)?;
         let tls = if url.https {
             Some(client.tls()?.alpn(&[b"http/1.1"]))
         } else {
@@ -113,7 +114,7 @@ impl WebSocketBuilder {
         let cfg = &client.shared.config;
         // Through a proxy always in a tunnel (RFC 6455, section 4.1): sent to
         // the proxy, an upgrade would be one of the connection to the proxy.
-        let conn = Conn::open(&route, tls.as_ref(), cfg, true).await?;
+        let conn = Conn::open(&route, tls.as_ref(), cfg, true, || ()).await?;
         let stream = conn.into_stream();
         let (key, accept) = websocket::client_key();
 

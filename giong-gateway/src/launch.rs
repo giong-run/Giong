@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
+use giong::companion::MadeUnder;
 use giong::sync::{watch, Notify};
 
 use crate::error::{Error, ErrorKind};
@@ -238,6 +239,34 @@ fn port_taken(url: &str) -> Option<u16> {
     }
 }
 
+/// Whether the capability grants in force let whoever asks connect to the engine
+/// at `url`, by its name. The refusal if they do not.
+pub(crate) fn check_url(url: &str) -> std::io::Result<()> {
+    match host_and_port(url) {
+        Some((host, port)) => giong::companion::check_name(host, port),
+        None => Ok(()),
+    }
+}
+
+/// The same, where another engine may do as well: nothing is written down.
+pub(crate) fn may_ask(url: &str) -> bool {
+    host_and_port(url).map_or(true, |(host, port)| {
+        giong::companion::may_resolve(host, port)
+    })
+}
+
+/// The host and port of an engine's URL.
+fn host_and_port(url: &str) -> Option<(&str, u16)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    match authority.rsplit_once(':') {
+        // The colons of `[::1]` are no port's.
+        Some((host, port)) if !port.ends_with(']') => Some((host, port.parse().ok()?)),
+        _ if scheme == "https" => Some((authority, 443)),
+        _ => Some((authority, 80)),
+    }
+}
+
 /// The loopback host and port of a launched engine's URL, if it is on
 /// this machine.
 fn loopback_of(url: &str) -> Option<(&'static str, u16)> {
@@ -322,6 +351,9 @@ pub(crate) struct Launcher {
     /// that held each other would never be freed, and one whose engine
     /// runs is kept by its `run` task.
     group: Mutex<(Vec<Weak<Launcher>>, Option<Turn>)>,
+    /// The capability grants the gateway was made under, for the engine's
+    /// life: not those of the request that starts it.
+    grants: MadeUnder,
     /// In a sealed gateway: the launch helper that starts it, and its
     /// index there.
     #[cfg(target_os = "linux")]
@@ -373,6 +405,7 @@ impl Launcher {
             last_used: AtomicU64::new(0),
             born: Instant::now(),
             group: Mutex::new((Vec::new(), None)),
+            grants: MadeUnder::new(),
             #[cfg(target_os = "linux")]
             helper: OnceLock::new(),
         }
@@ -433,6 +466,22 @@ impl Launcher {
         self.born.elapsed().saturating_sub(last)
     }
 
+    /// Whether the gateway's own capability grants, which are in force, let it
+    /// start the engine and ask for its health.
+    fn check_start(&self) -> std::io::Result<()> {
+        check_url(&self.url)?;
+        // Of the programs that a launch helper starts it was asked when that
+        // was made.
+        #[cfg(target_os = "linux")]
+        if self.helper.get().is_some() {
+            return Ok(());
+        }
+        let mut cmd = std::process::Command::new(&self.launch.program);
+        cmd.args(&self.args)
+            .envs(self.env.iter().map(|(k, v)| (k, v)));
+        giong::grant::check(giong::grant::Effect::run(&cmd))
+    }
+
     /// Starts the engine if it is stopped and its pause is over, on this
     /// worker. Whether it is starting or running after the call.
     pub(crate) fn ensure_started(self: &Arc<Self>) -> bool {
@@ -449,7 +498,9 @@ impl Launcher {
             ready
         };
         if start {
-            giong::spawn(self.clone().run());
+            let life = self.clone().run();
+            let start = || giong::budget::outside(|| giong::spawn(life));
+            drop(self.grants.call(start));
         }
         matches!(*self.phase.borrow(), Phase::Starting | Phase::Running)
     }
@@ -531,6 +582,17 @@ impl Launcher {
     /// for its health URL, then watches it until it exits, is idle, or is
     /// asked to stop.
     async fn run(self: Arc<Self>) {
+        let what = "could not be started";
+        let not_started = |kind, e: std::io::Error| {
+            let engine = format!("engine {} (\"{}\") {what}", self.url, self.launch.program);
+            self.failed(Error::because(kind, engine, e));
+        };
+        // Before the others of its group are stopped for nothing. And where the
+        // gateway's own capability grants keep it from the engine's health URL,
+        // a start would only end after its whole timeout.
+        if let Err(e) = self.check_start() {
+            return not_started(ErrorKind::EngineLaunchFailed, e);
+        }
         let (others, turn) = lock(&self.group).clone();
         let _turn = match &turn {
             Some(t) => Some(t.lock().await),
@@ -545,19 +607,21 @@ impl Launcher {
                 Ok(child) => break child,
                 Err(e) => e,
             };
-            let (kind, why) = match e.kind() {
+            let kind = match e.kind() {
                 std::io::ErrorKind::AddrInUse if Instant::now() < give_up => {
                     giong::time::sleep(PORT_POLL).await;
                     continue;
                 }
-                std::io::ErrorKind::AddrInUse => (
-                    ErrorKind::EngineLaunchFailed,
-                    ", and would answer in its place",
-                ),
-                std::io::ErrorKind::NotFound => (ErrorKind::EngineNotFound, ""),
-                _ => (ErrorKind::EngineLaunchFailed, ""),
+                std::io::ErrorKind::AddrInUse => {
+                    return self.failed(self.error(
+                        ErrorKind::EngineLaunchFailed,
+                        format!("{what}: {e}, and would answer in its place"),
+                    ));
+                }
+                std::io::ErrorKind::NotFound => ErrorKind::EngineNotFound,
+                _ => ErrorKind::EngineLaunchFailed,
             };
-            return self.failed(self.error(kind, format!("could not be started: {e}{why}")));
+            return not_started(kind, e);
         };
         // Its health URL, until it answers, it exits, or time is up.
         let deadline = Instant::now() + self.launch.start_timeout;
@@ -754,13 +818,15 @@ impl EngineChild {
 
     #[cfg(not(target_os = "linux"))]
     fn spawn(program: &str, args: &[String], env: &[(String, String)]) -> std::io::Result<Self> {
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args)
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .stdin(std::process::Stdio::null());
+        // As `giong::process::Command` does by itself.
+        giong::grant::check(giong::grant::Effect::run(&cmd))?;
         // `spawn` returns once the child has run its exec.
         let _forks = lock(&FORKS);
-        let child = std::process::Command::new(program)
-            .args(args)
-            .envs(env.iter().map(|(k, v)| (k, v)))
-            .stdin(std::process::Stdio::null())
-            .spawn()?;
+        let child = cmd.spawn()?;
         Ok(EngineChild { child })
     }
 

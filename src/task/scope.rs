@@ -12,6 +12,7 @@ use super::context::{self, DeadlineAt};
 use super::deadline::{after, poll_timer};
 use super::ready::{MemberWaker, Ready};
 use super::Cancelled;
+use crate::companion::Untaken;
 use crate::error::{Code, Error};
 use crate::executor::store_waker;
 use crate::slab::Slab;
@@ -88,9 +89,6 @@ pub struct Scope<'env, E: 'env = io::Error> {
     /// A run has ended: what `shared` says of a cancel or an error is about
     /// that run, and the next one starts without it.
     ended: Cell<bool>,
-    /// The capability grant the scope's work runs under (`unstable-grants`).
-    #[cfg(feature = "unstable-grants")]
-    grant: Option<crate::grant::Grant>,
 }
 
 struct Child<'env> {
@@ -98,12 +96,29 @@ struct Child<'env> {
     fut: Option<Pin<Box<dyn Future<Output = ()> + 'env>>>,
     /// Set right after the child gets its slot, which its waker names.
     waker: Option<(Arc<MemberWaker>, Waker)>,
+    /// The capability grants in force where the child was spawned. Mostly
+    /// they are those of the scope's run; a scope reached from inside an
+    /// inner grant (a borrow of an outer scope) is no way out of it.
+    #[cfg(feature = "unstable-grants")]
+    grants: Option<Arc<crate::grant::Node>>,
+}
+
+/// A child dropped before it finished: its destructors run under its
+/// grants, as its polls would have.
+#[cfg(feature = "unstable-grants")]
+impl Drop for Child<'_> {
+    fn drop(&mut self) {
+        if let (Some(fut), Some(grants)) = (self.fut.take(), &self.grants) {
+            let _grants = crate::grant::enter_beside(grants);
+            crate::grant::contain_drop(|| drop(fut));
+        }
+    }
 }
 
 struct Shared<E> {
     flags: Rc<Flags>,
-    /// The first error.
-    failure: RefCell<Option<E>>,
+    /// The first error, of whoever failed.
+    failure: RefCell<Option<Untaken<E>>>,
 }
 
 /// The part of a scope's state that does not depend on its error type,
@@ -129,7 +144,7 @@ impl<E> Shared<E> {
     fn fail(&self, e: E) {
         let mut failure = self.failure.borrow_mut();
         if failure.is_none() && !self.flags.failed.get() {
-            *failure = Some(e);
+            *failure = Some(Untaken::new(e));
             drop(failure);
             self.flags.failed.set(true);
             self.flags.ready.wake_parent();
@@ -180,19 +195,7 @@ impl<'env, E: 'env> Scope<'env, E> {
             deadline,
             running: Cell::new(false),
             ended: Cell::new(false),
-            #[cfg(feature = "unstable-grants")]
-            grant: None,
         }
-    }
-
-    /// Runs the scope's work under `grant`: its body, its children, every
-    /// task they start and every library they call can only have the
-    /// effects the grant allows, and those every grant around it allows
-    /// (see [`giong::grant`](crate::grant)). `unstable-grants`.
-    #[cfg(feature = "unstable-grants")]
-    pub fn grant(mut self, grant: crate::grant::Grant) -> Self {
-        self.grant = Some(grant);
-        self
     }
 
     fn shared(&self) -> &Rc<Shared<E>> {
@@ -237,6 +240,8 @@ impl<'env, E: 'env> Scope<'env, E> {
         let id = children.insert(Child {
             fut: Some(fut),
             waker: None,
+            #[cfg(feature = "unstable-grants")]
+            grants: crate::grant::current_node(),
         });
         children.get_mut(id).expect("just inserted").waker =
             Some(MemberWaker::new(id, &shared_ready(self)));
@@ -284,8 +289,6 @@ impl<'env, E: 'env> Scope<'env, E> {
             timer: None,
             armed: None,
             kernel: None,
-            #[cfg(feature = "unstable-grants")]
-            grant: None,
             started: false,
             body_solo: false,
             woken: Vec::new(),
@@ -351,14 +354,16 @@ impl fmt::Debug for CancelHandle {
 
 /// What a child shares with its [`ScopeHandle`].
 struct Slot<T> {
-    value: RefCell<Option<T>>,
+    /// Until the handle takes it. Of the child: when nobody does, it is
+    /// dropped as that would have dropped it.
+    value: RefCell<Option<Untaken<T>>>,
     waker: RefCell<Option<Waker>>,
     done: Cell<bool>,
 }
 
 impl<T> Slot<T> {
     fn set(&self, value: T) {
-        *self.value.borrow_mut() = Some(value);
+        *self.value.borrow_mut() = Some(Untaken::new(value));
         self.done.set(true);
         let waker = self.waker.borrow_mut().take();
         if let Some(waker) = waker {
@@ -387,7 +392,7 @@ impl<T> Future for ScopeHandle<T> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
         if let Some(value) = self.slot.value.borrow_mut().take() {
-            return Poll::Ready(value);
+            return Poll::Ready(value.into_inner());
         }
         assert!(
             !self.slot.done.get(),
@@ -419,9 +424,6 @@ pub struct Run<'s, 'env, E: 'env, T, B> {
     timer: Option<Sleep>,
     armed: Option<Waker>,
     kernel: Option<DeadlineAt>,
-    /// The scope's grant on top of the chain in force at the first poll.
-    #[cfg(feature = "unstable-grants")]
-    grant: Option<Arc<crate::grant::Node>>,
     started: bool,
     /// The body was last polled with the run's own waker, as it is while
     /// the scope has no children: it is then polled at every poll of the
@@ -492,77 +494,13 @@ where
             // SAFETY: `body` is structurally pinned (see `finish`); the other
             // fields are not.
             let this = unsafe { self.as_mut().get_unchecked_mut() };
-            let _deadline = scope.deadline.map(|at| {
-                context::enter_deadline(*this.kernel.get_or_insert_with(|| DeadlineAt::new(at)))
-            });
-            #[cfg(feature = "unstable-grants")]
-            let _grant = match &scope.grant {
-                Some(g) => Some(crate::grant::enter(
-                    this.grant
-                        .get_or_insert_with(|| crate::grant::Node::push(g.clone())),
-                )),
-                None => None,
-            };
-            let had_shared = scope.shared.get().is_some();
-            if let Some(shared) = scope.shared.get() {
-                shared.flags.ready.set_parent(cx.waker());
-                shared.flags.ready.take(&mut this.woken);
-                // Oldest first; members woken while these run wait for the
-                // next poll, so a child that keeps waking itself cannot hold
-                // the others back.
-                this.woken.reverse();
-            }
-            if this.body_solo {
-                this.poll_body(cx);
-            }
-            while let Some(id) = this.woken.pop() {
-                if scope.stopped() {
-                    break;
-                }
-                if id == BODY {
-                    this.poll_body(cx);
-                    continue;
-                }
-                let taken = {
-                    let mut children = scope.children.borrow_mut();
-                    children.get_mut(id).and_then(|child| {
-                        let (state, waker) = child.waker.as_ref()?;
-                        let fut = child.fut.take()?;
-                        state.clear();
-                        Some((fut, waker.clone()))
-                    })
-                };
-                let Some((mut fut, waker)) = taken else {
-                    continue;
-                };
-                let done = fut
-                    .as_mut()
-                    .poll(&mut Context::from_waker(&waker))
-                    .is_ready();
-                let mut children = scope.children.borrow_mut();
-                if done {
-                    children.remove(id);
-                    drop(children);
-                    drop(fut);
-                } else if let Some(child) = children.get_mut(id) {
-                    child.fut = Some(fut);
-                }
-            }
-            this.woken.clear();
-            if !had_shared {
-                if let Some(shared) = scope.shared.get() {
-                    // The body spawned the first children (or cancelled)
-                    // during this poll: they are polled at the next one.
-                    shared.flags.ready.set_parent(cx.waker());
-                    cx.waker().wake_by_ref();
-                }
-            }
+            this.poll_members(cx);
         }
         if let Some(shared) = scope.shared.get() {
             let failure = shared.failure.borrow_mut().take();
             if let Some(e) = failure {
                 self.as_mut().finish();
-                return Poll::Ready(Err(e));
+                return Poll::Ready(Err(e.into_inner()));
             }
             if shared.flags.cancelled.get() {
                 // SAFETY: `output` is not pinned.
@@ -602,6 +540,92 @@ where
     E: 'env,
     B: Future<Output = Result<T, E>>,
 {
+    /// Polls the body and the children that were woken, and what they wake.
+    ///
+    /// Only reached through the pinned `Run`, as [`poll_body`](Self::poll_body).
+    fn poll_members(&mut self, cx: &mut Context<'_>) {
+        let scope = self.scope;
+        let _deadline = scope.deadline.map(|at| {
+            context::enter_deadline(*self.kernel.get_or_insert_with(|| DeadlineAt::new(at)))
+        });
+        let had_shared = scope.shared.get().is_some();
+        if let Some(shared) = scope.shared.get() {
+            shared.flags.ready.set_parent(cx.waker());
+            shared.flags.ready.take(&mut self.woken);
+            // Oldest first; members woken while these run wait for the
+            // next poll, so a child that keeps waking itself cannot hold
+            // the others back.
+            self.woken.reverse();
+        }
+        if self.body_solo {
+            self.poll_body(cx);
+        }
+        while let Some(id) = self.woken.pop() {
+            if scope.stopped() {
+                break;
+            }
+            if id == BODY {
+                self.poll_body(cx);
+                continue;
+            }
+            let taken = {
+                let mut children = scope.children.borrow_mut();
+                children.get_mut(id).and_then(|child| {
+                    let (state, waker) = child.waker.as_ref()?;
+                    let fut = child.fut.take()?;
+                    state.clear();
+                    Some((
+                        fut,
+                        waker.clone(),
+                        #[cfg(feature = "unstable-grants")]
+                        child.grants.clone(),
+                    ))
+                })
+            };
+            #[cfg(not(feature = "unstable-grants"))]
+            let Some((mut fut, waker)) = taken
+            else {
+                continue;
+            };
+            #[cfg(feature = "unstable-grants")]
+            let Some((mut fut, waker, grants)) = taken
+            else {
+                continue;
+            };
+            let mut child = || {
+                let mut cx = Context::from_waker(&waker);
+                fut.as_mut().poll(&mut cx).is_ready()
+            };
+            #[cfg(not(feature = "unstable-grants"))]
+            let done = child();
+            // Kept until the child's future is dropped, below.
+            #[cfg(feature = "unstable-grants")]
+            let grants = grants.as_ref().map(crate::grant::enter_beside);
+            #[cfg(feature = "unstable-grants")]
+            let done = match &grants {
+                Some(beside) if beside.adds() => crate::grant::contain(child),
+                _ => child(),
+            };
+            let mut children = scope.children.borrow_mut();
+            if done {
+                children.remove(id);
+                drop(children);
+                drop(fut);
+            } else if let Some(child) = children.get_mut(id) {
+                child.fut = Some(fut);
+            }
+        }
+        self.woken.clear();
+        if !had_shared {
+            if let Some(shared) = scope.shared.get() {
+                // The body spawned the first children (or cancelled)
+                // during this poll: they are polled at the next one.
+                shared.flags.ready.set_parent(cx.waker());
+                cx.waker().wake_by_ref();
+            }
+        }
+    }
+
     /// Polls the body, if it has not returned: with the run's own waker
     /// while the scope has no children, so that a scope used only for its
     /// deadline costs no waker of its own; with the body's member waker

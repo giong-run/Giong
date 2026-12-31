@@ -36,6 +36,7 @@ giong-proto/conformance/run.sh     # Google's protobuf conformance suite (builds
 (cd giong-proto/conformance && cargo test --release)   # differential tests against prost
 giong-grpc/interop/run.sh          # gRPC's interoperability cases against grpc-go, both directions (needs Go 1.24+)
 scripts/semver.sh            # no breaking API change since the last release (cargo-semver-checks)
+SINCE=v1.7.0 scripts/companions.sh   # the companion crates of that release build with this giong (CI's `semver` runs it once grants are stable)
 scripts/instr.py check       # instructions per operation and heap per idle connection vs bench/instr/baseline.csv
 ```
 

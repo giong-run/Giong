@@ -315,7 +315,8 @@ impl Conn {
                 self.paused.set(false);
                 return Poll::Ready(());
             }
-            self.paused_reader.set(Some(cx.waker().clone()));
+            self.paused_reader
+                .set(Some(giong::companion::kept_waker(cx.waker())));
             Poll::Pending
         })
         .await;

@@ -17,6 +17,7 @@ mod format;
 // Elsewhere for the tests of what its flags mean.
 #[cfg(any(target_os = "macos", test))]
 mod fsevents;
+mod grant_rules;
 mod hist;
 mod host;
 #[cfg(target_os = "linux")]

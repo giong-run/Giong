@@ -49,6 +49,7 @@ use std::cell::{Cell, OnceCell};
 use std::sync::{Arc, PoisonError};
 use std::task::{Wake, Waker};
 
+use crate::companion::{kept_waker, wakes_same};
 use crate::executor::{drop_quietly, quietly, KeptWaker};
 use crate::runtime::{self, Inject, WorkerShared};
 
@@ -543,7 +544,7 @@ impl Seats {
         let mut list = shared.list();
         let woken_since = shared.wakes.load(Ordering::Acquire) != self.before.get();
         if !seat.is_taken() {
-            seat.0 = list.push(waker.clone());
+            seat.0 = list.push(kept_waker(waker));
             debug_assert!(seat.0 < LISTED);
             // Never while one waits alone: it is given a seat first.
             self.state.set(match self.state.get() {
@@ -564,8 +565,12 @@ impl Seats {
             let slot = &mut list.slots[seat.0 as usize];
             slot.aside = false;
             slot.woken = woken_since;
-            if !slot.waker.as_ref().is_some_and(|old| old.will_wake(waker)) {
-                let old = slot.waker.replace(waker.clone());
+            if !slot
+                .waker
+                .as_ref()
+                .is_some_and(|old| wakes_same(old, waker))
+            {
+                let old = slot.waker.replace(kept_waker(waker));
                 drop(list);
                 drop_quietly(old);
             } else {
@@ -583,8 +588,8 @@ impl Seats {
             slot.owes = false;
         }
         let old = match &slot.waker {
-            Some(old) if old.will_wake(waker) => return,
-            _ => slot.waker.replace(waker.clone()),
+            Some(old) if wakes_same(old, waker) => return,
+            _ => slot.waker.replace(kept_waker(waker)),
         };
         let woken = slot.woken;
         drop(list);

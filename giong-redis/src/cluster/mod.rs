@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
+use giong::companion::MadeUnder;
 use giong::time::Instant;
 
 use crate::client::Client;
@@ -111,6 +112,9 @@ struct Inner {
     refresh: RefCell<Refresh>,
     /// Where the next command without keys goes.
     next_any: Cell<usize>,
+    /// Those of the code that connected to the cluster: every connection to
+    /// it is opened under them, whichever task's command needs one.
+    grants: MadeUnder,
 }
 
 /// Which primary serves each slot.
@@ -138,6 +142,8 @@ struct Node {
     addr: Addr,
     config: Config,
     conn: RefCell<NodeConn>,
+    /// The cluster's.
+    grants: MadeUnder,
 }
 
 #[derive(Default)]
@@ -153,11 +159,12 @@ struct NodeConn {
 }
 
 impl Node {
-    fn new(addr: Addr, template: &Config) -> Rc<Node> {
+    fn new(addr: Addr, template: &Config, grants: &MadeUnder) -> Rc<Node> {
         Rc::new(Node {
             config: template.for_node(&addr.host, addr.port),
             addr,
             conn: RefCell::default(),
+            grants: grants.clone(),
         })
     }
 
@@ -183,10 +190,11 @@ impl Node {
             if open {
                 // Every task of the worker shares the connection. So it is
                 // opened in a task of its own, not in the one that needs it
-                // first, whose future may not be polled again, and outside
-                // the budget of that one.
+                // first, whose future may not be polled again, and neither
+                // in the budget nor under the grants of that one.
                 let opening = Opening { node: self.clone() };
-                drop(giong::budget::outside(|| giong::spawn(opening.run())));
+                let open = || giong::budget::outside(|| giong::spawn(opening.run()));
+                drop(self.grants.call(open));
             }
             // No longer than the connect timeout, which ends the attempt.
             poll_fn(|cx| {
@@ -194,7 +202,7 @@ impl Node {
                 if c.attempts != attempt {
                     return Poll::Ready(());
                 }
-                c.waiters.push(cx.waker().clone());
+                c.waiters.push(giong::companion::kept_waker(cx.waker()));
                 Poll::Pending
             })
             .await;
@@ -363,6 +371,7 @@ impl Cluster {
                         }),
                         refresh: RefCell::default(),
                         next_any: Cell::new(0),
+                        grants: MadeUnder::new(),
                     });
                     inner.install(ranges);
                     // The seed's connection serves its node, when it is a
@@ -529,19 +538,14 @@ impl Cluster {
         let slot = slot::slot(bulk_body(&buf));
         let mut tries = 0;
         loop {
-            let node = self.inner.route(slot);
-            match node {
-                Some(node) => match Client::connect(&node.config).await {
+            let e = match self.inner.route(slot) {
+                Some(node) => match node.grants.run(Client::connect(&node.config)).await {
                     Ok(client) => return Ok(client),
-                    Err(e) if tries >= MAX_REDIRECTS => return Err(e),
-                    Err(_) => {}
+                    Err(e) => e,
                 },
-                None if tries >= MAX_REDIRECTS => return Err(unserved(slot)),
-                None => {}
-            }
-            tries += 1;
-            backoff(tries).await;
-            let _ = self.inner.refresh_now().await;
+                None => unserved(slot),
+            };
+            self.inner.try_again(e, false, &mut tries).await?;
         }
     }
 
@@ -707,7 +711,9 @@ impl Inner {
                         .chain(&map.others)
                         .find(|n| n.addr == r.primary)
                         .cloned()
-                        .unwrap_or_else(|| Node::new(r.primary.clone(), &self.template));
+                        .unwrap_or_else(|| {
+                            Node::new(r.primary.clone(), &self.template, &self.grants)
+                        });
                     primaries.push(node);
                     primaries.len() - 1
                 }
@@ -754,7 +760,7 @@ impl Inner {
         }
         // Another command may have met it since.
         Ok(Some(self.known(&addr).unwrap_or_else(|| {
-            let node = Node::new(addr, &self.template);
+            let node = Node::new(addr, &self.template, &self.grants);
             self.map.borrow_mut().others.push(node.clone());
             node
         })))
@@ -868,31 +874,22 @@ impl Inner {
                 Target::Ask(node) => (Some(node.clone()), true),
             };
             let Some(node) = node else {
-                if tries >= MAX_REDIRECTS {
-                    return Err(match slot {
-                        Some(s) => unserved(s),
-                        None => Error::new(
-                            ErrorKind::Cluster,
-                            "no primary of the cluster is known, even after reading the slot \
-                             map again; try again later",
-                        ),
-                    });
-                }
-                tries += 1;
-                backoff(tries).await;
-                let _ = self.refresh_now().await;
+                let e = match slot {
+                    Some(s) => unserved(s),
+                    None => Error::new(
+                        ErrorKind::Cluster,
+                        "no primary of the cluster is known, even after reading the slot map \
+                         again; try again later",
+                    ),
+                };
+                self.try_again(e, false, &mut tries).await?;
                 continue;
             };
             let client = match node.client().await {
                 Ok(c) => c,
                 Err(e) => {
-                    // Nothing was sent: try again once the map is read.
-                    if tries >= MAX_REDIRECTS {
-                        return Err(e);
-                    }
-                    tries += 1;
-                    backoff(tries).await;
-                    let _ = self.refresh_now().await;
+                    // Nothing was sent.
+                    self.try_again(e, slot.is_none(), &mut tries).await?;
                     target = home();
                     continue;
                 }
@@ -990,25 +987,20 @@ impl Inner {
                 }
             }
             let mut clients = Vec::with_capacity(groups.len());
-            let mut failed = missing.map(unserved);
+            let mut failed = missing.map(|s| (unserved(s), false));
             if failed.is_none() {
-                for (node, _) in &groups {
+                for (node, of) in &groups {
                     match node.client().await {
                         Ok(c) => clients.push(c),
                         Err(e) => {
-                            failed = Some(e);
+                            failed = Some((e, of.iter().all(|&i| slots[i].is_none())));
                             break;
                         }
                     }
                 }
             }
-            if let Some(e) = failed {
-                if tries >= MAX_REDIRECTS {
-                    return Err(e);
-                }
-                tries += 1;
-                backoff(tries).await;
-                let _ = self.refresh_now().await;
+            if let Some((e, any)) = failed {
+                self.try_again(e, any, &mut tries).await?;
                 continue;
             }
             let parts: Vec<Pipeline> = if groups.len() == 1 {
@@ -1078,6 +1070,29 @@ impl Inner {
         Ok(replies)
     }
 
+    /// After a node that could not be reached, before anything was sent: waits
+    /// and reads the slot map again, for one more try, or gives the error
+    /// back after the last one. A refusal by a grant stays one however long
+    /// one waits: only a command that `any` node will do for goes on, to the
+    /// next.
+    async fn try_again(self: &Rc<Self>, e: Error, any: bool, tries: &mut u32) -> Result<(), Error> {
+        let refused = giong::grant::is_refusal(&e);
+        if refused && !any {
+            // The slot may be served by another node by now.
+            self.schedule_refresh();
+            return Err(e);
+        }
+        if *tries >= MAX_REDIRECTS {
+            return Err(e);
+        }
+        *tries += 1;
+        if !refused {
+            backoff(*tries).await;
+            let _ = self.refresh_now().await;
+        }
+        Ok(())
+    }
+
     /// Reads the slot map again in the background, unless that was done a
     /// moment ago or is being done.
     fn schedule_refresh(self: &Rc<Self>) {
@@ -1099,7 +1114,7 @@ impl Inner {
             if r.done != done {
                 return Poll::Ready(());
             }
-            r.waiters.push(cx.waker().clone());
+            r.waiters.push(giong::companion::kept_waker(cx.waker()));
             Poll::Pending
         })
         .await;
@@ -1122,7 +1137,7 @@ impl Inner {
         };
         // The map is every task's: read in a task of its own, not in the one
         // that met the redirection, whose future may not be polled again, and
-        // outside the budget of that one.
+        // neither in the budget nor under the grants of that one.
         let mut ending = Ending {
             inner: self.clone(),
             error: Some(Error::new(
@@ -1134,7 +1149,8 @@ impl Inner {
             ending.error = ending.inner.read_map().await.err();
             drop(ending);
         };
-        drop(giong::budget::outside(|| giong::spawn(read)));
+        let read = || giong::budget::outside(|| giong::spawn(read));
+        drop(self.grants.call(read));
         done
     }
 
@@ -1156,7 +1172,7 @@ impl Inner {
             }
         }
         for seed in &self.seeds {
-            match Client::connect(seed).await {
+            match self.grants.run(Client::connect(seed)).await {
                 Ok(client) => match self.slots_from(&client, &host_of(seed)).await {
                     Ok(()) => return Ok(()),
                     Err(e) => last = Some(e),
@@ -1295,7 +1311,8 @@ mod tests {
                 host: "127.0.0.1".to_owned(),
                 port: 1,
             };
-            let node = Node::new(addr, &Config::from_url("redis://127.0.0.1").unwrap());
+            let config = Config::from_url("redis://127.0.0.1").unwrap();
+            let node = Node::new(addr, &config, &MadeUnder::new());
             // As when its task panics.
             node.conn.borrow_mut().opening = true;
             let opening = Opening { node: node.clone() };

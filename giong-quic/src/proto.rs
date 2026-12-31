@@ -22,7 +22,8 @@ use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use giong::net::{SendOptions, UdpSocket};
+use giong::companion::{kept_waker, Kept};
+use giong::net::{Heard, HeardFrom, SendOptions, UdpSocket};
 use quinn_proto::{
     ConnectionError, ConnectionHandle, DatagramEvent, Dir, EcnCodepoint, EndpointConfig,
     EndpointEvent, Event, ReadError, StreamEvent, StreamId, TransportError, TransportErrorCode,
@@ -33,6 +34,7 @@ use crate::common::{
     add_waker, datagrams, made, room_to_receive, sent, wake_all, IfPanics, Line, Past, Refused,
     Tokens, Waiters, ANSWERS_WAITING, SHORT_ANSWER,
 };
+use crate::config::ClientConfig;
 use crate::depth::Depth;
 use crate::engine::{quietly, wake, Bound, Driven, Engine, Sid};
 use crate::error;
@@ -72,7 +74,9 @@ pub(crate) struct Shared {
 /// What makes an endpoint a server.
 struct Server {
     config: crate::ServerConfig,
-    proto: Arc<quinn_proto::ServerConfig>,
+    /// With the grants of `config`, for the endpoint of a new driver as for
+    /// that of the first.
+    proto: Kept<Arc<quinn_proto::ServerConfig>>,
 }
 
 #[derive(Default)]
@@ -94,7 +98,9 @@ struct Wakers {
 }
 
 struct Conn {
-    c: quinn_proto::Connection,
+    /// With the grants of its configuration, whose code the driver runs for
+    /// the handshake and for each packet, and drops with the connection.
+    c: Kept<quinn_proto::Connection>,
     /// The address it began from. The one its last packet came from may be
     /// forged.
     from: IpAddr,
@@ -173,6 +179,8 @@ struct Conn {
     sending: usize,
     /// Waiting for every finished or reset stream to be acknowledged.
     flushed: Waiters,
+    /// Server: where its datagrams came from.
+    heard: HeardFrom,
     /// Waiting for the acknowledgement of a stream this side reset, which
     /// quinn-proto gives no event for: woken each time the connection is
     /// driven, to look again.
@@ -373,7 +381,7 @@ impl Conn {
     /// Every stream this side finished or reset is acknowledged (or the
     /// connection is over).
     fn is_flushed(&mut self) -> bool {
-        self.lost.is_some() || self.c.streams().send_streams() <= self.sending
+        self.lost.is_some() || self.c.plain().streams().send_streams() <= self.sending
     }
 
     /// A stream of the early data the server refused. The TLS session is
@@ -390,7 +398,7 @@ impl Conn {
     fn take_early(&mut self, handshaking: bool) {
         // Without 0-RTT keys nothing came in early data.
         if self.incoming && self.early && handshaking && self.c.has_0rtt() {
-            while let Some(id) = self.c.streams().accept(Dir::Bi) {
+            while let Some(id) = self.c.plain().streams().accept(Dir::Bi) {
                 self.early_bi.push_back(id);
                 // quinn-proto counts it from now on, handle or not.
                 self.sending += 1;
@@ -403,7 +411,7 @@ impl Conn {
 
 struct Send {
     data: Vec<u8>,
-    to: SocketAddr,
+    to: Heard,
     segment: usize,
     ecn: u8,
     /// The local address to send from: the one the peer sent to, on a
@@ -414,7 +422,10 @@ struct Send {
 }
 
 struct State {
-    ep: quinn_proto::Endpoint,
+    /// With the grants of the server's configuration, whose code it runs for
+    /// each client that asks and drops with itself; a client's have those of
+    /// whoever made the endpoint.
+    ep: Kept<quinn_proto::Endpoint>,
     conns: Vec<Option<Conn>>,
     /// The slot in `conns` of the connection quinn-proto knows by each
     /// of its handles.
@@ -541,7 +552,7 @@ fn hand_over(
     now: Instant,
 ) {
     if closed {
-        conn.c.close(now, 0u32.into(), Bytes::new());
+        conn.c.plain().close(now, 0u32.into(), Bytes::new());
         conn.told.closing.store(true, Ordering::Relaxed);
         return;
     }
@@ -559,7 +570,7 @@ impl Conn {
         if let Some(code) = self.streams.get(&qid(s)).and_then(|w| w.stopped) {
             return Ok(Some(code));
         }
-        let code = self.c.send_stream(qid(s)).stopped()?;
+        let code = self.c.plain().send_stream(qid(s)).stopped()?;
         Ok(code.map(|c| c.into_inner()))
     }
 
@@ -591,7 +602,7 @@ impl State {
         if !self.wake {
             self.wake = true;
             if let Some(w) = self.driver_waker.take() {
-                w.wake();
+                wake(w);
             }
         }
     }
@@ -630,7 +641,7 @@ impl State {
     fn insert(
         &mut self,
         ch: ConnectionHandle,
-        c: quinn_proto::Connection,
+        c: Kept<quinn_proto::Connection>,
         incoming: Option<Instant>,
         early: bool,
         told: Arc<Told>,
@@ -680,6 +691,7 @@ impl State {
             armed: None,
             sending: 0,
             flushed: Waiters::default(),
+            heard: HeardFrom::default(),
             resets: Waiters::default(),
         });
         if let Some(c) = &mut self.conns[slot] {
@@ -690,7 +702,9 @@ impl State {
         slot
     }
 
-    fn out(&mut self, t: &quinn_proto::Transmit, data: &[u8]) {
+    /// An answer to a datagram that came from `from`.
+    fn out(&mut self, t: &quinn_proto::Transmit, data: &[u8], from: Heard) {
+        debug_assert_eq!(t.destination, from.addr());
         if self.waiting.len() >= ANSWERS_WAITING {
             return;
         }
@@ -698,7 +712,7 @@ impl State {
         v.extend_from_slice(data);
         self.sends.push(Send {
             data: v,
-            to: t.destination,
+            to: from,
             segment: 0,
             ecn: 0,
             src: t.src_ip,
@@ -709,7 +723,7 @@ impl State {
     fn handle(
         &mut self,
         now: Instant,
-        from: SocketAddr,
+        from: Heard,
         local: Option<IpAddr>,
         ecn: u8,
         mut data: BytesMut,
@@ -738,7 +752,7 @@ impl State {
     fn handle_one(
         &mut self,
         now: Instant,
-        from: SocketAddr,
+        from: Heard,
         local: Option<IpAddr>,
         ecn: Option<EcnCodepoint>,
         one: BytesMut,
@@ -752,12 +766,14 @@ impl State {
             let copy = (self.closed && !self.refuses && ty & 0x80 != 0).then(|| one.clone());
             let again = self.stays.is_some_and(|until| now < until);
             let again = again.then(|| one.clone());
-            let event = self
-                .ep
-                .handle(now, from, local, ecn, one, &mut self.scratch);
+            let scratch = &mut self.scratch;
+            let handle = |ep: &mut quinn_proto::Endpoint| {
+                ep.handle(now, from.addr(), local, ecn, one, scratch)
+            };
+            let event = self.ep.with(handle);
             let event = match (event, copy) {
                 (Some(DatagramEvent::NewConnection(inc)), Some(data)) => {
-                    self.ep.ignore(inc);
+                    self.ep.with(|ep| ep.ignore(inc));
                     return self.turn_away(data, from, local, ecn);
                 }
                 // The 0-RTT packets after its Initial: no connection here
@@ -781,28 +797,32 @@ impl State {
                     // A closed endpoint, still draining its connections,
                     // refuses at once rather than leave the client to its
                     // timeout.
+                    let scratch = &mut self.scratch;
                     let answer = if self.closed || full {
-                        Some(self.ep.refuse(inc, &mut self.scratch))
+                        Some(self.ep.with(|ep| ep.refuse(inc, scratch)))
                     } else if unproven {
-                        match self.ep.retry(inc, &mut self.scratch) {
+                        self.ep.with(|ep| match ep.retry(inc, scratch) {
                             Ok(t) => Some(t),
                             Err(e) => {
-                                self.ep.ignore(e.into_incoming());
+                                ep.ignore(e.into_incoming());
                                 None
                             }
-                        }
+                        })
                     } else {
                         let told = Arc::<Told>::default();
                         // Only the answer to send is kept of a refusal.
-                        let accepted = Closable::building_for(&told, || {
-                            self.ep
-                                .accept(inc, now, &mut self.scratch, None)
-                                .map_err(|e| e.response)
-                        });
+                        let accept = |ep: &mut quinn_proto::Endpoint| {
+                            ep.accept(inc, now, scratch, None).map_err(|e| e.response)
+                        };
+                        let accepted = Closable::building_for(&told, || self.ep.with(accept));
                         match accepted {
                             Ok((ch, c)) => {
                                 let early = self.early_data;
-                                self.insert(ch, c, Some(now), early, told);
+                                let c = self.ep.beside(c);
+                                let i = self.insert(ch, c, Some(now), early, told);
+                                let c = self.conn(i);
+                                c.heard
+                                    .add(from, || (Some(c.c.remote_address()), Some(c.at)));
                                 if let Some(old) = gives_way {
                                     self.give_up(old, now, "too many clients at once");
                                 }
@@ -813,7 +833,7 @@ impl State {
                     };
                     if let Some(t) = answer {
                         let d = std::mem::take(&mut self.scratch);
-                        self.out(&t, &d[..t.size]);
+                        self.out(&t, &d[..t.size], from);
                         self.scratch = d;
                     }
                 }
@@ -829,12 +849,16 @@ impl State {
                         }
                     }
                     if let Some(Some(c)) = self.conns.get_mut(slot) {
-                        let at = c.comes_from(from, now).filter(|_| c.ch == ch);
+                        let at = c.comes_from(from.addr(), now).filter(|_| c.ch == ch);
                         let ev = match (at, again) {
-                            (Some(at), _) if at == from => Some(ev),
+                            (Some(at), _) if at == from.addr() => Some(ev),
                             // The event has the address it was made with.
                             (Some(at), Some(one)) => {
-                                match self.ep.handle(now, at, local, ecn, one, &mut self.scratch) {
+                                let scratch = &mut self.scratch;
+                                let handle = |ep: &mut quinn_proto::Endpoint| {
+                                    ep.handle(now, at, local, ecn, one, scratch)
+                                };
+                                match self.ep.with(handle) {
                                     Some(DatagramEvent::ConnectionEvent(_, ev)) => Some(ev),
                                     _ => None,
                                 }
@@ -845,8 +869,12 @@ impl State {
                             let handshaking = c.c.is_handshaking();
                             let was = c.c.remote_address();
                             let told = c.told.clone();
-                            Closable::building_for(&told, || c.c.handle_event(ev));
-                            c.followed(was, from, size, now);
+                            Closable::building_for(&told, || c.c.with(|c| c.handle_event(ev)));
+                            c.followed(was, from.addr(), size, now);
+                            if c.incoming {
+                                c.heard
+                                    .add(from, || (Some(c.c.remote_address()), Some(c.at)));
+                            }
                             self.stays = self.stays.max(c.stays_until());
                             c.take_early(handshaking);
                             if c.c.is_closed() {
@@ -859,7 +887,7 @@ impl State {
                 }
                 Some(DatagramEvent::Response(t)) => {
                     let d = std::mem::take(&mut self.scratch);
-                    self.out(&t, &d[..t.size]);
+                    self.out(&t, &d[..t.size], from);
                     self.scratch = d;
                 }
                 None => {}
@@ -872,7 +900,7 @@ impl State {
     fn turn_away(
         &mut self,
         data: BytesMut,
-        from: SocketAddr,
+        from: Heard,
         local: Option<IpAddr>,
         ecn: Option<EcnCodepoint>,
     ) {
@@ -913,7 +941,8 @@ impl State {
         };
         self.unaccepted.remove(i);
         c.ends_by = None;
-        c.c.close(now, 0u32.into(), Bytes::from_static(why.as_bytes()));
+        c.c.plain()
+            .close(now, 0u32.into(), Bytes::from_static(why.as_bytes()));
         // With early data the application may have it.
         c.lose(ConnectionError::TimedOut);
         c.given_up = true;
@@ -996,14 +1025,14 @@ impl State {
             }
             #[cfg(test)]
             tests::LOOKS.with(|n| n.set(n.get() + 1));
-            if c.c.poll_timeout().is_some_and(|t| t <= now) {
+            if c.c.plain().poll_timeout().is_some_and(|t| t <= now) {
                 let told = c.told.clone();
                 let path = c.path();
-                Closable::building_for(&told, || c.c.handle_timeout(now));
+                Closable::building_for(&told, || c.c.with(|c| c.handle_timeout(now)));
                 if c.path() != path {
                     // No answer from the new one, so it is back on the one
                     // before: a packet there sets that timer anew, too.
-                    c.c.ping();
+                    c.c.plain().ping();
                     c.moved = true;
                 }
                 self.mark(i);
@@ -1072,7 +1101,7 @@ impl State {
         };
         #[cfg(test)]
         tests::LOOKS.with(|n| n.set(n.get() + 1));
-        let at = c.c.poll_timeout().into_iter().chain(c.ends_by);
+        let at = c.c.plain().poll_timeout().into_iter().chain(c.ends_by);
         let Some(at) = at.min() else {
             return;
         };
@@ -1123,14 +1152,14 @@ impl State {
         }
         loop {
             let mut again = false;
-            while let Some(ev) = conn.c.poll_endpoint_events() {
-                if let Some(cev) = self.ep.handle_event(ch, ev) {
+            while let Some(ev) = conn.c.plain().poll_endpoint_events() {
+                if let Some(cev) = self.ep.plain().handle_event(ch, ev) {
                     let told = conn.told.clone();
-                    Closable::building_for(&told, || conn.c.handle_event(cev));
+                    Closable::building_for(&told, || conn.c.with(|c| c.handle_event(cev)));
                     again = true;
                 }
             }
-            while let Some(ev) = conn.c.poll() {
+            while let Some(ev) = conn.c.plain().poll() {
                 match ev {
                     Event::HandshakeDataReady
                         if conn.incoming && conn.early && conn.c.has_0rtt() =>
@@ -1208,11 +1237,11 @@ impl State {
                 }
             }
             let drained = conn.c.is_drained();
-            tell_places(&mut conn.c);
+            tell_places(conn.c.plain());
             // What goes past all that waits, if that is so.
             let sent = conn.told.burst.load(Ordering::Relaxed);
             let waiting = self.waiting.iter().chain(&self.sends);
-            let waiting = waiting.filter(|s| !s.past).map(|s| s.to);
+            let waiting = waiting.filter(|s| !s.past).map(|s| s.to.addr());
             let past = self.past.opens(sent, conn.c.remote_address(), waiting);
             loop {
                 // What it has to send waits when the socket is full or this
@@ -1256,7 +1285,8 @@ impl State {
                     due => due.min(most),
                 };
                 let counted = moved.then(|| conn.counted());
-                match conn.c.poll_transmit(now, segments, &mut self.scratch) {
+                let buf = &mut self.scratch;
+                match conn.c.with(|c| c.poll_transmit(now, segments, buf)) {
                     Some(t) => {
                         conn.sent(before, t.destination);
                         // Not a PATH_CHALLENGE to the path before, which may
@@ -1279,7 +1309,7 @@ impl State {
                         }
                         self.sends.push(Send {
                             data: v,
-                            to: t.destination,
+                            to: conn.heard.answer(t.destination),
                             segment: t.segment_size.unwrap_or(0),
                             ecn: t.ecn.map_or(0, |e| e as u8),
                             src: t.src_ip,
@@ -1312,7 +1342,7 @@ impl State {
         if (gone || conn.given_up) && conn.refs == 0 {
             if !gone {
                 // Told of its end; quinn-proto's endpoint forgets it now.
-                self.ep.handle_event(ch, EndpointEvent::drained());
+                self.ep.plain().handle_event(ch, EndpointEvent::drained());
             }
             if conn.incoming {
                 self.unaccepted.remove(i);
@@ -1336,7 +1366,7 @@ impl State {
 
 /// What woke the driver.
 enum Woke {
-    Datagram(io::Result<(giong::net::Datagram, SocketAddr)>),
+    Datagram(io::Result<(giong::net::Datagram, Heard)>),
     Forwarded(Forwarded),
     Other,
 }
@@ -1409,7 +1439,7 @@ async fn drive((sh, sock, route): Bound<Shared>) {
         // Wait for a datagram, one that another worker passes on, the
         // next deadline, or a handle's call.
         let first = {
-            let mut recv = pin!(sock.recv_from());
+            let mut recv = pin!(sock.recv_heard());
             let passed = async {
                 match inbox.as_mut() {
                     Some(inbox) => inbox.recv().await,
@@ -1435,7 +1465,7 @@ async fn drive((sh, sock, route): Bound<Shared>) {
                 if st.wake || !st.opened.is_empty() {
                     return Poll::Ready(Woke::Other);
                 }
-                st.driver_waker = Some(cx.waker().clone());
+                st.driver_waker = Some(kept_waker(cx.waker()));
                 Poll::Pending
             })
             .await
@@ -1485,7 +1515,7 @@ async fn drive((sh, sock, route): Bound<Shared>) {
             }
             n += 1;
             next = if n < RECV_BATCH {
-                let mut f = pin!(sock.recv_from());
+                let mut f = pin!(sock.recv_heard());
                 poll_fn(|cx| match f.as_mut().poll(cx) {
                     Poll::Ready(r) => Poll::Ready(Some(r)),
                     Poll::Pending => Poll::Ready(None),
@@ -1548,7 +1578,7 @@ fn send_past(sh: &Rc<Shared>, sock: &Rc<UdpSocket>, s: Send) {
 /// task's first poll registers its waker, so the no-op one used here is never
 /// needed.
 fn send_now(sh: &Rc<Shared>, sock: &Rc<UdpSocket>, s: Send) {
-    sh.st.borrow_mut().past.waits_next(Some(s.to));
+    sh.st.borrow_mut().past.waits_next(Some(s.to.addr()));
     let mut send = Box::pin(send(sh.clone(), sock.clone(), s));
     let mut cx = std::task::Context::from_waker(Waker::noop());
     if send.as_mut().poll(&mut cx).is_pending() {
@@ -1585,7 +1615,7 @@ async fn send_waiting(sh: Rc<Shared>, sock: Rc<UdpSocket>, first: impl Future<Ou
     loop {
         let next = sh.st.borrow_mut().waiting.pop_front();
         if let Some(next) = next {
-            sh.st.borrow_mut().past.waits_next(Some(next.to));
+            sh.st.borrow_mut().past.waits_next(Some(next.to.addr()));
             sent(send(sh.clone(), sock.clone(), next), full).await;
             continue;
         }
@@ -1613,20 +1643,21 @@ async fn send_waiting(sh: Rc<Shared>, sock: Rc<UdpSocket>, first: impl Future<Ou
 
 /// Sends one transmit, then gives its buffer back to the spare ones.
 async fn send(sh: Rc<Shared>, sock: Rc<UdpSocket>, s: Send) {
-    let mut options = SendOptions::new().segment_size(s.segment).ecn(s.ecn);
+    let to = s.to.addr();
+    let mut options = SendOptions::new()
+        .segment_size(s.segment)
+        .ecn(s.ecn)
+        .answers(s.to);
     if let Some(src) = s.src {
         options = options.source(src);
     }
     #[cfg(test)]
     crate::common::slow::room(&sock, s.data.len()).await;
-    let (sent, mut v) = sock.send_to_with(s.data, s.to, &options).await;
+    let (sent, mut v) = sock.send_to_with(s.data, to, &options).await;
     if s.segment > 0 && s.segment < v.len() {
         if let Some(refused) = Refused::of(&sent) {
             let options = options.segment_size(0);
-            if refused
-                .one_by_one(&sock, &v, s.segment, s.to, &options)
-                .await
-            {
+            if refused.one_by_one(&sock, &v, s.segment, to, &options).await {
                 sh.st.borrow_mut().segments = 1;
             }
         }
@@ -1676,7 +1707,7 @@ pub(crate) fn bind(
     let server = server.zip(config).map(|(config, proto)| {
         Rc::new(Server {
             config: config.clone(),
-            proto: Arc::new(proto),
+            proto,
         })
     });
     let at = sock.local_addr()?;
@@ -1707,8 +1738,11 @@ fn on(sock: Rc<UdpSocket>, at: SocketAddr, server: Option<Rc<Server>>) -> Bound<
         None => Home { worker, place: 0 },
     };
     endpoint.cid_generator(move || Box::new(route::HomeCids::new(home)));
-    let config = server.as_ref().map(|s| s.proto.clone());
-    let ep = quinn_proto::Endpoint::new(Arc::new(endpoint), config, true, None);
+    let new = |config| quinn_proto::Endpoint::new(Arc::new(endpoint), config, true, None);
+    let ep = match &server {
+        Some(s) => s.proto.beside(new(Some(Arc::clone(&s.proto)))),
+        None => Kept::new(new(None)),
+    };
     let sh = Rc::new(Shared {
         at,
         door: route.as_ref().map(|(member, _)| member.door()),
@@ -1773,7 +1807,7 @@ impl Driven for Shared {
             // Or quinn-proto would take a stream's bytes until its window
             // was full. It writes a `tracing` event, and the subscriber is the
             // application's.
-            quietly(|| c.c.close(now, 0u32.into(), Bytes::new()));
+            quietly(|| c.c.plain().close(now, 0u32.into(), Bytes::new()));
             // Nobody accepts from this endpoint any more.
             c.refs -= usize::from(std::mem::take(&mut c.queued));
         }
@@ -1858,7 +1892,7 @@ impl Shared {
             c.queued = false;
             c.refs -= 1;
             if c.lost.is_none() {
-                c.c.close(now, 0u32.into(), Bytes::new());
+                c.c.plain().close(now, 0u32.into(), Bytes::new());
                 c.told.closing.store(true, Ordering::Relaxed);
             }
             st.mark(h);
@@ -1924,18 +1958,23 @@ impl Shared {
     /// keys for the server (a ticket from an earlier connection).
     pub(crate) async fn connect(
         self: &Rc<Self>,
-        cfg: quinn_proto::ClientConfig,
+        config: &ClientConfig,
         to: SocketAddr,
         name: &str,
         early: bool,
     ) -> io::Result<usize> {
         let h = {
+            // Gone before the handshake is waited for.
+            let mut cfg = config.to_proto()?;
             let mut st = self.st.borrow_mut();
             let told = Arc::<Told>::default();
-            let (ch, c) =
-                Closable::building_for(&told, || st.ep.connect(Instant::now(), cfg, to, name))
-                    .map_err(error::connect)?;
+            let connect = |cfg: &mut quinn_proto::ClientConfig| {
+                let connect = || st.ep.plain().connect(Instant::now(), cfg.clone(), to, name);
+                Closable::building_for(&told, connect)
+            };
+            let (ch, c) = cfg.with(connect).map_err(error::connect)?;
             let early = early && c.has_0rtt();
+            let c = cfg.beside(c);
             let h = st.insert(ch, c, None, early, told);
             if early {
                 st.opens_early();
@@ -2053,7 +2092,7 @@ impl Shared {
             let (id, early, counted) = if open {
                 // Opened before the handshake ends: its bytes go in 0-RTT.
                 (
-                    c.c.streams().open(dir),
+                    c.c.plain().streams().open(dir),
                     !c.incoming && c.early && !c.connected,
                     false,
                 )
@@ -2061,7 +2100,7 @@ impl Shared {
                 // Counted in `sending` when `take_early` took it.
                 (c.early_bi.pop_front(), true, true)
             } else {
-                (c.c.streams().accept(dir), false, false)
+                (c.c.plain().streams().accept(dir), false, false)
             };
             match id {
                 Some(id) => {
@@ -2113,7 +2152,7 @@ impl Shared {
             if let Some(code) = c.streams.get(&id).and_then(|w| w.reset) {
                 return Poll::Ready(Err(error::reset(code)));
             }
-            let mut rs = c.c.recv_stream(id);
+            let mut rs = c.c.plain().recv_stream(id);
             let mut chunks = match rs.read(true) {
                 Ok(chunks) => chunks,
                 Err(_) => return Poll::Ready(Ok(None)),
@@ -2133,7 +2172,7 @@ impl Shared {
                 Err(ReadError::Blocked) => match &c.lost {
                     Some(e) => Poll::Ready(Err(error::lost(e))),
                     None => {
-                        c.streams.entry(id).or_default().read = Some(cx.waker().clone());
+                        c.streams.entry(id).or_default().read = Some(kept_waker(cx.waker()));
                         Poll::Pending
                     }
                 },
@@ -2174,7 +2213,7 @@ impl Shared {
                 if src.done() {
                     break Poll::Ready(Ok(()));
                 }
-                match src.write_to(&mut c.c.send_stream(id)) {
+                match src.write_to(&mut c.c.plain().send_stream(id)) {
                     Ok(()) => wrote = true,
                     // quinn-proto looks at the connection's limit, and at
                     // its end, before it looks at a stop of the peer's or
@@ -2187,7 +2226,7 @@ impl Shared {
                             break Poll::Ready(Err(error::stream_closed()));
                         }
                         (_, None) => {
-                            c.streams.entry(id).or_default().write = Some(cx.waker().clone());
+                            c.streams.entry(id).or_default().write = Some(kept_waker(cx.waker()));
                             break Poll::Pending;
                         }
                     },
@@ -2221,7 +2260,7 @@ impl Shared {
                     None => {
                         // `StreamEvent::Stopped` wakes the writer, but says
                         // nothing of a stream that was reset.
-                        c.streams.entry(qid(s)).or_default().write = Some(cx.waker().clone());
+                        c.streams.entry(qid(s)).or_default().write = Some(kept_waker(cx.waker()));
                         if reset {
                             add_waker(&mut c.resets, cx.waker());
                         }
@@ -2251,7 +2290,7 @@ impl Shared {
             // The peer's stop does not end the wait for a reset, and one that
             // `finish` was refused for is kept after the stream is over.
             let owed = if reset {
-                c.c.send_stream(qid(s)).stopped().map(|_| None)
+                c.c.plain().send_stream(qid(s)).stopped().map(|_| None)
             } else {
                 c.stopped(s)
             };
@@ -2266,7 +2305,7 @@ impl Shared {
                         add_waker(&mut c.resets, cx.waker());
                     } else {
                         // `StreamEvent::Finished` wakes the writer.
-                        c.streams.entry(qid(s)).or_default().write = Some(cx.waker().clone());
+                        c.streams.entry(qid(s)).or_default().write = Some(kept_waker(cx.waker()));
                     }
                     Poll::Pending
                 }
@@ -2281,7 +2320,7 @@ impl Shared {
         if c.stale(s) {
             return Err(error::early_rejected());
         }
-        let mut send = c.c.send_stream(qid(s));
+        let mut send = c.c.plain().send_stream(qid(s));
         let r = match send.finish() {
             Ok(()) => Ok(()),
             // The peer asked to stop sending: its code, as `write` gives it.
@@ -2304,7 +2343,7 @@ impl Shared {
         let mut st = self.st.borrow_mut();
         let c = st.conn(h);
         if !c.stale(s) {
-            let _ = c.c.send_stream(qid(s)).set_priority(priority);
+            let _ = c.c.plain().send_stream(qid(s)).set_priority(priority);
         }
     }
 
@@ -2322,7 +2361,7 @@ impl Shared {
         if id.dir() == Dir::Uni && id.initiator() != c.c.side() {
             return false;
         }
-        c.c.send_stream(id).set_priority(priority).is_ok()
+        c.c.plain().send_stream(id).set_priority(priority).is_ok()
     }
 
     /// A sending half was finished or reset: it no longer counts among
@@ -2358,7 +2397,7 @@ impl Shared {
         let c = st.conn(h);
         if !c.stale(s) {
             let stopped = c.stopped(s).ok().flatten();
-            let _ = c.c.send_stream(qid(s)).reset(code.into());
+            let _ = c.c.plain().send_stream(qid(s)).reset(code.into());
             if let Some(w) = c.streams.get_mut(&qid(s)) {
                 w.stopped = stopped;
             }
@@ -2370,7 +2409,7 @@ impl Shared {
         let mut st = self.st.borrow_mut();
         let c = st.conn(h);
         if !c.stale(s) {
-            let mut rs = c.c.recv_stream(qid(s));
+            let mut rs = c.c.plain().recv_stream(qid(s));
             // A stream the peer has reset is over once the reset is asked
             // for. `stop` ends it too, but gives the peer its unread bytes
             // back to send a second time, past the connection's window, and
@@ -2385,7 +2424,7 @@ impl Shared {
             let dir = qid(s).dir();
             let places = c.c.max_concurrent_streams(dir).try_into();
             let places = places.expect("a limit it was given");
-            c.c.set_max_concurrent_streams(dir, places);
+            c.c.plain().set_max_concurrent_streams(dir, places);
         }
         st.mark(h);
     }
@@ -2393,7 +2432,8 @@ impl Shared {
     pub(crate) fn close_conn(&self, h: usize, code: u32, reason: &[u8]) {
         let mut st = self.st.borrow_mut();
         let c = st.conn(h);
-        c.c.close(Instant::now(), code.into(), Bytes::copy_from_slice(reason));
+        c.c.plain()
+            .close(Instant::now(), code.into(), Bytes::copy_from_slice(reason));
         // quinn-proto has no event for a close of our own: the tasks that
         // wait on this connection's streams would wait for ever.
         c.lose(ConnectionError::LocallyClosed);
@@ -2407,7 +2447,7 @@ impl Shared {
         let c = st.conn(h);
         c.refs -= 1;
         if c.refs == 0 && c.lost.is_none() {
-            c.c.close(Instant::now(), 0u32.into(), Bytes::new());
+            c.c.plain().close(Instant::now(), 0u32.into(), Bytes::new());
             // Like any close, not held back by congestion control.
             c.told.closing.store(true, Ordering::Relaxed);
         }
@@ -2755,9 +2795,7 @@ mod tests {
     /// without a configuration.
     fn endpoint(server: Option<&crate::ServerConfig>) -> crate::Endpoint {
         let bound = super::bind("127.0.0.1:0".parse().unwrap(), server).unwrap();
-        crate::Endpoint {
-            sh: crate::engine::start(bound),
-        }
+        crate::Endpoint::around(crate::engine::start(bound))
     }
 
     /// An echo server on this worker: its address.
@@ -2811,6 +2849,19 @@ mod tests {
                 drop(idle);
             })
             .unwrap();
+    }
+
+    /// Who waits for a handshake does not hold a copy of the configuration.
+    #[test]
+    fn a_connect_does_not_keep_the_configuration() {
+        giong::block_on(async {
+            let (sh, ..) = super::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+            let config = crate::ClientConfig::new(tls().1).unwrap();
+            let to = "127.0.0.1:9".parse().unwrap();
+            let connect = sh.connect(&config, to, "localhost", false);
+            let size = std::mem::size_of_val(&connect);
+            assert!(size < 200, "{size}");
+        });
     }
 
     #[test]
@@ -2891,7 +2942,7 @@ mod tests {
             for _ in 0..2 * super::SPARE_MAX {
                 let one = super::Send {
                     data: vec![0; 1200],
-                    to,
+                    to: to.into(),
                     segment: 0,
                     ecn: 0,
                     src: None,
@@ -2922,7 +2973,7 @@ mod tests {
             let mut ep = quinn_proto::Endpoint::new(config, None, true, None);
             let (now, to) = (Instant::now(), sh.local_addr().unwrap());
             let frames = Frames::default();
-            let tls = QuicClientConfig::try_from(cc.tls.clone()).unwrap();
+            let tls = QuicClientConfig::try_from(Arc::clone(&cc.tls)).unwrap();
             let tls = Forger(Arc::new(tls), frames.clone());
             let mut config = quinn_proto::ClientConfig::new(Arc::new(tls));
             let mut transport = cc.transport.to_proto();
@@ -2962,7 +3013,7 @@ mod tests {
         fn send(&mut self, sh: &Shared) {
             for datagram in self.flight() {
                 let mut st = sh.st.borrow_mut();
-                st.handle(self.now(), self.from, None, 0, datagram, None);
+                st.handle(self.now(), self.from.into(), None, 0, datagram, None);
             }
         }
 
@@ -3000,7 +3051,7 @@ mod tests {
             sh.st.borrow_mut().process(now);
             let sends = std::mem::take(&mut sh.st.borrow_mut().sends);
             let from = self.from;
-            for s in sends.iter().filter(|s| s.to == from) {
+            for s in sends.iter().filter(|s| s.to.addr() == from) {
                 let size = if s.segment > 0 {
                     s.segment
                 } else {
@@ -3066,7 +3117,7 @@ mod tests {
         let mut st = sh.st.borrow_mut();
         st.process(now);
         let sends = std::mem::take(&mut st.sends);
-        to.map(|to| sends.iter().filter(|s| s.to == to).count())
+        to.map(|to| sends.iter().filter(|s| s.to.addr() == to).count())
     }
 
     /// The packets of a client come from another address: that is the
@@ -3163,21 +3214,21 @@ mod tests {
             // Short answers go past what waits, but not past their own.
             for h in 1..4 {
                 let c = st.conn(h);
-                let id = c.c.streams().open(quinn_proto::Dir::Uni).unwrap();
-                c.c.send_stream(id).write(&[7; 100]).unwrap();
+                let id = c.c.plain().streams().open(quinn_proto::Dir::Uni).unwrap();
+                c.c.plain().send_stream(id).write(&[7; 100]).unwrap();
                 c.told.burst.store([0, 0, 0, 1 << 20][h], Ordering::Relaxed);
             }
             // Of a longer one only the first: two datagrams here.
             let c = st.conn(4);
-            let id = c.c.streams().open(quinn_proto::Dir::Uni).unwrap();
-            c.c.send_stream(id).write(&[7; 5_000]).unwrap();
+            let id = c.c.plain().streams().open(quinn_proto::Dir::Uni).unwrap();
+            c.c.plain().send_stream(id).write(&[7; 5_000]).unwrap();
             let mtu = usize::from(c.c.current_mtu());
             let sent = super::SHORT_ANSWER - mtu as u64 - 1;
             c.told.burst.store(sent, Ordering::Relaxed);
             (st.full, st.slow, st.past) = (true, true, super::Past::of(50_000));
             st.waiting.push_back(super::Send {
                 data: Vec::new(),
-                to: at[2],
+                to: at[2].into(),
                 segment: 0,
                 ecn: 0,
                 src: None,
@@ -3185,10 +3236,10 @@ mod tests {
             });
             (1..5).for_each(|h| st.mark(h));
             let mut sends = turn(&mut st);
-            sends.sort_by_key(|s| s.to);
+            sends.sort_by_key(|s| s.to.addr());
             let first = sends[1..].iter().map(|s| s.data.len()).sum::<usize>();
             assert!(first <= 2 * mtu, "{first}");
-            let mut sends: Vec<_> = sends.iter().map(|s| (s.to, s.past)).collect();
+            let mut sends: Vec<_> = sends.iter().map(|s| (s.to.addr(), s.past)).collect();
             sends.dedup();
             assert_eq!(sends, [(at[1], true), (at[4], true)]);
             assert_eq!(st.line.iter().count(), 3);
@@ -3199,7 +3250,7 @@ mod tests {
             assert_eq!(to.len(), 3);
             st.conn(3).told.burst.store(0, Ordering::Relaxed);
             for h in 0..N {
-                let c = &mut st.conn(h).c;
+                let c = st.conn(h).c.plain();
                 let id = c.streams().open(quinn_proto::Dir::Uni).unwrap();
                 c.send_stream(id).write(&[7; 100_000]).unwrap();
             }
@@ -3211,13 +3262,13 @@ mod tests {
             st.mark(N - 2);
             st.mark(N - 1);
             let sends = turn(&mut st);
-            let sends: Vec<_> = sends.iter().map(|s| (s.to, s.segment)).collect();
+            let sends: Vec<_> = sends.iter().map(|s| (s.to.addr(), s.segment)).collect();
             assert_eq!(sends, [(at[N - 2], 0)]);
 
             st.full = false;
             (0..N - 2).for_each(|h| st.mark(h));
             let sends = turn(&mut st);
-            let mut served: Vec<_> = sends.iter().map(|s| s.to).collect();
+            let mut served: Vec<_> = sends.iter().map(|s| s.to.addr()).collect();
             served.dedup();
             // The first in line has sent more than the second.
             assert_eq!(served[..2], [at[N - 2], at[N - 1]]);
@@ -3227,24 +3278,24 @@ mod tests {
             assert!(served.len() < N && st.wake, "{served:?}");
             // The rest in turns that follow at once.
             for _ in 0..N {
-                served.extend(turn(&mut st).iter().map(|s| s.to));
+                served.extend(turn(&mut st).iter().map(|s| s.to.addr()));
             }
             at.iter().for_each(|a| assert!(served.contains(a), "{a}"));
             assert!(st.line.is_empty() && !st.wake);
 
             st.full = true;
             let c = st.conn(0);
-            c.c.close(now, 0u32.into(), Bytes::new());
+            c.c.plain().close(now, 0u32.into(), Bytes::new());
             c.told.closing.store(true, Ordering::Relaxed);
             st.mark(0);
-            let sends: Vec<_> = turn(&mut st).iter().map(|s| s.to).collect();
+            let sends: Vec<_> = turn(&mut st).iter().map(|s| s.to.addr()).collect();
             assert_eq!(sends, [at[0]]);
             for _ in 0..2 * ANSWERS_WAITING {
                 // Of a version there is not.
                 let mut d = [0x8a; 1200];
                 d[5] = 8;
                 d[14] = 8;
-                st.handle(now, at[0], None, 0, d[..].into(), None);
+                st.handle(now, at[0].into(), None, 0, d[..].into(), None);
                 let answers = std::mem::take(&mut st.sends);
                 st.waiting.extend(answers);
             }
@@ -3266,7 +3317,7 @@ mod tests {
             st.full = true;
             let place = |n| super::Send {
                 data: Vec::new(),
-                to: SocketAddr::from(([203, 0, 113, 1], n)),
+                to: SocketAddr::from(([203, 0, 113, 1], n)).into(),
                 segment: 0,
                 ecn: 0,
                 src: None,
@@ -3278,7 +3329,8 @@ mod tests {
             for told in [1, 0, 0] {
                 let mut st = sh.st.borrow_mut();
                 st.process(now);
-                let to: Vec<_> = std::mem::take(&mut st.sends).iter().map(|s| s.to).collect();
+                let sends = std::mem::take(&mut st.sends);
+                let to: Vec<_> = sends.iter().map(|s| s.to.addr()).collect();
                 assert_eq!(to, vec![peer.from; told]);
                 drop(st);
                 peer.says(&sh, id, peer.from);
@@ -3302,7 +3354,7 @@ mod tests {
             st.full = true;
             let place = |n| super::Send {
                 data: Vec::new(),
-                to: SocketAddr::from(([203, 0, 113, 1], n)),
+                to: SocketAddr::from(([203, 0, 113, 1], n)).into(),
                 segment: 0,
                 ecn: 0,
                 src: None,
@@ -3323,7 +3375,7 @@ mod tests {
             st.waiting.clear();
             st.full = false;
             st.process(now);
-            let to: Vec<_> = st.sends.iter().map(|s| s.to).collect();
+            let to: Vec<_> = st.sends.iter().map(|s| s.to.addr()).collect();
             assert_eq!(to, [peer.from]);
         });
     }
@@ -3388,7 +3440,7 @@ mod tests {
                     assert!(st.conn(0).in_line);
                     // It is sent as if a turn had made it.
                     let data = vec![7; 100];
-                    let to = to.local_addr().unwrap();
+                    let to = to.local_addr().unwrap().into();
                     let (segment, ecn, src) = (0, 0, None);
                     st.sends.push(super::Send {
                         data,
@@ -3454,7 +3506,7 @@ mod tests {
             let (now, woken) = (Instant::now(), Arc::<slow::Woken>::default());
             {
                 let mut st = sh.st.borrow_mut();
-                let c = &mut st.conn(0).c;
+                let c = st.conn(0).c.plain();
                 let id = c.streams().open(quinn_proto::Dir::Uni).unwrap();
                 c.send_stream(id).write(&[7; 100_000]).unwrap();
                 st.mark(0);
@@ -3500,7 +3552,7 @@ mod tests {
             };
             {
                 let mut st = sh.st.borrow_mut();
-                let c = &mut st.conn(0).c;
+                let c = st.conn(0).c.plain();
                 let id = c.streams().open(quinn_proto::Dir::Uni).unwrap();
                 c.send_stream(id).write(&[7; 100_000]).unwrap();
             }
@@ -3523,7 +3575,7 @@ mod tests {
             peer.still = Some(peer.now() + Duration::from_secs(1));
             {
                 let mut st = sh.st.borrow_mut();
-                let c = &mut st.conn(0).c;
+                let c = st.conn(0).c.plain();
                 let id = c.streams().open(quinn_proto::Dir::Uni).unwrap();
                 c.send_stream(id).write(&[7; 100_000]).unwrap();
                 st.mark(0);
@@ -3565,7 +3617,7 @@ mod tests {
             let (peer, _) = settled(&sh, &cc);
             {
                 let mut st = sh.st.borrow_mut();
-                let c = &mut st.conn(0).c;
+                let c = st.conn(0).c.plain();
                 let id = c.streams().open(quinn_proto::Dir::Uni).unwrap();
                 c.send_stream(id).write(&[7; 100_000]).unwrap();
                 st.mark(0);
@@ -3614,7 +3666,7 @@ mod tests {
             let to: SocketAddr = "127.0.0.1:9".parse().unwrap();
             let batch = |past| Send {
                 data: vec![7; 100],
-                to,
+                to: to.into(),
                 segment: 0,
                 ecn: 0,
                 src: None,
@@ -3692,7 +3744,7 @@ mod tests {
             let (peer, _) = settled(&sh, &cc);
             {
                 let mut st = sh.st.borrow_mut();
-                let c = &mut st.conn(0).c;
+                let c = st.conn(0).c.plain();
                 let id = c.streams().open(quinn_proto::Dir::Uni).unwrap();
                 c.send_stream(id).write(&[7; 100_000]).unwrap();
                 st.mark(0);
@@ -3721,7 +3773,7 @@ mod tests {
             ] {
                 let again = Send {
                     data: batch.data.clone(),
-                    to: sh.local_addr().unwrap(),
+                    to: sh.local_addr().unwrap().into(),
                     ..batch
                 };
                 let ms = Duration::from_millis(1);
@@ -3761,7 +3813,7 @@ mod tests {
             let ms = Duration::from_millis(1);
             {
                 let mut st = sh.st.borrow_mut();
-                let c = &mut st.conn(0).c;
+                let c = st.conn(0).c.plain();
                 let id = c.streams().open(quinn_proto::Dir::Uni).unwrap();
                 c.send_stream(id).write(&[7; 2_000_000]).unwrap();
                 st.mark(0);
@@ -3822,7 +3874,7 @@ mod tests {
                 let mut st = sh.st.borrow_mut();
                 st.full = full;
                 if write > 0 {
-                    let c = &mut st.conn(0).c;
+                    let c = st.conn(0).c.plain();
                     let id = c.streams().open(quinn_proto::Dir::Uni).unwrap();
                     c.send_stream(id).write(&vec![7; write]).unwrap();
                     st.mark(0);
@@ -3922,8 +3974,14 @@ mod tests {
                 let (home, now) = (peer.from, peer.now());
                 if answers {
                     let mut st = sh.st.borrow_mut();
-                    let down = st.conn(0).c.streams().open(quinn_proto::Dir::Uni).unwrap();
-                    let _ = st.conn(0).c.send_stream(down).write(&[7; 5000]);
+                    let down = st
+                        .conn(0)
+                        .c
+                        .plain()
+                        .streams()
+                        .open(quinn_proto::Dir::Uni)
+                        .unwrap();
+                    let _ = st.conn(0).c.plain().send_stream(down).write(&[7; 5000]);
                     st.mark(0);
                     st.process(now);
                 }
@@ -3983,7 +4041,7 @@ mod tests {
                 let mut st = sh.st.borrow_mut();
                 st.process(now);
                 for s in std::mem::take(&mut st.sends) {
-                    *to.entry(s.to).or_insert(0) += s.data.len();
+                    *to.entry(s.to.addr()).or_insert(0) += s.data.len();
                 }
             }
             assert!(to.remove(&home).is_some());
@@ -4028,7 +4086,7 @@ mod tests {
                     let sends = std::mem::take(&mut st.sends);
                     drop(st);
                     for n in 0..=i % 3 {
-                        let to = sends.iter().filter(|s| s.to == elsewhere(n));
+                        let to = sends.iter().filter(|s| s.to.addr() == elsewhere(n));
                         let bytes: usize = to.map(|s| s.data.len()).sum();
                         assert_eq!(bytes, due, "the answer to {size} bytes and a header");
                     }
@@ -4047,7 +4105,7 @@ mod tests {
             st.process(now + Duration::from_millis(100 * tenths));
         }
         let sends = std::mem::take(&mut st.sends);
-        let to = sends.iter().filter(|s| s.to == to);
+        let to = sends.iter().filter(|s| s.to.addr() == to);
         to.map(|s| s.data.len()).sum()
     }
 
@@ -4068,7 +4126,7 @@ mod tests {
             for from in [[forged; 1].as_slice(), &[home; 20]].concat() {
                 for d in &flight {
                     let mut st = sh.st.borrow_mut();
-                    st.handle(now, from, None, 0, d.clone(), None);
+                    st.handle(now, from.into(), None, 0, d.clone(), None);
                 }
             }
             let sent = bytes_to(&sh, now, forged);
@@ -4076,7 +4134,7 @@ mod tests {
             assert!(sent <= 3 * got + 1200, "{sent} bytes for {got}");
             let mut st = sh.st.borrow_mut();
             let c = st.conn(0);
-            c.c.close(now, 0u32.into(), bytes::Bytes::new());
+            c.c.plain().close(now, 0u32.into(), bytes::Bytes::new());
             assert!(!c.c.is_handshaking());
             assert_eq!(c.comes_from(forged, now), Some(forged));
             assert_eq!(c.comes_from(home, now), None);
@@ -4092,21 +4150,21 @@ mod tests {
             let (sh, cc) = server_with(4);
             let (mut peer, id) = settled(&sh, &cc);
             let (home, now) = (peer.from, peer.now());
-            let forged = "198.51.100.7:443".parse().unwrap();
+            let forged: SocketAddr = "198.51.100.7:443".parse().unwrap();
             peer.c.send_stream(id).write(&[7; 30]).unwrap();
             let flight = peer.flight();
             let got: usize = flight.iter().map(|d| d.len()).sum();
             let mut st = sh.st.borrow_mut();
-            let c = &mut st.conn(0).c;
+            let c = st.conn(0).c.plain();
             let down = c.streams().open(quinn_proto::Dir::Uni).unwrap();
             c.send_stream(down).write(&[1; 300_000]).unwrap();
             for d in &flight {
-                st.handle(now, forged, None, 0, d.clone(), None);
+                st.handle(now, forged.into(), None, 0, d.clone(), None);
             }
             for _ in 0..20 {
                 let mut d = flight[0].clone();
                 d.resize(1200, 7);
-                st.handle(now, home, None, 0, d, None);
+                st.handle(now, home.into(), None, 0, d, None);
             }
             drop(st);
             let sent = bytes_to(&sh, now, forged);
@@ -4135,14 +4193,14 @@ mod tests {
                 peer.from = next;
                 let start = peer.now();
                 let mut st = sh.st.borrow_mut();
-                let c = &mut st.conn(0).c;
+                let c = st.conn(0).c.plain();
                 let down = c.streams().open(quinn_proto::Dir::Uni).unwrap();
                 c.send_stream(down).write(&[1; 100_000]).unwrap();
                 for d in first {
-                    st.handle(start, next, None, 0, d, None);
+                    st.handle(start, next.into(), None, 0, d, None);
                 }
                 for d in before {
-                    st.handle(start, home, None, 0, d, None);
+                    st.handle(start, home.into(), None, 0, d, None);
                 }
                 drop(st);
                 // What is on its way, and when it arrives.
@@ -4154,11 +4212,11 @@ mod tests {
                     let mut st = sh.st.borrow_mut();
                     while up.front().is_some_and(|&(at, _)| at <= now) {
                         let d = up.pop_front().unwrap().1;
-                        st.handle(now, next, None, 0, d, None);
+                        st.handle(now, next.into(), None, 0, d, None);
                     }
                     st.process(now);
                     for s in std::mem::take(&mut st.sends) {
-                        if s.to == next {
+                        if s.to.addr() == next {
                             let size = if s.segment > 0 {
                                 s.segment
                             } else {
@@ -4371,6 +4429,7 @@ mod tests {
             .borrow_mut()
             .conn(0)
             .c
+            .plain()
             .streams()
             .open(quinn_proto::Dir::Uni)
             .unwrap();
@@ -4383,7 +4442,7 @@ mod tests {
                 4 if whole => {
                     let size = [40, 40, 1100, 30_000][below(4) as usize];
                     let mut st = sh.st.borrow_mut();
-                    let _ = st.conn(0).c.send_stream(down).write(&vec![1; size]);
+                    let _ = st.conn(0).c.plain().send_stream(down).write(&vec![1; size]);
                     st.mark(0);
                 }
                 4 | 5 => {
@@ -4404,7 +4463,7 @@ mod tests {
             let mut st = sh.st.borrow_mut();
             st.process(peer.now());
             for s in std::mem::take(&mut st.sends) {
-                if own.contains(&s.to) {
+                if own.contains(&s.to.addr()) {
                     let size = if s.segment > 0 {
                         s.segment
                     } else {
@@ -4451,11 +4510,21 @@ mod tests {
                 // Its answers take 20 seconds.
                 let down = {
                     let mut st = sh.st.borrow_mut();
-                    st.conn(0).c.streams().open(quinn_proto::Dir::Uni).unwrap()
+                    st.conn(0)
+                        .c
+                        .plain()
+                        .streams()
+                        .open(quinn_proto::Dir::Uni)
+                        .unwrap()
                 };
                 for _ in 0..12 {
                     let mut st = sh.st.borrow_mut();
-                    st.conn(0).c.send_stream(down).write(&[1; 3000]).unwrap();
+                    st.conn(0)
+                        .c
+                        .plain()
+                        .send_stream(down)
+                        .write(&[1; 3000])
+                        .unwrap();
                     st.mark(0);
                     drop(st);
                     peer.is_answered(&sh, peer.now());
@@ -4476,7 +4545,7 @@ mod tests {
                         .borrow_mut()
                         .conn(h)
                         .c
-                        .close(now, 7u32.into(), nothing);
+                        .with(|c| c.close(now, 7u32.into(), nothing));
                 }
                 sh.release(h);
                 let held = |ms| {
@@ -4680,7 +4749,7 @@ mod tests {
                     }
                     for d in proven(&sh, &mut peer) {
                         let mut st = sh.st.borrow_mut();
-                        st.handle(start, peer.from, None, 0, d, None);
+                        st.handle(start, peer.from.into(), None, 0, d, None);
                     }
                 }
                 let mut peer = Peer::new(&sh, &cc, &client(0));
@@ -4696,7 +4765,7 @@ mod tests {
                         let begin = Instant::now();
                         for _ in 0..ASKS {
                             let now = start + begin.elapsed();
-                            st.handle(now, peer.from, None, 0, ask.clone(), None);
+                            st.handle(now, peer.from.into(), None, 0, ask.clone(), None);
                             assert_eq!(st.sends.len(), 1);
                             st.sends.clear();
                         }
@@ -4729,7 +4798,7 @@ mod tests {
             let mut st = sh.st.borrow_mut();
             st.closed = true;
             for d in &flight {
-                st.handle(Instant::now(), peer.from, None, 0, d.clone(), None);
+                st.handle(Instant::now(), peer.from.into(), None, 0, d.clone(), None);
             }
             let late: Vec<_> = st.late.iter().map(|d| d.data.clone()).collect();
             assert!(late == flight, "{} of {}", late.len(), flight.len());
@@ -4785,7 +4854,7 @@ mod tests {
                 let st = sh.st.borrow();
                 assert!(!st.sends.is_empty());
                 for s in &st.sends {
-                    assert_eq!(s.to, "198.51.100.1:1".parse().unwrap());
+                    assert_eq!(s.to.addr(), "198.51.100.1:1".parse().unwrap());
                     assert_eq!(s.data[0] & 0xb0, 0xb0, "not a Retry");
                 }
             }
@@ -4951,7 +5020,7 @@ mod tests {
         impl strangers::Server for Rc<Shared> {
             fn hears(&self, now: Instant, from: SocketAddr, data: &[u8]) -> Sent {
                 let mut st = self.st.borrow_mut();
-                st.handle(now, from, None, 0, data.into(), None);
+                st.handle(now, from.into(), None, 0, data.into(), None);
                 goes_out(&mut st)
             }
 
@@ -4965,7 +5034,7 @@ mod tests {
             fn takes(&self, write: usize) -> Option<usize> {
                 let h = strangers::at_once(self.accept())??;
                 let mut st = self.st.borrow_mut();
-                let c = &mut st.conn(h).c;
+                let c = st.conn(h).c.plain();
                 if let Some(id) = c.streams().open(Dir::Uni).filter(|_| write > 0) {
                     let _ = c.send_stream(id).write(&vec![3; write]);
                 }
@@ -4978,7 +5047,7 @@ mod tests {
                 let c = st.conn(h);
                 c.refs -= 1;
                 if c.lost.is_none() {
-                    c.c.close(now, 0u32.into(), Bytes::new());
+                    c.c.plain().close(now, 0u32.into(), Bytes::new());
                     c.told.closing.store(true, Ordering::Relaxed);
                 }
                 st.mark(h);
@@ -4991,8 +5060,8 @@ mod tests {
 
             fn late(&self, now: Instant) -> Option<(Instant, String)> {
                 let mut st = self.st.borrow_mut();
-                let conns = st.conns.iter_mut().flatten();
-                let due = conns.filter_map(|c| Some((c.c.poll_timeout()?, &c.c)));
+                let conns = st.conns.iter_mut().flatten().map(|c| c.c.plain());
+                let due = conns.filter_map(|c| Some((c.poll_timeout()?, &*c)));
                 let first = due.min_by_key(|&(at, _)| at)?;
                 (first.0 <= now).then(|| (first.0, format!("{:?}", first.1)))
             }
@@ -5014,7 +5083,7 @@ mod tests {
             let mut out = Vec::new();
             for s in std::mem::take(&mut st.sends) {
                 let size = if s.segment > 0 { s.segment } else { 1 << 16 };
-                out.extend(s.data.chunks(size).map(|d| (s.to, d.to_vec())));
+                out.extend(s.data.chunks(size).map(|d| (s.to.addr(), d.to_vec())));
             }
             out
         }

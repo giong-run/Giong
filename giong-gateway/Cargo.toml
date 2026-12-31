@@ -43,6 +43,10 @@ giong-proto = { path = "../giong-proto", version = "1.6.44" }
 # Keeps src/epp/generated.rs current (tests/generated.rs).
 giong-grpc-build = { path = "../giong-grpc-build" }
 
+[[test]]
+name = "grants"
+required-features = ["giong/unstable-grants"]
+
 [package.metadata.docs.rs]
 all-features = true
 

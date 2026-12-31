@@ -30,8 +30,9 @@ web = []
 # and their latest refusals (giong's `unstable-grants`). Off by default.
 unstable-grants = ["giong/unstable-grants"]
 
-# `proc_pidinfo`, for the process figures that Linux has in /proc.
-[target.'cfg(target_os = "macos")'.dependencies]
+# The mode of the Unix socket's file, set without following a link, and
+# `proc_pidinfo` of macOS, for the process figures that Linux has in /proc.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2.172"
 
 # The process figures (memory, handles, threads, start time), the reparse

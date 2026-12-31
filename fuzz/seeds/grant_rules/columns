@@ -1,0 +1,5 @@
+# Words under each other, and a comment as far away as anybody likes.
+                run              /srv/tool
+		run		/srv/tool				# why
+                                                                                
+files           /srv/data        read-write                                        # why

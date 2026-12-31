@@ -57,7 +57,9 @@
 //!
 //! Until it is sealed, the sandbox restricts io_uring only: system calls
 //! made directly (by `std::fs`, a C library, or the epoll driver's thread
-//! pool) are not limited by it. [`seal`], called once start-up is done
+//! pool) are not limited by it. Binding a Unix socket, which makes a file, is
+//! such a call, refused before the seal only where an effect manifest names
+//! the directories the process may change. [`seal`], called once start-up is done
 //! (listeners bound, files and pools opened), adds the layers that cover
 //! them, on every thread of the process at once, then proves them:
 //!
@@ -144,6 +146,11 @@ pub struct Sandbox {
     mode: Mode,
     files: FileAccess,
     network: Network,
+    /// Of a runtime with the effect manifest of the process: the
+    /// [`FileAccess`] it was given, where `files` is what the start-up layers
+    /// let through for the manifest. Set by [`effects`].
+    #[cfg(feature = "unstable-grants")]
+    own: Option<FileAccess>,
 }
 
 /// What a [`Sandbox`] does when the kernel lacks a layer.
@@ -220,6 +227,8 @@ impl Sandbox {
             mode: Mode::Require,
             files: FileAccess::None,
             network: Network::Connect,
+            #[cfg(feature = "unstable-grants")]
+            own: None,
         }
     }
 
@@ -232,6 +241,8 @@ impl Sandbox {
             mode: Mode::BestEffort,
             files: FileAccess::None,
             network: Network::Connect,
+            #[cfg(feature = "unstable-grants")]
+            own: None,
         }
     }
 
@@ -248,6 +259,8 @@ impl Sandbox {
             mode: Mode::Audit,
             files: FileAccess::None,
             network: Network::Connect,
+            #[cfg(feature = "unstable-grants")]
+            own: None,
         }
     }
 
@@ -343,7 +356,11 @@ pub struct LayerReport {
 pub struct Report {
     /// The sandbox's mode.
     pub mode: Mode,
-    /// The operations by path it allows.
+    /// The operations by path it allows. In a sealed process with an effect
+    /// manifest, which holds for all its runtimes, those that the seal left
+    /// the process outside the manifest's directories: where these are more
+    /// than this runtime's sandbox allows, giong refuses it the rest by the
+    /// path, and the kernel does not.
     pub files: FileAccess,
     /// Every layer, applied or not, in the order of [`Layer`]. The layers
     /// of [`seal`] ([`Layer::Landlock`], [`Layer::Seccomp`],
@@ -395,7 +412,12 @@ impl Report {
 /// [`Code::NotInRuntime`].
 pub fn report() -> Option<Report> {
     let mut report = crate::runtime::with_worker(|w| w.sandbox().map(|s| s.report.clone()))?;
-    report.layers.extend(sealed_lines());
+    let sealed = sealed_lines();
+    #[cfg(feature = "unstable-grants")]
+    if let (Some(_), Some(left)) = (effects::get(), LEFT.get()) {
+        report.files = *left;
+    }
+    report.layers.extend(sealed);
     report.advisories = advisories(&report);
     Some(report)
 }
@@ -403,6 +425,11 @@ pub fn report() -> Option<Report> {
 /// The report lines of [`seal`], once it has run: Landlock and seccomp,
 /// then the self-proof.
 static SEALED: Mutex<Vec<LayerReport>> = Mutex::new(Vec::new());
+
+/// What [`seal`] left the process outside a manifest's directories, if it took
+/// anything away.
+#[cfg(feature = "unstable-grants")]
+static LEFT: std::sync::OnceLock<FileAccess> = std::sync::OnceLock::new();
 
 fn sealed_lines() -> Vec<LayerReport> {
     SEALED.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -432,8 +459,9 @@ fn closes_files(sandbox: &Sandbox) -> bool {
         && baseline(sandbox) == FileAccess::None
 }
 
-/// What [`before_seal`] was given.
-type Asked = Vec<fn()>;
+/// What [`before_seal`] was given, with the capability grants of the work that
+/// gave it.
+type Asked = Vec<crate::companion::Kept<fn()>>;
 
 /// `None` once a seal has called it.
 static BEFORE_SEAL: Mutex<Option<Asked>> = Mutex::new(Some(Asked::new()));
@@ -442,13 +470,15 @@ static BEFORE_SEAL: Mutex<Option<Asked>> = Mutex::new(Some(Asked::new()));
 /// for what is read from files only when it is needed, which can be after the
 /// seal. When it has called what it was given already, `f` is called here,
 /// where it may open files no more ([`cannot_open_files`]). `f` runs on a
-/// worker, so it must be quick; it must not panic nor call this function. For
-/// this workspace's crates, not part of the API.
+/// worker, so it must be quick, and it must not panic. It runs under the
+/// capability grants that are in force here, not under those of whoever seals
+/// the process: this function is anybody's to call. For this workspace's
+/// crates, not part of the API.
 #[doc(hidden)]
 pub fn before_seal(f: fn()) {
     let mut asked = BEFORE_SEAL.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(asked) = &mut *asked {
-        return asked.push(f);
+        return asked.push(crate::companion::Kept::new(f));
     }
     drop(asked);
     f();
@@ -457,12 +487,19 @@ pub fn before_seal(f: fn()) {
 /// Opens and reads what is asked for later, before a seal of `sandbox` takes
 /// away the right to. Two seals at once: neither goes on before it is done.
 fn keep_files(sandbox: &Sandbox) {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     if !closes_files(sandbox) || is_sealed() {
         return;
     }
+    let _others_wait = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     crate::observe::keep_files();
-    let mut asked = BEFORE_SEAL.lock().unwrap_or_else(|e| e.into_inner());
-    asked.take().into_iter().flatten().for_each(|f| f());
+    // Not under the lock of the list: `f` may call `before_seal` itself.
+    let mut list = BEFORE_SEAL.lock().unwrap_or_else(|e| e.into_inner());
+    let asked = list.take();
+    drop(list);
+    for mut f in asked.into_iter().flatten() {
+        f.attempt(|f| f());
+    }
 }
 
 /// Seals the current runtime's process: applies the sandbox's last layers
@@ -570,6 +607,10 @@ fn keep_files(sandbox: &Sandbox) {
 ///
 /// [`Code::SandboxNotConfigured`]: crate::error::Code::SandboxNotConfigured
 pub async fn seal() -> io::Result<Report> {
+    // The first sandbox to seal with is the one the process gets, and an
+    // audit one forbids nothing.
+    #[cfg(feature = "unstable-grants")]
+    crate::grant::refuse_settling("the seal of the process")?;
     let Some(sandbox) = crate::runtime::with_worker(|w| w.sandbox().map(|s| s.sandbox)) else {
         return Err(Error::new(
             Code::SandboxNotConfigured,
@@ -648,9 +689,13 @@ fn seal_layers(sandbox: &Sandbox) {
     {
         FILES_CLOSED.store(closes_files(sandbox), Ordering::Release);
         lines.extend(seal::apply(sandbox));
-        // Neither layer, with Sandbox::best_effort: files stay open to it.
+        // Neither layer, in audit mode or with Sandbox::best_effort: files stay
+        // open to it.
         if lines.iter().all(|l| l.state != LayerState::Applied) {
             FILES_CLOSED.store(false, Ordering::Release);
+        } else {
+            #[cfg(feature = "unstable-grants")]
+            let _ = LEFT.set(baseline(sandbox));
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -880,6 +925,13 @@ pub(crate) const fn write_open_flags() -> i32 {
 /// runtime: `what` names it (`"open for writing"`), `path` is its path.
 /// Without a sandbox this is one look at the worker.
 pub(crate) fn check(need: Need, what: &'static str, path: &CStr) -> io::Result<()> {
+    check_path(need, what, path, false)
+}
+
+/// [`check`], or [`check_made`] where the file is `made` otherwise than by an
+/// operation by path: that asks the effect manifest and not the runtime's own
+/// sandbox.
+fn check_path(need: Need, what: &'static str, path: &CStr, made: bool) -> io::Result<()> {
     let Some(sandbox) =
         crate::runtime::try_with_worker(|w| w.sandbox().map(|s| s.sandbox)).flatten()
     else {
@@ -899,16 +951,21 @@ pub(crate) fn check(need: Need, what: &'static str, path: &CStr) -> io::Result<(
             };
             #[cfg(not(unix))]
             let p = std::path::PathBuf::from(path.to_string_lossy().into_owned());
-            if e.grant.dir_allows(p.as_ref(), access) {
-                return Ok(());
-            }
-            Sandbox {
-                files: e.baseline,
-                ..sandbox
-            }
+            // The seal keeps every runtime of the process to the manifest. It
+            // gives none that has another one more than its own sandbox does,
+            // and outside its directories that holds for all.
+            let files = match e.grant.dir_allows(p.as_ref(), access) {
+                true if made || sandbox.own.is_some() => FileAccess::ReadWrite,
+                true => sandbox.files,
+                false if made => e.baseline,
+                false => baseline(&sandbox),
+            };
+            Sandbox { files, ..sandbox }
         }
         None => sandbox,
     };
+    #[cfg(not(feature = "unstable-grants"))]
+    let _ = made;
     if need.allowed_by(sandbox.files) {
         return Ok(());
     }
@@ -932,6 +989,39 @@ pub(crate) fn check(need: Need, what: &'static str, path: &CStr) -> io::Result<(
         ),
     )
     .into())
+}
+
+/// [`check`] of the file that something other than an operation by path makes
+/// (binding a Unix socket). A sandbox by itself does not refuse that before
+/// the seal, where the kernel does; an effect manifest names the directories
+/// the process may change, and is asked.
+#[cfg(all(unix, feature = "unstable-grants"))]
+pub(crate) fn check_made(what: &'static str, path: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    if effects::get().is_none() {
+        return Ok(());
+    }
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    check_path(Need::Write, what, &path, true)
+}
+
+/// [`check`] of `name` beneath the open directory at `dir`. An effect
+/// manifest is asked about where that is: a relative path would be taken
+/// from the process's own directory.
+#[cfg(all(unix, feature = "unstable-grants"))]
+pub(crate) fn check_beneath(
+    need: Need,
+    what: &'static str,
+    dir: &std::path::Path,
+    name: &CStr,
+) -> io::Result<()> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    if effects::get().is_none() {
+        return check(need, what, name);
+    }
+    let path = dir.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+    let path = std::ffi::CString::new(path.into_os_string().into_vec())?;
+    check(need, what, &path)
 }
 
 fn needed_access(need: Need) -> FileAccess {
@@ -1038,7 +1128,18 @@ pub(crate) fn apply_thread(sandbox: &Sandbox) -> io::Result<Vec<LayerReport>> {
         ]);
     }
     let files = sandbox.files;
-    match THREAD_POLICY.compare_exchange(0, encode(files), Ordering::AcqRel, Ordering::Acquire) {
+    let (get, set) = (Ordering::Acquire, Ordering::AcqRel);
+    // Work under a grant may start a runtime with a sandbox of its own, for
+    // that runtime's threads: what the process gets is not its to choose.
+    #[cfg(feature = "unstable-grants")]
+    let own = crate::grant::enforced();
+    #[cfg(not(feature = "unstable-grants"))]
+    let own = false;
+    let settled = match THREAD_POLICY.load(get) {
+        0 if own => Ok(0),
+        _ => THREAD_POLICY.compare_exchange(0, encode(files), set, get),
+    };
+    match settled {
         Ok(_) => {}
         Err(v) if decode(v) == Some(files) => {}
         Err(v) => {
@@ -1296,13 +1397,13 @@ fn say_missing_once(missing: &[&LayerReport]) {
     ));
 }
 
-/// What the sandbox allows outside the effect manifest's directories: its
-/// own [`FileAccess`], before [`effects`] widened it for the
-/// start-up layers.
+/// What the sandbox allows outside the effect manifest's directories: its own
+/// [`FileAccess`], before [`effects`] widened it for the start-up layers, and no
+/// more than the first runtime with the manifest has there.
 pub(crate) fn baseline(sandbox: &Sandbox) -> FileAccess {
     #[cfg(feature = "unstable-grants")]
     if let Some(e) = effects::get() {
-        return e.baseline;
+        return e.baseline.min(sandbox.own.unwrap_or(sandbox.files));
     }
     sandbox.files
 }

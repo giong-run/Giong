@@ -823,8 +823,8 @@ fn not_sent() -> io::Error {
 #[must_use]
 fn set_waker(slot: &mut Option<Waker>, waker: &Waker) -> Option<Waker> {
     match slot {
-        Some(old) if old.will_wake(waker) => None,
-        _ => slot.replace(waker.clone()),
+        Some(old) if giong::companion::wakes_same(old, waker) => None,
+        _ => slot.replace(giong::companion::kept_waker(waker)),
     }
 }
 
@@ -841,11 +841,15 @@ struct Waiters {
 impl Waiters {
     fn add(&mut self, waker: &Waker) {
         match &self.one {
-            None => self.one = Some(waker.clone()),
-            Some(one) if one.will_wake(waker) => {}
+            None => self.one = Some(giong::companion::kept_waker(waker)),
+            Some(one) if giong::companion::wakes_same(one, waker) => {}
             Some(_) => {
-                if !self.more.iter().any(|w| w.will_wake(waker)) {
-                    self.more.push(waker.clone());
+                if !self
+                    .more
+                    .iter()
+                    .any(|w| giong::companion::wakes_same(w, waker))
+                {
+                    self.more.push(giong::companion::kept_waker(waker));
                 }
             }
         }

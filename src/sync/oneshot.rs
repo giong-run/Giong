@@ -37,6 +37,8 @@ use std::sync::{
     Mutex, MutexGuard,
 };
 
+use crate::companion::kept_waker;
+
 // The channel is one block shared by its two ends, with one atomic word of
 // state. The bits below say what each end has done; each end owns some of
 // the block and touches only that, so neither ever takes a lock on the way
@@ -559,7 +561,10 @@ impl<T> Receiver<T> {
             // The sender may have taken it meanwhile, by a read too: what is
             // compared are the pointers, which are still there. They are not
             // those of a new waker in the place of a freed one, since the old
-            // one and `waker` both were there when `state` was read.
+            // one and `waker` both were there when `state` was read. So not
+            // `wakes_same`, which looks into a waker bound to a grant: that
+            // may be freed, and is taken back and made anew below.
+            #[allow(clippy::disallowed_methods)]
             let same = inner
                 .rx_waker
                 .with(|w| unsafe { (*w).assume_init_ref() }.will_wake(waker));
@@ -588,7 +593,7 @@ impl<T> Receiver<T> {
         // SAFETY: `RX_WAKER` is clear, so the slot is ours, and empty.
         inner
             .rx_waker
-            .with_mut(|w| unsafe { (*w).write(waker.clone()) });
+            .with_mut(|w| unsafe { (*w).write(kept_waker(waker)) });
         // A sender that closes after this sees the bit and wakes the waker;
         // one that closed before shows here.
         inner.state.fetch_or(RX_WAKER, Ordering::AcqRel) | RX_WAKER

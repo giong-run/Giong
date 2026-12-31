@@ -145,7 +145,7 @@ fuzz_target!(|data: &[u8]| {
                 now += Duration::from_millis(u64::from(ops.byte()) * 10);
                 for ep in [&mut server, &mut client] {
                     for s in ep.slots().collect::<Vec<_>>() {
-                        ep.conn(s).on_timeout(now);
+                        ep.on_timeout(s, now);
                     }
                 }
             }

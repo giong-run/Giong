@@ -53,6 +53,9 @@ pub(crate) unsafe fn stat_at(
     libc::fstatat(dir, path, out, flags & !AT_EMPTY_PATH) as isize
 }
 
+/// The flags that open a directory to work beneath it.
+pub(crate) const DIR_FLAGS: i32 = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+
 /// What [`open_beneath`] needs: macOS has no `openat2`, so the flags and
 /// the mode of an `openat`.
 pub(crate) struct OpenHow {

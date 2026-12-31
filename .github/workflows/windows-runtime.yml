@@ -78,6 +78,9 @@ jobs:
           components: clippy
       - run: cargo clippy -p giong --lib --locked -- -D warnings
       - run: cargo test -p giong --locked --no-fail-fast $SUITES
+      # Capability grants. `files` and `connect_unix` are refused on Windows, and
+      # their tests are for other systems.
+      - run: cargo test -p giong --features unstable-grants --locked --no-fail-fast --lib --test 'grant*'
       - run: cargo test -p giong --release --locked --no-fail-fast $SUITES
       # The handle count after each of five runtime lives, for the log.
       - run: cargo test -p giong --release --locked --test soak -- --nocapture the_descriptor_count

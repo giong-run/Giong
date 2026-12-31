@@ -1,0 +1,3 @@
+2 run /srv/tool
+3 run /srv/tool
+5 files read-write /srv/data

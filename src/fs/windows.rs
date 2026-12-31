@@ -269,6 +269,12 @@ impl OpenOptions {
     pub async fn open<P: AsRef<Path>>(&self, path: P) -> io::Result<File> {
         self.check()?;
         let path = owned_path(path.as_ref())?;
+        #[cfg(feature = "unstable-grants")]
+        if crate::grant::active() {
+            if let Some(file) = Box::pin(granted::open(self, &path)).await? {
+                return Ok(File::from_std_opened(file, self.writes()));
+            }
+        }
         let options = self.std_options(0);
         // A file the caller never receives is closed where it is dropped:
         // with the operation's resources.
@@ -872,7 +878,15 @@ impl Root {
     pub async fn new<P: AsRef<Path>>(dir: P) -> io::Result<Self> {
         let path = owned_path(dir.as_ref())?;
         let at = path.clone();
+        #[cfg(feature = "unstable-grants")]
+        let place = granted::place(&path, Reach::List, "open")?;
         let (dir, full) = blocking(move || {
+            #[cfg(feature = "unstable-grants")]
+            let dir = match &place {
+                Some(place) => place.walk(&at, Want::Root)?,
+                None => open_directory(&at, 0)?,
+            };
+            #[cfg(not(feature = "unstable-grants"))]
             let dir = open_directory(&at, 0)?;
             let full = final_path(&dir)?;
             Ok((dir, full))
@@ -980,6 +994,20 @@ impl Root {
                 Component::Normal(name) => parts.push(name.to_os_string()),
             }
         }
+        // Where the root is, not the path it was opened by.
+        #[cfg(feature = "unstable-grants")]
+        if crate::grant::active() {
+            let (reach, what) = match &want {
+                Want::File(options) => options.reach(),
+                Want::Root => (Reach::List, "open"),
+                Want::Metadata => (Reach::Read, "read the metadata of"),
+            };
+            crate::grant::ask(&crate::grant::Asked::Path {
+                path: &self.full.join(path),
+                reach,
+                what,
+            })?;
+        }
         let full = Arc::clone(&self.full);
         let (root, rel) = (self.path.clone(), path.to_path_buf());
         Ok(move || walk_beneath(&full, &parts, &want, &root, &rel))
@@ -1006,6 +1034,36 @@ fn open_directory(path: &Path, extra: u32) -> io::Result<std::fs::File> {
     Ok(dir)
 }
 
+/// A name surrogate (a symbolic link, a junction), as the standard
+/// library tells them; other reparse points (OneDrive placeholders,
+/// deduplicated files) are files.
+fn is_link(file: &std::fs::File) -> io::Result<bool> {
+    Ok(file.metadata()?.file_type().is_symlink())
+}
+
+/// Opens each of `dirs` beneath `at`, which it extends by them, without
+/// following reparse points and without letting it be renamed or removed
+/// while it is open. `None` when one is a link.
+fn hold_directories(at: &mut PathBuf, dirs: &[OsString]) -> io::Result<Option<Vec<std::fs::File>>> {
+    let mut held = Vec::with_capacity(dirs.len());
+    for part in dirs {
+        at.push(part);
+        let dir = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(SHARE_ALL_BUT_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&at)?;
+        if is_link(&dir)? {
+            return Ok(None);
+        }
+        if !dir.metadata()?.is_dir() {
+            return Err(io::Error::from_raw_os_error(ERROR_DIRECTORY));
+        }
+        held.push(dir);
+    }
+    Ok(Some(held))
+}
+
 /// The blocking part of an open beneath a root: each directory on the
 /// way is opened without following reparse points and held open (so that
 /// it cannot be renamed or swapped) until the end, and a symbolic link or
@@ -1018,33 +1076,14 @@ fn walk_beneath(
     rel: &Path,
 ) -> io::Result<std::fs::File> {
     let link = || outside(root, rel, "goes through a symbolic link or a junction");
-    let is_link = |file: &std::fs::File| -> io::Result<bool> {
-        // A name surrogate (a symbolic link, a junction), as the standard
-        // library tells them; other reparse points (OneDrive placeholders,
-        // deduplicated files) are files.
-        Ok(file.metadata()?.file_type().is_symlink())
-    };
     let mut at = full.to_path_buf();
-    let mut held = Vec::with_capacity(parts.len());
     let (last, dirs) = match parts.split_last() {
         Some((last, dirs)) => (Some(last), dirs),
         None => (None, &[][..]),
     };
-    for part in dirs {
-        at.push(part);
-        let dir = std::fs::OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .share_mode(SHARE_ALL_BUT_DELETE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&at)?;
-        if is_link(&dir)? {
-            return Err(link());
-        }
-        if !dir.metadata()?.is_dir() {
-            return Err(io::Error::from_raw_os_error(ERROR_DIRECTORY));
-        }
-        held.push(dir);
-    }
+    let Some(held) = hold_directories(&mut at, dirs)? else {
+        return Err(link());
+    };
     if let Some(last) = last {
         at.push(last);
         // What is there now, if anything: a link is refused before any
@@ -1126,6 +1165,177 @@ fn outside(root: &Path, path: &Path, why: &str) -> io::Error {
     )
 }
 
+#[cfg(feature = "unstable-grants")]
+use crate::grant::Reach;
+#[cfg(feature = "unstable-grants")]
+pub(crate) use granted::{entry_place, granted_entry, granted_file, open_granted, Place};
+
+/// Operations by path under a capability grant ([`crate::grant`]): made
+/// beneath the granted directory, with every directory on the way opened
+/// without following links and held until the operation is done, as
+/// [`Root`] opens. So a link or a junction in the granted tree, or one put
+/// there meanwhile, does not lead out of it.
+#[cfg(feature = "unstable-grants")]
+mod granted {
+    use super::*;
+    use crate::grant::Beneath;
+
+    /// `CreateFileW` adds the right to delete to an open with this flag,
+    /// whatever access it asks for.
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+
+    impl OpenOptions {
+        /// What an open with these options reaches, and its name.
+        pub(super) fn reach(&self) -> (Reach, &'static str) {
+            if self.custom_flags & FILE_FLAG_DELETE_ON_CLOSE != 0 {
+                (Reach::Entry, "open to remove")
+            } else if self.write || self.append {
+                (Reach::Write, "open for writing")
+            } else {
+                (Reach::Read, "open")
+            }
+        }
+    }
+
+    /// The place of an operation a grant allows.
+    #[derive(Clone, Debug)]
+    pub(crate) struct Place {
+        at: Beneath,
+        what: &'static str,
+    }
+
+    /// Checks an operation on `path` against every grant in force. `None`
+    /// when it is to be made as asked: there is no grant, or none but in
+    /// audit mode.
+    pub(super) fn place(
+        path: &Path,
+        reach: Reach,
+        what: &'static str,
+    ) -> io::Result<Option<Place>> {
+        if !crate::grant::active() {
+            return Ok(None);
+        }
+        let at = crate::grant::place(path, reach, what)?;
+        Ok(at.map(|at| Place { at, what }))
+    }
+
+    /// Runs `f` with `path`, which it makes an entry of a directory, once
+    /// every grant in force allows it, with that directory held. Blocking.
+    pub(crate) fn granted_entry<T>(
+        path: &Path,
+        what: &'static str,
+        f: impl FnOnce(&Path) -> io::Result<T>,
+    ) -> io::Result<T> {
+        match place(path, Reach::Entry, what)? {
+            // The ordinary form of the path walked to, which is long.
+            Some(place) => place.entry(path, |_| f(&crate::grant::lexical(path)?)),
+            None => f(path),
+        }
+    }
+
+    /// The place of the entry `path` names, to make or remove it there with
+    /// [`Place::entry`]; `None` as [`place`].
+    pub(crate) fn entry_place(path: &Path, what: &'static str) -> io::Result<Option<Place>> {
+        place(path, Reach::Entry, what)
+    }
+
+    /// Opens the file `path` for reading; `None` as [`place`]. Blocking.
+    pub(crate) fn granted_file(path: &Path) -> io::Result<Option<std::fs::File>> {
+        let options = OpenOptions::new().read(true);
+        let (reach, what) = options.reach();
+        match place(path, reach, what)? {
+            Some(place) => place.walk(path, Want::File(options)).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Opens the directory `dir`, an absolute path, for a rule of a grant:
+    /// where its place is under the grants around that, or by its path, which
+    /// may have no link in it. Gives its canonical path. Blocking.
+    pub(crate) fn open_granted(dir: &Path, place: Option<Beneath>) -> io::Result<PathBuf> {
+        let link = || io::Error::other("a symbolic link or a junction is on the way");
+        if let Some(Beneath { dir: top, parts }) = place {
+            let _top = open_directory(&top, 0)?;
+            let there = walk_beneath(&top, &parts, &Want::Root, &top, dir);
+            let there = there.map_err(|e| match crate::error::code(&e) {
+                Some(Code::OutsideRoot) => link(),
+                _ => e,
+            })?;
+            return final_path(&there);
+        }
+        if crate::grant::link_on(dir, true)?.is_some() {
+            return Err(link());
+        }
+        final_path(&open_directory(dir, 0)?)
+    }
+
+    /// [`OpenOptions::open`] under a grant; `None` as [`place`].
+    ///
+    /// Cancel safe as [`OpenOptions::open`] is.
+    pub(super) async fn open(
+        options: &OpenOptions,
+        path: &Path,
+    ) -> io::Result<Option<std::fs::File>> {
+        let (reach, what) = options.reach();
+        let Some(place) = place(path, reach, what)? else {
+            return Ok(None);
+        };
+        let mut options = options.clone();
+        if reach == Reach::Entry {
+            // The link itself, if one was put there since the walk looked.
+            options.custom_flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+        }
+        let path = path.to_path_buf();
+        blocking(move || place.walk(&path, Want::File(options)).map(Some)).await
+    }
+
+    impl Place {
+        /// Opens what is there for `want`; `path` is the path as given.
+        /// Blocking.
+        pub(super) fn walk(&self, path: &Path, want: Want) -> io::Result<std::fs::File> {
+            let Beneath { dir, parts } = &self.at;
+            let _dir = open_directory(dir, 0)?;
+            walk_beneath(dir, parts, &want, dir, path).map_err(|e| match crate::error::code(&e) {
+                Some(Code::OutsideRoot) => self.refusal(path),
+                _ => e,
+            })
+        }
+
+        /// Runs `f` with the real path of the entry `path` names. What it
+        /// does by that path it does in the directory that was walked to.
+        /// Blocking.
+        pub(crate) fn entry<T>(
+            &self,
+            path: &Path,
+            f: impl FnOnce(&Path) -> io::Result<T>,
+        ) -> io::Result<T> {
+            let Beneath { dir, parts } = &self.at;
+            let _dir = open_directory(dir, 0)?;
+            let mut at = dir.clone();
+            let _held = match parts.split_last() {
+                Some((last, dirs)) => {
+                    let held = hold_directories(&mut at, dirs)?;
+                    at.push(last);
+                    held.ok_or_else(|| self.refusal(path))?
+                }
+                None => Vec::new(),
+            };
+            f(&at)
+        }
+
+        #[cold]
+        fn refusal(&self, path: &Path) -> io::Error {
+            crate::grant::refused_after_all(
+                self.what,
+                path,
+                "the path goes through a symbolic link or a junction",
+                "under a grant no path goes through a link: write the path where it leads, if a \
+                 rule gives that too, or open the file outside the grant and hand it in",
+            )
+        }
+    }
+}
+
 /// What a file is and how large; see [`metadata`] and [`File::metadata`].
 #[derive(Clone, Debug)]
 pub struct Metadata {
@@ -1185,6 +1395,14 @@ impl Metadata {
 /// Cancel safe: if the future is dropped, nothing changes.
 pub async fn metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
     let path = owned_path(path.as_ref())?;
+    #[cfg(feature = "unstable-grants")]
+    if let Some(place) = granted::place(&path, Reach::Read, "read the metadata of")? {
+        return blocking(move || {
+            let file = place.walk(&path, Want::Metadata)?;
+            file.metadata().map(Metadata::from_std)
+        })
+        .await;
+    }
     blocking(move || std::fs::metadata(path).map(Metadata::from_std)).await
 }
 
@@ -1194,6 +1412,15 @@ pub async fn metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
 /// Cancel safe: if the future is dropped, nothing changes.
 pub async fn symlink_metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
     let path = owned_path(path.as_ref())?;
+    #[cfg(feature = "unstable-grants")]
+    if let Some(place) = granted::place(&path, Reach::Look, "read the metadata of")? {
+        return blocking(move || {
+            place.entry(&path, |at| {
+                std::fs::symlink_metadata(at).map(Metadata::from_std)
+            })
+        })
+        .await;
+    }
     blocking(move || std::fs::symlink_metadata(path).map(Metadata::from_std)).await
 }
 
@@ -1202,6 +1429,10 @@ pub async fn symlink_metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
 /// Cancel safe: if the future is dropped, nothing changes and the file is
 /// closed.
 pub async fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
+    // Opened beneath the granted directory, which is asked for there.
+    if crate::companion::active() {
+        return read_all(File::open(path).await?).await;
+    }
     let path = owned_path(path.as_ref())?;
     let options = OpenOptions::new().read(true).std_options(0);
     read_opened(blocking(move || read_small(options.open(path)?)).await?).await
@@ -1334,7 +1565,8 @@ fn file_too_large(have: usize, more: usize) -> io::Error {
 /// emptied and only part of `data` written.
 pub async fn write<P: AsRef<Path>, B: IoBuf>(path: P, data: B) -> io::Result<()> {
     let len = data.len();
-    if len > AT_ONCE || is_device_path(path.as_ref()) {
+    // (Under a capability grant it is opened beneath the granted directory.)
+    if len > AT_ONCE || is_device_path(path.as_ref()) || crate::companion::active() {
         let file = File::create(path).await?;
         file.write_all_at(data, 0).await.0?;
         return file.close().await;
@@ -1372,6 +1604,10 @@ fn is_device_path(path: &Path) -> bool {
 /// and calling again then fails with `NotFound`.
 pub async fn remove_file<P: AsRef<Path>>(path: P) -> io::Result<()> {
     let path = owned_path(path.as_ref())?;
+    #[cfg(feature = "unstable-grants")]
+    if let Some(place) = granted::place(&path, Reach::Entry, "remove")? {
+        return blocking(move || place.entry(&path, |at| std::fs::remove_file(at))).await;
+    }
     blocking(move || std::fs::remove_file(path)).await
 }
 
@@ -1380,6 +1616,10 @@ pub async fn remove_file<P: AsRef<Path>>(path: P) -> io::Result<()> {
 /// Not cancel safe, like [`remove_file`].
 pub async fn remove_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
     let path = owned_path(path.as_ref())?;
+    #[cfg(feature = "unstable-grants")]
+    if let Some(place) = granted::place(&path, Reach::Entry, "remove")? {
+        return blocking(move || place.entry(&path, |at| std::fs::remove_dir(at))).await;
+    }
     blocking(move || std::fs::remove_dir(path)).await
 }
 
@@ -1389,6 +1629,10 @@ pub async fn remove_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
 /// created, and calling again then fails with `AlreadyExists`.
 pub async fn create_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
     let path = owned_path(path.as_ref())?;
+    #[cfg(feature = "unstable-grants")]
+    if let Some(place) = granted::place(&path, Reach::Write, "create the directory")? {
+        return blocking(move || place.entry(&path, |at| std::fs::create_dir(at))).await;
+    }
     blocking(move || std::fs::create_dir(path)).await
 }
 
@@ -1398,6 +1642,20 @@ pub async fn create_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
 /// calling again then fails with `NotFound`.
 pub async fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<()> {
     let (from, to) = (owned_path(from.as_ref())?, owned_path(to.as_ref())?);
+    #[cfg(feature = "unstable-grants")]
+    if crate::grant::active() {
+        let ends = (
+            granted::place(&from, Reach::Entry, "rename")?,
+            granted::place(&to, Reach::Entry, "rename to")?,
+        );
+        // Both or neither: a grant that refuses covers both ends.
+        if let (Some(a), Some(b)) = ends {
+            return blocking(move || {
+                a.entry(&from, |from| b.entry(&to, |to| std::fs::rename(from, to)))
+            })
+            .await;
+        }
+    }
     blocking(move || std::fs::rename(from, to)).await
 }
 
@@ -1469,7 +1727,18 @@ const DIR_BATCH: usize = 128;
 pub async fn read_dir<P: AsRef<Path>>(path: P) -> io::Result<ReadDir> {
     let path: Arc<Path> = Arc::from(owned_path(path.as_ref())?);
     let dir = path.clone();
-    let listing = blocking(move || std::fs::read_dir(dir)).await?;
+    #[cfg(feature = "unstable-grants")]
+    let place = granted::place(&path, Reach::List, "open")?;
+    let listing = blocking(move || {
+        #[cfg(feature = "unstable-grants")]
+        if let Some(place) = &place {
+            // Held while the listing starts at its real path.
+            let held = place.walk(&dir, Want::Root)?;
+            return std::fs::read_dir(final_path(&held)?);
+        }
+        std::fs::read_dir(dir)
+    })
+    .await?;
     Ok(ReadDir {
         path,
         shared: Arc::new(Mutex::new(Listing {

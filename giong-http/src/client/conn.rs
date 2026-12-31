@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::task::{Context, Wake, Waker};
 use std::time::Instant;
 
+use giong::grant::is_refusal;
 use giong::net::TcpStream;
 use giong::RecvBuf;
 use giong_tls::{TlsConnector, TlsStream};
@@ -19,6 +20,7 @@ use giong_tls::{TlsConnector, TlsStream};
 use super::error::{Error, ErrorKind};
 use super::head::{parse_head, Framing, Head};
 use super::proxy::{Route, Server};
+use super::url::Origin;
 use super::ClientBuilder;
 use crate::body::{Next, StreamBody};
 use crate::chunked::{Decoder, Progress};
@@ -104,7 +106,7 @@ impl Stream {
         }
     }
 
-    fn tcp(&self) -> &TcpStream {
+    pub(crate) fn tcp(&self) -> &TcpStream {
         match self {
             Stream::Tcp(s) => s,
             Stream::Tls(s) => s.tcp(),
@@ -244,45 +246,59 @@ impl Failure {
     }
 }
 
+pub(crate) fn connect_error(origin: &Origin, e: io::Error) -> Error {
+    // A capability grant that refused it says what to do.
+    let ask = match is_refusal(&e) {
+        true => "",
+        false => " (is the host name right, and the server up?)",
+    };
+    Error::io(
+        ErrorKind::Connect,
+        format!("cannot connect to {origin}{ask}"),
+        e,
+    )
+}
+
+pub(crate) fn proxy_error(proxy: &Server, origin: &Origin, e: io::Error) -> Error {
+    let check = match is_refusal(&e) {
+        true => String::new(),
+        false => format!(
+            "; check the proxy's address, or leave {} out of it with Proxy::no_proxy",
+            origin.host
+        ),
+    };
+    Error::io(
+        ErrorKind::Connect,
+        format!("cannot connect to the proxy {proxy} (for {origin}){check}"),
+        e,
+    )
+}
+
 impl Conn {
     /// Opens a connection on `route`: to the origin, or to the proxy (with
     /// a tunnel through it for `https`, and with `tunnel` for `http` too),
-    /// with TLS when the origin is `https`.
+    /// with TLS when the origin is `https`. `left_out` is called if the
+    /// capability grants in force keep it from some of the addresses that the
+    /// host leads to.
     pub(crate) async fn open(
         route: &Route,
         tls: Option<&TlsConnector>,
         config: &ClientBuilder,
         tunnel: bool,
+        left_out: impl FnOnce(),
     ) -> Result<Conn, Error> {
         let origin = &route.origin;
         let connect_timeout = config.connect_timeout;
         let connect = async {
-            let tcp = match &route.proxy {
-                None => TcpStream::connect((&*origin.host, origin.port))
-                    .await
-                    .map_err(|e| {
-                        Error::io(
-                            ErrorKind::Connect,
-                            format!(
-                                "cannot connect to {origin} (is the host name right, and the server up?)"
-                            ),
-                            e,
-                        )
-                    })?,
-                Some(proxy) => TcpStream::connect((proxy.host.as_str(), proxy.port))
-                    .await
-                    .map_err(|e| {
-                        Error::io(
-                            ErrorKind::Connect,
-                            format!(
-                                "cannot connect to the proxy {proxy} (for {origin}); check the \
-                                 proxy's address, or leave {} out of it with Proxy::no_proxy",
-                                origin.host
-                            ),
-                            e,
-                        )
-                    })?,
+            let (host, port) = match &route.proxy {
+                None => (&*origin.host, origin.port),
+                Some(proxy) => (proxy.host.as_str(), proxy.port),
             };
+            let tcp = TcpStream::connect_telling(host, port, left_out).await;
+            let tcp = tcp.map_err(|e| match &route.proxy {
+                None => connect_error(origin, e),
+                Some(proxy) => proxy_error(proxy, origin, e),
+            })?;
             let _ = tcp.set_nodelay(true);
             if let (Some(proxy), true) = (&route.proxy, origin.https || tunnel) {
                 open_tunnel(&tcp, proxy, route, config.max_head_size).await?;
@@ -323,6 +339,11 @@ impl Conn {
                 ))
             }
         }
+    }
+
+    /// The address it goes to: the origin's, or the proxy's.
+    pub(crate) fn peer_addr(&self) -> io::Result<std::net::SocketAddr> {
+        self.stream.tcp().peer_addr()
     }
 
     /// Whether TLS chose HTTP/2 through ALPN.

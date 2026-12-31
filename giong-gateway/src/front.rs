@@ -14,7 +14,7 @@ use giong_http::{Body, BodySender, Request, Response};
 use crate::cloud;
 use crate::error::{Error, ErrorKind};
 use crate::health;
-use crate::launch::Phase;
+use crate::launch::{self, Phase};
 use crate::limit::{self, Charge, Usage, UsageScan};
 use crate::metrics::ModelMetrics;
 use crate::pool::{Ask, Pool, Slot};
@@ -396,22 +396,32 @@ async fn answer(
 ) -> Result<Response, Error> {
     let body = req.body();
     let prompt = model.pool.prompt(body, &scanned.prompt);
+    let mut barred = barred(model)?;
     if !model.launchers.is_empty() {
-        start_engines(model).await?;
+        start_engines(model, &barred).await?;
     }
-    let waited = Instant::now();
-    let mut slot = model
-        .pool
-        .take_as(ask, prompt.as_ref(), inner.max_waiting, inner.max_wait)
-        .await?;
+    let mut waited = Instant::now();
+    let take = |place, ask, barred: &[usize], max_wait| {
+        let (prompt, barred) = (prompt.as_ref(), barred.to_vec());
+        async move {
+            let pool = &model.pool;
+            pool.take_at(place, ask, prompt, &barred, inner.max_waiting, max_wait)
+                .await
+        }
+    };
+    // What is left of the request's queue time.
+    let left = |waited: Instant| inner.max_wait.saturating_sub(waited.elapsed());
+    let mut slot = take(None, ask, &barred, inner.max_wait).await?;
+    let mut place = slot.place();
     model.metrics.queue_wait.observe_duration(waited.elapsed());
     // What a fair queue charged the key for that slot, given back unless
     // the request comes to an answer.
-    let mut fare = model.pool.is_fair().then(|| Fare {
-        pool: &model.pool,
-        ask,
-        kept: false,
-    });
+    let charged = || {
+        let pool = &model.pool;
+        let kept = false;
+        pool.is_fair().then_some(Fare { pool, ask, kept })
+    };
+    let mut fare = charged();
     // The engines tried and failed, when the request is sent again.
     let mut tried = Vec::new();
     let (answer, backend, translate) = loop {
@@ -453,11 +463,8 @@ async fn answer(
                         // again, within what is left of its queue time.
                         slot.loading(health::loading_wait(retry_after.as_deref()));
                         drop(slot);
-                        let left = inner.max_wait.saturating_sub(waited.elapsed());
-                        slot = model
-                            .pool
-                            .take_as(ask.again(), prompt.as_ref(), inner.max_waiting, left)
-                            .await?;
+                        slot = take(None, ask.again(), &barred, left(waited)).await?;
+                        place = slot.place();
                         continue;
                     }
                     Ok(whole) => Failed::Read(content_type, whole),
@@ -465,6 +472,27 @@ async fn answer(
                 }
             }
             Ok(answer) => Failed::Answer(answer),
+            Err(e) if giong::grant::is_refusal(&e) => {
+                // The request's own capability grants let it ask for the
+                // engine, and not go to any address of it. That says nothing of
+                // the engine, which others may ask; the request goes to those
+                // that are left, and waits for them as if there were no other:
+                // at its place in line, with nothing charged to its key.
+                barred.push(slot.backend());
+                drop((fare.take(), slot));
+                if barred.len() == model.backends.len() {
+                    return Err(e);
+                }
+                if !model.launchers.is_empty() {
+                    // The start of an engine is not time in the queue.
+                    let since = Instant::now();
+                    start_engines(model, &barred).await?;
+                    waited += since.elapsed();
+                }
+                slot = take(place, ask, &barred, left(waited)).await?;
+                fare = charged();
+                continue;
+            }
             Err(e) => Failed::Error(e),
         };
         // Nothing has reached the client yet: another engine may answer.
@@ -474,7 +502,8 @@ async fn answer(
             slot.failed();
         }
         tried.push(slot.backend());
-        let next = model.pool.try_take(prompt.as_ref(), &tried);
+        let skipped = [&tried[..], &barred].concat();
+        let next = model.pool.try_take(prompt.as_ref(), &skipped);
         match (failed, next) {
             (_, Some(next)) => slot = next,
             // The last engine's answer is the client's.
@@ -616,16 +645,55 @@ fn receipt(inner: &Inner, api: Api, n: &str) -> Response {
     }
 }
 
+/// The engines of `model` that the request may not ask: its own capability
+/// grants keep it from their names. The refusal if that is all of them.
+fn barred(model: &ModelState) -> Result<Vec<usize>, Error> {
+    if !giong::companion::active() {
+        return Ok(Vec::new());
+    }
+    let urls = || model.backends.iter().map(|b| &b.url);
+    let all = urls().enumerate();
+    let barred: Vec<usize> = all
+        .filter(|(_, url)| !launch::may_ask(url))
+        .map(|(b, _)| b)
+        .collect();
+    if barred.len() == model.backends.len() {
+        for url in urls() {
+            launch::check_url(url).map_err(|e| Error::because(ErrorKind::EngineFailed, url, e))?;
+        }
+    }
+    Ok(barred)
+}
+
 /// Starts the engines of `model` that the gateway launches and that are
 /// stopped, and, when none of the model's engines can answer yet, waits for
 /// the first start to end. Its error when every start failed, or every
 /// engine waits out its pause after failing (`GIONG-E4412` to `E4414`).
-async fn start_engines(model: &ModelState) -> Result<(), Error> {
+/// The engines in `barred` are not for the request, and none of them is started
+/// for it: that would stop the others of an exclusive group for nothing.
+async fn start_engines(model: &ModelState, barred: &[usize]) -> Result<(), Error> {
+    let ours = || {
+        model
+            .launchers
+            .iter()
+            .filter(|l| !barred.contains(&l.backend()))
+    };
     // An engine the gateway does not start may answer meanwhile.
-    let mut usable = model.backends.len() > model.launchers.len();
-    let mut error = None;
+    let mut usable = model.backends.len() - barred.len() > ours().count();
+    // The first of those that may be over later. One that the gateway's own
+    // capability grants do not let it start is not started later either.
+    let mut error: Option<Error> = None;
+    let mut keep = |e: Error| {
+        let refused = giong::grant::is_refusal;
+        if error
+            .as_ref()
+            .map_or(true, |old| refused(old) && !refused(&e))
+        {
+            error = Some(e);
+        }
+    };
     let mut starting = Vec::new();
-    for l in &model.launchers {
+    for l in ours() {
         l.touch();
         if matches!(l.phase(), Phase::Stopping) {
             // Stopping for being idle: start it again once it has stopped.
@@ -638,7 +706,7 @@ async fn start_engines(model: &ModelState) -> Result<(), Error> {
                 starting.push(l);
             }
         } else if let Phase::Stopped { error: Some(e), .. } = l.phase() {
-            error.get_or_insert(e);
+            keep(e);
         }
     }
     if usable {
@@ -647,9 +715,7 @@ async fn start_engines(model: &ModelState) -> Result<(), Error> {
     for l in starting {
         match l.started().await {
             Ok(()) => return Ok(()),
-            Err(e) => {
-                error.get_or_insert(e);
-            }
+            Err(e) => keep(e),
         }
     }
     Err(error.unwrap_or_else(|| {
@@ -792,7 +858,7 @@ async fn send(
         .body(body)
         .send_streaming()
         .await
-        .map_err(|e| engine_error(&backend.url, &e)))
+        .map_err(|e| engine_error(&backend.url, e)))
 }
 
 /// The answer to a translated request, in Anthropic's form: an engine's
@@ -853,7 +919,7 @@ async fn translated(
 /// Reads an answer with a length, up to [`MAX_WHOLE_ANSWER`].
 pub(crate) async fn read_whole(mut answer: StreamingResponse, url: &str) -> Result<Vec<u8>, Error> {
     let mut whole = Vec::new();
-    while let Some(piece) = answer.chunk().await.map_err(|e| engine_error(url, &e))? {
+    while let Some(piece) = answer.chunk().await.map_err(|e| engine_error(url, e))? {
         if whole.len() + piece.len() > MAX_WHOLE_ANSWER {
             return Err(Error::new(
                 ErrorKind::EngineFailed,
@@ -979,19 +1045,19 @@ impl Sent<'_> {
     }
 }
 
-pub(crate) fn engine_error(url: &str, e: &giong_http::client::Error) -> Error {
+pub(crate) fn engine_error(url: &str, e: giong_http::client::Error) -> Error {
     match e.kind() {
-        ClientErrorKind::Timeout => Error::new(
-            ErrorKind::EngineTimeout,
-            format!("{url} sent nothing within {ENGINE_TIMEOUT:?}: {e}"),
-        ),
-        _ => Error::new(ErrorKind::EngineFailed, format!("{url}: {e}")),
+        ClientErrorKind::Timeout => {
+            let what = format!("{url} sent nothing within {ENGINE_TIMEOUT:?}");
+            Error::because(ErrorKind::EngineTimeout, what, e)
+        }
+        _ => Error::because(ErrorKind::EngineFailed, url, e),
     }
 }
 
 /// An error written as the client's API writes its own.
 pub(crate) fn error_response(api: Api, e: &Error) -> Response {
-    let message = e.to_string();
+    let message = e.for_client().to_string();
     let code = e.code();
     let mut body = String::with_capacity(message.len() + 128);
     let status = match api {

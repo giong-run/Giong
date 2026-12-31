@@ -20,19 +20,24 @@
 //! Learning mode (`GIONG_EFFECTS_LEARN=<file>`): the sandbox runs in audit
 //! mode, so that nothing is refused, every task runs under an empty grant in
 //! audit mode, and each effect giong checks is written to the file as a
-//! manifest line when a runtime ends ([`Grant::parse`] reads them back, and
-//! `giong sandbox check` compares them with the manifest).
+//! manifest line when a runtime ends
+//! ([`GrantBuilder::rules`](crate::grant::GrantBuilder::rules) reads them
+//! back, and `giong sandbox check` compares them with the manifest). An effect
+//! that no such line can say (a program started by its name alone, a file in
+//! `/dev`) is left out.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::{FileAccess, Mode, Sandbox};
 use crate::error::{Code, Error};
-use crate::grant::{Access, Effect, Grant};
+use crate::grant::net::{canonical, is_loopback, is_private, is_special};
+use crate::grant::text::Rule;
+use crate::grant::{Access, Asked, Grant, Reach};
 
 pub(crate) struct Effects {
     pub(crate) grant: Grant,
@@ -55,8 +60,10 @@ struct Learner {
 
 #[derive(Default)]
 struct Seen {
-    /// Manifest lines not yet written.
-    lines: BTreeSet<String>,
+    /// Manifest lines not yet written, but for files, with their rules.
+    lines: BTreeMap<String, Rule>,
+    /// Directories, and whether something in them was changed.
+    dirs: BTreeMap<PathBuf, bool>,
     /// Addresses names resolved to: a connect to one is the name's, which
     /// has its line already.
     by_name: HashSet<IpAddr>,
@@ -71,6 +78,9 @@ pub(crate) const LEARN_VAR: &str = "GIONG_EFFECTS_LEARN";
 
 static EFFECTS: OnceLock<Effects> = OnceLock::new();
 
+/// Held by a runtime that looks for the manifest and puts its own there.
+static INSTALLING: Mutex<()> = Mutex::new(());
+
 /// The process's manifest, once a runtime with one was configured.
 pub(crate) fn get() -> Option<&'static Effects> {
     EFFECTS.get()
@@ -83,9 +93,17 @@ fn level(access: Access) -> FileAccess {
     }
 }
 
+/// The most that the manifest gives in any directory.
+#[cfg(target_os = "linux")]
+pub(crate) fn widest() -> FileAccess {
+    let widest = get().and_then(|e| e.grant.widest_files());
+    widest.map_or(FileAccess::None, level)
+}
+
 /// Records `grant` as the process's manifest and widens `sandbox`'s
 /// [`FileAccess`] to what the start-up layers must let through for it.
 pub(crate) fn install(grant: &Grant, sandbox: &mut Sandbox) -> io::Result<()> {
+    let _first = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
     let baseline = match EFFECTS.get() {
         Some(e) if e.grant.same(grant) => e.baseline,
         Some(_) => {
@@ -98,14 +116,20 @@ pub(crate) fn install(grant: &Grant, sandbox: &mut Sandbox) -> io::Result<()> {
             )
             .into())
         }
-        None => sandbox.files,
+        None => {
+            // The first manifest is the one the process gets.
+            crate::grant::refuse_settling("the effect manifest of the process")?;
+            sandbox.files
+        }
     };
+    sandbox.own = Some(sandbox.files);
     if let Some(path) = std::env::var_os(LEARN_VAR).filter(|p| !p.is_empty()) {
         return learn(grant, sandbox, baseline, PathBuf::from(path));
     }
-    let wanted = grant.widest_files().map(level).unwrap_or(baseline);
-    // Elsewhere giong's own check is the only layer, and it reads the
-    // manifest itself.
+    let wanted = grant.widest_files().map(level).unwrap_or(FileAccess::None);
+    // Elsewhere there is no layer but giong's own check, which reads the
+    // manifest itself (and which the file operations of Windows do not
+    // make).
     let mut widened = false;
     if wanted > baseline && sandbox.mode != Mode::Audit && cfg!(target_os = "linux") {
         if landlock_covers_threads() {
@@ -131,6 +155,11 @@ pub(crate) fn install(grant: &Grant, sandbox: &mut Sandbox) -> io::Result<()> {
             ));
         }
     }
+    // As much as the first runtime of the process has everywhere: the ring of
+    // a stricter one lets it through too, and giong's own check keeps it to
+    // the manifest's directories. (Not through a link in them, nor does the
+    // seal: `Builder::effects` says so.)
+    sandbox.files = sandbox.files.max(wanted.min(baseline));
     let _ = EFFECTS.set(Effects {
         grant: grant.clone(),
         baseline,
@@ -183,111 +212,137 @@ pub(crate) fn learning_node() -> Option<Arc<crate::grant::Node>> {
 
 /// Records `effect`, which the learning grant let through, as a manifest
 /// line.
-pub(crate) fn learned(effect: &Effect<'_>) {
+pub(crate) fn learned(effect: &Asked<'_>) {
     let Some(l) = EFFECTS.get().and_then(|e| e.learn.as_ref()) else {
         return;
     };
     let mut seen = l.seen.lock().unwrap_or_else(|e| e.into_inner());
-    let line = match *effect {
-        Effect::Resolve { host, port } => {
-            let host = host.trim_start_matches('[').trim_end_matches(']');
-            match (host.parse::<IpAddr>(), port) {
-                (Ok(ip), Some(p)) => connect_addr(SocketAddr::new(ip, p)),
-                (Ok(ip), None) => format!("connect_net {ip}/{} any port", full(ip)),
-                (Err(_), p) => {
-                    let host = host.trim_end_matches('.').to_ascii_lowercase();
-                    match p {
-                        Some(p) => format!("connect {host}:{p}"),
-                        None => format!("connect {host}:*"),
-                    }
-                }
-            }
-        }
-        Effect::ConnectAddr(addr) => {
-            if seen.by_name.contains(&canonical(addr.ip())) {
+    match *effect {
+        Asked::ConnectAddr(addr) if seen.by_name.contains(&canonical(addr.ip())) => return,
+        Asked::Path { path, reach, .. } => {
+            let mut dirs = needed(path, reach);
+            // What was looked for where nothing is needs no rule: it is not
+            // there with one either.
+            if !dirs.is_empty() && dirs.iter().all(|dir| !dir.exists()) {
                 return;
             }
-            connect_addr(addr)
-        }
-        Effect::ConnectUnix(path) => format!("unix {}", absolute(path).display()),
-        Effect::Listen(addr) => match canonical(addr.ip()) {
-            IpAddr::V6(ip) => format!("listen [{ip}]:{}", addr.port()),
-            IpAddr::V4(ip) => format!("listen {ip}:{}", addr.port()),
-        },
-        Effect::Path { path, write, .. } => {
-            let path = absolute(path);
-            // A change by path needs the right on the directory that holds
-            // the name (creating, removing and renaming change it); reading
-            // a directory needs it on the directory itself.
-            let dir = if !write && path.is_dir() {
-                path.as_path()
-            } else {
-                path.parent().unwrap_or(&path)
+            let builds = |dir: &PathBuf| {
+                let rule = Rule::Files(dir.clone(), Access::ReadOnly);
+                seen.dirs.contains_key(dir) || crate::grant::builds(&rule).is_ok()
             };
-            let access = if write { "read-write" } else { "read-only" };
-            format!("files {} {access}", dir.display())
+            dirs.retain(builds);
+            if dirs.is_empty() {
+                drop(seen);
+                return left_out(effect);
+            }
+            for dir in dirs {
+                if seen.dirs.len() < LEARN_LIMIT || seen.dirs.contains_key(&dir) {
+                    *seen.dirs.entry(dir).or_default() |= reach.writes();
+                }
+            }
+            return;
         }
-        Effect::Run(program) => format!("run {}", program.to_string_lossy()),
+        _ => {}
+    }
+    let rule = match *effect {
+        // A metadata service too: this is the run of whoever asked for it.
+        Asked::ConnectAddr(to) => crate::grant::written_rule(to.ip(), Some(to.port())),
+        _ => crate::grant::missing_rule(effect),
     };
-    if seen.lines.len() < LEARN_LIMIT {
-        seen.lines.insert(line);
+    match rule {
+        Ok(rule) if seen.has(&rule) || crate::grant::builds(&rule).is_ok() => seen.add(rule),
+        _ => {
+            drop(seen);
+            left_out(effect);
+        }
     }
 }
 
-/// Records the addresses a name resolved to in learning mode (see
-/// [`Seen::by_name`]).
-pub(crate) fn learned_resolution(ips: &[IpAddr]) {
+/// The directories that rules have to give for `reach` of `path`. The rules of
+/// a process are the kernel's in the end, and that goes through links: so for a
+/// path through one, those where it leads, as a rule names no link itself.
+fn needed(path: &Path, reach: Reach) -> Vec<PathBuf> {
+    let Ok(path) = crate::grant::lexical(path) else {
+        return Vec::new();
+    };
+    // A change by path needs the right on the directory that holds the name
+    // (creating, removing and renaming change it); reading a directory needs it
+    // on the directory itself.
+    let dir_of = |path: &Path| match !reach.writes() && path.is_dir() {
+        true => path.to_path_buf(),
+        false => path.parent().unwrap_or(path).to_path_buf(),
+    };
+    let mut dirs = vec![dir_of(&path)];
+    // giong's own check before the seal compares the path as it is written.
+    dirs.retain(|dir| matches!(crate::grant::link_on(dir, true), Ok(None)));
+    if !matches!(crate::grant::link_on(&path, true), Ok(None)) {
+        // What is not there yet is where its directory is.
+        let real = std::fs::canonicalize(&path).or_else(|_| {
+            let dir = std::fs::canonicalize(path.parent().unwrap_or(&path))?;
+            Ok::<_, std::io::Error>(dir.join(path.file_name().unwrap_or_default()))
+        });
+        dirs.extend(real.map(|real| dir_of(&real)));
+    }
+    dirs.dedup();
+    dirs
+}
+
+impl Seen {
+    fn has(&self, rule: &Rule) -> bool {
+        self.lines.contains_key(&rule.text())
+    }
+
+    fn add(&mut self, rule: Rule) {
+        if self.lines.len() < LEARN_LIMIT {
+            self.lines.insert(rule.text(), rule);
+        }
+    }
+}
+
+/// Says, once, that an effect is not in the file.
+fn left_out(effect: &Asked<'_>) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        crate::error::say(format_args!(
+            "giong: {LEARN_VAR}: an effect of this run is not in the file, as no line of a \
+             manifest can say it (a program started by its name and not by its path, a file or a \
+             program in /dev, /proc or /sys, a host that is no name, a socket or a program in a \
+             directory that the run changed): {effect}. Others like it are left out without a word."
+        ));
+    }
+}
+
+/// Records where the name `host` led in learning mode: the rule that the name
+/// needs to lead into a private network, or for this machine the rules of the
+/// addresses beside it, and the addresses themselves (see [`Seen::by_name`]).
+pub(crate) fn learned_resolution(host: &str, port: Option<u16>, ips: &[IpAddr]) {
     let Some(l) = EFFECTS.get().and_then(|e| e.learn.as_ref()) else {
         return;
     };
     let mut seen = l.seen.lock().unwrap_or_else(|e| e.into_inner());
-    if seen.by_name.len() < LEARN_LIMIT {
-        seen.by_name.extend(ips.iter().map(|&ip| canonical(ip)));
-    }
-}
-
-fn connect_addr(addr: SocketAddr) -> String {
-    match canonical(addr.ip()) {
-        IpAddr::V6(ip) => format!("connect [{ip}]:{}", addr.port()),
-        IpAddr::V4(ip) => format!("connect {ip}:{}", addr.port()),
-    }
-}
-
-fn full(ip: IpAddr) -> u8 {
-    if ip.is_ipv4() {
-        32
-    } else {
-        128
-    }
-}
-
-fn canonical(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
-        v4 => v4,
-    }
-}
-
-/// `path` from the root, with `.` and `..` taken out lexically.
-fn absolute(path: &Path) -> PathBuf {
-    let joined;
-    let path = if path.is_absolute() {
-        path
-    } else {
-        joined = std::env::current_dir().unwrap_or_default().join(path);
-        &joined
+    let rule = crate::grant::missing_rule(&Asked::Resolve { host, port });
+    let to = match &rule {
+        Ok(Rule::Connect(to)) => Some(&**to),
+        _ => None,
     };
-    let mut out = PathBuf::new();
-    for c in path.components() {
-        match c {
-            std::path::Component::ParentDir => {
-                out.pop();
+    let localhost = to.is_some_and(|to| to.starts_with("localhost:"));
+    for ip in ips.iter().map(|&ip| canonical(ip)) {
+        if is_special(ip) && !(localhost && is_loopback(ip)) {
+            // No rule for a name leads there.
+            if let Some(port) = port {
+                if let Ok(rule) = crate::grant::written_rule(ip, Some(port)) {
+                    seen.add(rule);
+                }
             }
-            std::path::Component::CurDir => {}
-            c => out.push(c),
+            continue;
+        }
+        if let (true, Some(to)) = (is_private(ip), to) {
+            seen.add(Rule::ConnectPrivate(to.to_owned()));
+        }
+        if seen.by_name.len() < LEARN_LIMIT {
+            seen.by_name.insert(ip);
         }
     }
-    out
 }
 
 /// Called when a runtime ends: writes what a learning run saw, and warns
@@ -298,8 +353,8 @@ pub(crate) fn runtime_ended() {
         return;
     };
     if let Some(l) = &e.learn {
-        let lines = std::mem::take(&mut l.seen.lock().unwrap_or_else(|e| e.into_inner()).lines);
-        if let Err(err) = append(&l.path, &compact(lines)) {
+        let lines = l.seen.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Err(err) = append(&l.path, &lines) {
             crate::error::say(format_args!(
                 "giong: could not add the effects of this run to {} ({LEARN_VAR}): {err}",
                 l.path.display()
@@ -323,52 +378,46 @@ pub(crate) fn runtime_ended() {
     }
 }
 
-/// `lines` with each `files` line beneath another that allows as much
-/// taken out, and a read-only line dropped where the same directory is
-/// read-write.
-fn compact(lines: BTreeSet<String>) -> Vec<String> {
-    let mut dirs: Vec<(PathBuf, bool)> = Vec::new();
-    let mut out = Vec::new();
-    for line in lines {
-        match line.strip_prefix("files ").and_then(|r| r.rsplit_once(' ')) {
-            Some((dir, access)) => dirs.push((PathBuf::from(dir), access == "read-write")),
-            None => out.push(line),
-        }
+impl Seen {
+    /// What was seen since the last time, as lines of a manifest, without
+    /// those that another makes superfluous: a directory beneath one with as
+    /// much access, and `connect` beside `connect_private` for a name. (A
+    /// grant does not take less access beneath more: the line would read as if
+    /// it took something away.) Nor does it take a socket or a program in a
+    /// directory that it may write to: they are left out.
+    fn take(&mut self) -> Vec<String> {
+        let dirs = std::mem::take(&mut self.dirs);
+        let lines = std::mem::take(&mut self.lines);
+        let within = |dir: &Path, write: bool| {
+            let mut above = dir.ancestors().skip(1).filter_map(|up| dirs.get(up));
+            above.any(|&all| all || !write)
+        };
+        let written = |dir: &Path| dir.ancestors().any(|up| dirs.get(up) == Some(&true));
+        let kept_out = |rule: &Rule| match rule {
+            Rule::Connect(to) => lines.contains_key(&Rule::ConnectPrivate(to.clone()).text()),
+            Rule::ConnectUnix(path) if written(path) => {
+                left_out(&Asked::ConnectUnix(path));
+                true
+            }
+            Rule::Run(path) => {
+                let written = |dir: &Path| written(dir).then_some(());
+                let replaced = crate::grant::replaceable(path, written).is_some();
+                if replaced {
+                    left_out(&Asked::Run(path.as_os_str()));
+                }
+                replaced
+            }
+            _ => false,
+        };
+        let kept = dirs.iter().filter(|(dir, &write)| !within(dir, write));
+        let access = |write: bool| match write {
+            true => Access::ReadWrite,
+            false => Access::ReadOnly,
+        };
+        let files = kept.map(|(dir, &write)| Rule::Files(dir.clone(), access(write)).text());
+        let others = lines.iter().filter(|(_, rule)| !kept_out(rule));
+        files.chain(others.map(|(line, _)| line.clone())).collect()
     }
-    // Shorter paths first, so that a directory is kept before what is
-    // beneath it.
-    dirs.sort_by_key(|(d, _)| d.components().count());
-    let mut kept: Vec<(PathBuf, bool)> = Vec::new();
-    for (dir, write) in dirs {
-        if let Some(k) = kept.iter_mut().find(|(k, _)| *k == dir) {
-            k.1 |= write;
-            continue;
-        }
-        if kept
-            .iter()
-            .any(|(k, w)| (*w || !write) && dir.starts_with(k))
-        {
-            continue;
-        }
-        kept.push((dir, write));
-    }
-    // A read-write directory may now cover read-only ones kept earlier
-    // beneath it.
-    let covered = |d: &Path, w: bool| {
-        kept.iter()
-            .any(|(k, kw)| k.as_path() != d && (*kw || !w) && d.starts_with(k))
-    };
-    let mut files: Vec<String> = kept
-        .iter()
-        .filter(|(d, w)| !covered(d, *w))
-        .map(|(d, w)| {
-            let access = if *w { "read-write" } else { "read-only" };
-            format!("files {} {access}", d.display())
-        })
-        .collect();
-    files.sort();
-    files.extend(out);
-    files
 }
 
 /// Adds `lines` to the end of `path`, in one write, so that the processes

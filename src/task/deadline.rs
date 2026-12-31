@@ -4,6 +4,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use super::context;
+use crate::companion::{kept_waker, wakes_same};
 use crate::time::Sleep;
 
 /// The deadline in force where it is called, if any: the earliest of the
@@ -39,11 +40,11 @@ pub(crate) fn poll_timer(
     cx: &mut Context<'_>,
 ) -> Poll<()> {
     if let Some(w) = armed {
-        if w.will_wake(cx.waker()) {
+        if wakes_same(w, cx.waker()) {
             return Poll::Pending;
         }
     }
     let polled = Pin::new(timer).poll(cx);
-    *armed = polled.is_pending().then(|| cx.waker().clone());
+    *armed = polled.is_pending().then(|| kept_waker(cx.waker()));
     polled
 }

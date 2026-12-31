@@ -10,6 +10,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::budget;
+use crate::companion::Kept;
 use crate::driver::{Driver, Io, Start, ZeroCopyHold};
 #[cfg(target_os = "linux")]
 use crate::driver::{ENDS_WAIT_FOR_ROOM, F_ROOM};
@@ -379,7 +380,7 @@ impl<T: 'static> Drop for Op<T> {
             let charged = charge.is_some();
             let data = data
                 .take()
-                .map(|(d, hold)| Box::new((d, hold, charge)) as Box<dyn Any>);
+                .map(|(d, hold)| Box::new(Kept::new((d, hold, charge))) as Box<dyn Any>);
             match w.driver.try_borrow_mut() {
                 Ok(mut driver) => {
                     driver.cancel_op(key as usize, data, result_is_fd, finish);

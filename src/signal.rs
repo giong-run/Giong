@@ -48,6 +48,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 
+use crate::companion::kept_waker;
 use crate::error::{raise, Code};
 use crate::runtime::lock;
 
@@ -355,7 +356,7 @@ impl Signals {
         }
         // Store the waker, then look again: a delivery between the two is
         // either seen here or wakes the stored waker.
-        let old = lock(&self.shared.waker).replace(cx.waker().clone());
+        let old = lock(&self.shared.waker).replace(kept_waker(cx.waker()));
         // Outside the lock, which the dispatcher takes with the listeners'
         // held: the last waker of a task may drop a listener of its own.
         drop(old);

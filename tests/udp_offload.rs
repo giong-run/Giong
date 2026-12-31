@@ -117,6 +117,21 @@ fn run(fut: impl std::future::Future<Output = ()>, kind: DriverKind) {
         .unwrap();
 }
 
+/// A send is one future, not one in another that holds the buffer and the
+/// address again.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_future_of_a_send_stays_small() {
+    giong::block_on(async {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = socket.local_addr().unwrap();
+        let options = SendOptions::new();
+        let send = socket.send_to_with(Vec::<u8>::new(), to, &options);
+        let size = std::mem::size_of_val(&send);
+        assert!(size < 440, "{size}");
+    });
+}
+
 /// One `send_segments_to` of ten 1200-byte segments arrives as ten
 /// datagrams without GRO, and as coalesced ones that cut back into the same
 /// ten with GRO.

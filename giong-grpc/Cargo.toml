@@ -27,6 +27,10 @@ miniz_oxide = "0.9"
 # A TCP socket that is bound but does not listen. Already a dependency of giong.
 socket2 = "0.6"
 
+[[test]]
+name = "grants"
+required-features = ["giong/unstable-grants"]
+
 [package.metadata.docs.rs]
 all-features = true
 

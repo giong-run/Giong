@@ -187,8 +187,8 @@ impl News {
             return Poll::Ready(());
         }
         let old = match &told.waker {
-            Some(w) if w.will_wake(cx.waker()) => None,
-            _ => told.waker.replace(cx.waker().clone()),
+            Some(w) if giong::companion::wakes_same(w, cx.waker()) => None,
+            _ => told.waker.replace(giong::companion::kept_waker(cx.waker())),
         };
         // A waker's drop may run anything: not under the lock.
         drop(told);

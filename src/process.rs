@@ -207,7 +207,7 @@ impl Command {
         // Panics here, with GIONG-E0011, rather than after the child runs.
         runtime::with_worker(|_| ());
         #[cfg(feature = "unstable-grants")]
-        crate::grant::check(&crate::grant::Effect::Run(self.std.get_program()))?;
+        crate::grant::check(crate::grant::Effect::run(&self.std))?;
         // Not on the worker's one CPU, which the child would inherit (#652).
         let mut child = runtime::unpinned(|| self.std.spawn())?;
         let pid = child.id();

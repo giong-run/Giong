@@ -37,6 +37,13 @@ use super::url::{Origin, Url};
 /// Only plain `http://` proxies: TLS to the proxy itself, and SOCKS, are
 /// not supported yet. A user name and password in the proxy's URL are sent
 /// to the proxy (`Proxy-Authorization: Basic`), never to the server.
+///
+/// Under a capability grant (giong's `unstable-grants`) a request through a
+/// proxy needs both: the host its URL names, and the proxy's address. The
+/// proxy resolves the name and connects there itself, so a granted name that
+/// leads to a special address is not refused as it is without a proxy. Work
+/// that can reach the proxy can also ask it for any host without this client;
+/// only the proxy's own rules limit that.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Proxy {
     http: Option<Server>,
@@ -79,9 +86,53 @@ impl fmt::Display for Server {
 pub(crate) struct Route {
     pub(crate) origin: Origin,
     pub(crate) proxy: Option<Server>,
+    /// The grants in force have secrets, so that a connection opened for the
+    /// request knows its peer. One opened by work that was not under them
+    /// does not, and cannot carry a secret header.
+    #[cfg(feature = "unstable-grants")]
+    pub(crate) knows_peer: bool,
+    /// 0, but for a request whose capability grants do not give the address
+    /// that a connection kept for this route goes to: it asks for the one
+    /// with the next number, whose connections such requests open.
+    pub(crate) apart: u32,
 }
 
 impl Route {
+    pub(crate) fn new(origin: Origin, proxy: Option<Server>) -> Route {
+        Route {
+            origin,
+            proxy,
+            #[cfg(feature = "unstable-grants")]
+            knows_peer: giong::companion::has_secrets(),
+            apart: 0,
+        }
+    }
+
+    /// Whether the work that asks was taken from one scope to another since the
+    /// route was made: its connection would not know its peer among those that
+    /// do. It is opened by the same poll, or by a task that has its grants.
+    pub(crate) fn is_moved(&self) -> bool {
+        #[cfg(feature = "unstable-grants")]
+        return self.knows_peer != giong::companion::has_secrets();
+        #[cfg(not(feature = "unstable-grants"))]
+        false
+    }
+
+    /// Says so, and is the route for that work from now on.
+    pub(crate) fn has_moved(&mut self) -> bool {
+        let moved = self.is_moved();
+        #[cfg(feature = "unstable-grants")]
+        {
+            self.knows_peer ^= moved;
+        }
+        moved
+    }
+
+    /// Whether connections on `other` go where those on this route do.
+    pub(crate) fn goes_as(&self, other: &Route) -> bool {
+        self.origin == other.origin && self.proxy == other.proxy
+    }
+
     /// Whether requests on this route are sent to the proxy with the whole
     /// URL as their target (`http` through a proxy). `https` goes through a
     /// tunnel and is sent as it would be to the server.
@@ -179,7 +230,7 @@ impl Proxy {
             Some(server) if !self.bypass(&origin.host, origin.port) => Some(server.clone()),
             _ => None,
         };
-        Route { origin, proxy }
+        Route::new(origin, proxy)
     }
 
     /// Adds `other`'s settings: its proxies replace these for the schemes it

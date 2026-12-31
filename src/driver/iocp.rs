@@ -470,7 +470,7 @@ struct Multi {
 impl Multi {
     /// Has `waker` woken when the operation in flight completes.
     fn wait(&mut self, waker: &Waker) {
-        if !self.wakers.iter().any(|w| w.will_wake(waker)) {
+        if !self.wakers.iter().any(|w| w.wakes_same(waker)) {
             self.wakers.push(KeptWaker::new(waker));
         }
     }
@@ -1226,7 +1226,7 @@ impl Iocp {
                 Poll::Ready((res, 0))
             }
             State::Waiting(current) => {
-                if !current.will_wake(waker) {
+                if !current.wakes_same(waker) {
                     *current = KeptWaker::new(waker);
                 }
                 Poll::Pending

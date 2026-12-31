@@ -112,6 +112,7 @@ impl Wakers {
     /// Moves the woken slots into `into`, marking them as not queued, so a
     /// wake while they are polled queues them again. If none was woken,
     /// `conn` is woken by the next wake instead.
+    #[allow(clippy::disallowed_methods)] // the server's own tasks
     pub(crate) fn take(&self, conn: &Waker, into: &mut Vec<usize>) -> bool {
         let mut queue = self.ready.lock();
         if queue.slots.is_empty() {

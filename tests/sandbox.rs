@@ -51,6 +51,8 @@ fn child() {
         "parent" => case_parent(),
         "parent_of_another_kind" => case_parent_of_another_kind(),
         "narrower" => case_narrower(),
+        #[cfg(feature = "unstable-grants")]
+        "after_a_grant" => case_after_a_grant(),
         "require" => case_require(),
         "audit" => case_audit(),
         "conflict" => case_conflict(),
@@ -458,6 +460,32 @@ fn case_narrower() {
     }
 }
 
+/// Work under a grant had runtimes with sandboxes of its own on a thread.
+/// They are not the process's, which comes to the same thread later.
+#[cfg(feature = "unstable-grants")]
+fn case_after_a_grant() {
+    let own = |files| {
+        let sandbox = Sandbox::best_effort().files(files);
+        let own = giong::Builder::new().sandbox(sandbox);
+        own.block_on(async { giong::sandbox::report().unwrap() })
+            .unwrap()
+    };
+    let grant = giong::grant::Grant::builder("library").build().unwrap();
+    let mut reports = Vec::new();
+    drop(grant.scope(|| {
+        reports.push(own(FileAccess::ReadWrite));
+        reports.push(own(FileAccess::ReadWrite));
+        std::future::ready(())
+    }));
+    for report in &reports {
+        has_task_layer(report);
+    }
+    // Each has a ring of its own made on this thread, and on a new one that
+    // nobody told about it.
+    case_read_only();
+    std::thread::spawn(case_read_only).join().unwrap();
+}
+
 /// A multi-worker runtime: every worker gets the sandbox, and so do the
 /// calling thread and a blocking thread.
 fn case_run() {
@@ -551,6 +579,12 @@ fn a_process_that_something_else_restricted_keeps_to_its_sandbox() {
 #[test]
 fn a_second_sandbox_that_allows_less_narrows_its_workers_rings() {
     run_case("narrower", &[]);
+}
+
+#[test]
+#[cfg(feature = "unstable-grants")]
+fn the_sandbox_of_work_under_a_grant_does_not_stand_for_the_process() {
+    run_case("after_a_grant", &[]);
 }
 
 #[test]

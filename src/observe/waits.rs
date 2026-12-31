@@ -54,6 +54,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use super::Location;
+use crate::companion::kept_waker;
 use crate::error::Code;
 use crate::runtime::{self, RuntimeShared};
 
@@ -450,7 +451,8 @@ pub(crate) unsafe fn queued(
     waker: &Waker,
 ) {
     let label = LABEL.with(Cell::take).filter(|_| labelled);
-    let waker = label.and_then(|l| l.owner).map(|_| waker.clone());
+    // Woken and dropped on the guard's thread, where no grant is in force.
+    let waker = label.and_then(|l| l.owner).map(|_| kept_waker(waker));
     enter(
         (node as usize, 0),
         sem as usize,

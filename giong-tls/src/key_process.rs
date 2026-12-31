@@ -34,7 +34,9 @@
 //!
 //! The parent sends the key file's path and one socket per channel (as many
 //! channels as the machine has threads, so workers rarely wait for each
-//! other) over the control socket. The child then:
+//! other) over the control socket. (A key loaded by work under a capability
+//! grant, giong's `unstable-grants`: the parent opens the file, unread, and
+//! sends its descriptor too.) The child then:
 //!
 //! 1. closes every descriptor it inherited but standard input, output and
 //!    error, makes itself non-dumpable (`PR_SET_DUMPABLE` 0: another process
@@ -58,6 +60,7 @@
 //! the key, or the server exiting for any reason) makes every receive in the
 //! child return end-of-file, and the child exits.
 
+use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -69,14 +72,16 @@ use rustls::sign::SigningKey;
 pub(crate) const MARK: &str = "key process: ";
 
 /// Starts a key process for the private key in `key_file` and returns the
-/// key rustls signs with.
-pub(crate) fn spawn(key_file: &Path) -> io::Result<Arc<dyn SigningKey>> {
+/// key rustls signs with. `open`: the file, where the key process is to read
+/// that one, and not the one the path leads to when it looks.
+pub(crate) fn spawn(key_file: &Path, open: Option<File>) -> io::Result<Arc<dyn SigningKey>> {
     #[cfg(target_os = "linux")]
     {
-        linux::spawn(key_file)
+        linux::spawn(key_file, open)
     }
     #[cfg(not(target_os = "linux"))]
     {
+        drop(open);
         Err(start_failed(
             format!(
                 "a key process for {} cannot run on this system: it needs Linux (socketpair \
@@ -115,7 +120,8 @@ pub(crate) use linux::callers_own;
 mod linux {
     use std::ffi::OsStr;
     use std::fmt;
-    use std::io::{self, Write};
+    use std::fs::File;
+    use std::io::{self, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::process::CommandExt;
@@ -138,6 +144,8 @@ mod linux {
     const NAME: &str = "giong-tls-key-process";
     /// First bytes of the setup message.
     const MAGIC: &[u8; 8] = b"GIONGKP1";
+    /// The same, of one whose last descriptor is the key file.
+    const MAGIC_OPEN: &[u8; 8] = b"GIONGKF1";
     /// The longest message rustls asks to sign. A TLS 1.3 signature covers
     /// 64 spaces, a context string and a hash (under 200 bytes); TLS 1.2
     /// covers two randoms and the key exchange parameters.
@@ -176,7 +184,7 @@ mod linux {
 
     // ------------------------------------------------------------ parent
 
-    pub(super) fn spawn(key_file: &Path) -> io::Result<Arc<dyn SigningKey>> {
+    pub(super) fn spawn(key_file: &Path, open: Option<File>) -> io::Result<Arc<dyn SigningKey>> {
         // The child only serves if the entry point is linked in: naming it
         // here keeps the linker from leaving its object file out.
         std::hint::black_box(&ENTRY);
@@ -219,16 +227,17 @@ mod linux {
         let mut child = Reaped(Some(child));
 
         let mut setup = Vec::with_capacity(MAGIC.len() + key_file.as_os_str().len());
-        setup.extend_from_slice(MAGIC);
+        setup.extend_from_slice(if open.is_some() { MAGIC_OPEN } else { MAGIC });
         setup.extend_from_slice(key_file.as_os_str().as_bytes());
-        let fds: Vec<RawFd> = theirs.iter().map(AsRawFd::as_raw_fd).collect();
+        let mut fds: Vec<RawFd> = theirs.iter().map(AsRawFd::as_raw_fd).collect();
+        fds.extend(open.as_ref().map(AsRawFd::as_raw_fd));
         send_with_fds(control.as_raw_fd(), &setup, &fds).map_err(|e| {
             start_failed(
                 format!("cannot hand the key file's path to the key process: {e}"),
                 "the key process exited at once; its error is on the server's standard error.",
             )
         })?;
-        drop(theirs);
+        drop((theirs, open));
 
         let deadline = Instant::now() + START_TIMEOUT;
         let mut reply = Vec::with_capacity(MAX_SETUP_REPLY);
@@ -671,15 +680,22 @@ mod linux {
             libc::setrlimit(libc::RLIMIT_CORE, &none);
         }
         let mut setup = Vec::with_capacity(MAGIC.len() + 4096 + 1);
-        let channels = recv_with_fds(0, &mut setup, MAX_CHANNELS)?;
-        let Some(path) = setup.strip_prefix(MAGIC.as_slice()) else {
-            return Err(io::Error::new(
+        // The channels, and the key file if it was opened for this process.
+        let mut channels = recv_with_fds(0, &mut setup, MAX_CHANNELS + 1)?;
+        let not_ours = || {
+            io::Error::new(
                 io::ErrorKind::InvalidData,
                 "the setup message is not from this version of giong-tls",
-            ));
+            )
         };
-        let path = Path::new(OsStr::from_bytes(path));
-        let signers = match load(path) {
+        let file = if let Some(path) = setup.strip_prefix(MAGIC.as_slice()) {
+            File::open(Path::new(OsStr::from_bytes(path)))
+        } else if setup.starts_with(MAGIC_OPEN) {
+            Ok(channels.pop().ok_or_else(not_ours)?.into())
+        } else {
+            return Err(not_ours());
+        };
+        let signers = match load(file) {
             Ok(signers) => Arc::new(signers),
             Err(text) => {
                 let mut reply = vec![1];
@@ -735,9 +751,10 @@ mod linux {
     }
 
     /// Reads and parses the key, and asks it for every scheme.
-    fn load(path: &Path) -> Result<Signers, String> {
-        let mut pem =
-            std::fs::read(path).map_err(|e| format!("cannot read the private key file: {e}"))?;
+    fn load(file: io::Result<File>) -> Result<Signers, String> {
+        let mut pem = Vec::new();
+        file.and_then(|mut file| file.read_to_end(&mut pem))
+            .map_err(|e| format!("cannot read the private key file: {e}"))?;
         let parsed = PrivateKeyDer::from_pem_slice(&pem);
         wipe(&mut pem);
         let der = parsed.map_err(|e| format!("cannot read the private key: {e}"))?;

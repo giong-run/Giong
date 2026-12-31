@@ -4,6 +4,7 @@
 //! that speak raw HTTP; a handler that blocks its thread holds a worker up.
 #![cfg(target_os = "linux")]
 
+use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::thread::JoinHandle;
@@ -58,7 +59,8 @@ const LARGE: usize = 6 << 20;
 /// `/who`: the worker that answers. `/task`: the same, and where the task
 /// that answers was spawned. `/block/<ms>`: the worker, after blocking its
 /// thread for that long. `/large`: the worker, then `LARGE` bytes. `/stream`
-/// reads its body as it arrives. Anything else with a body: the worker and
+/// reads its body as it arrives. `/grant`: the worker, and the capability
+/// grant the handler runs under. Anything else with a body: the worker and
 /// the body.
 #[derive(Clone)]
 struct App;
@@ -80,6 +82,14 @@ impl Handler for App {
             let mut body = format!("{worker} ").into_bytes();
             body.resize(body.len() + LARGE, b'x');
             return Response::text(body);
+        }
+        #[cfg(feature = "unstable-grants")]
+        if req.path() == "/grant" {
+            // The innermost, where there is one: `live` has all others too.
+            let grant = giong::companion::active().then(giong::grant::live);
+            let grant = grant.and_then(|mut around| around.pop());
+            let label = grant.as_ref().map_or("none", |g| g.label());
+            return Response::text(format!("{worker} {label}"));
         }
         if let Some(ms) = req.path().strip_prefix("/block/") {
             std::thread::sleep(Duration::from_millis(ms.parse().unwrap()));
@@ -111,6 +121,17 @@ struct TestServer {
 impl TestServer {
     /// A server with `workers` workers, each serving the same port.
     fn start(kind: DriverKind, workers: usize, server: Server) -> Self {
+        Self::start_by(kind, workers, server, |server, listener| async move {
+            server.serve(listener, App).await;
+        })
+    }
+
+    /// The same, where `serve` serves on each worker.
+    fn start_by<S, F>(kind: DriverKind, workers: usize, server: Server, serve: S) -> Self
+    where
+        S: Fn(Server, TcpListener) -> F + Clone + Send + Sync + 'static,
+        F: Future<Output = ()> + 'static,
+    {
         // A port that every worker binds. A socket that does not listen
         // holds it until they have: a port that was only free a moment ago
         // may be another process's by then, or another test's (#959). The
@@ -133,11 +154,11 @@ impl TestServer {
         let serving = server.clone();
         let thread = std::thread::spawn(move || {
             rt.run(move |_| {
-                let (tx, server) = (tx.clone(), serving.clone());
+                let (tx, server, serve) = (tx.clone(), serving.clone(), serve.clone());
                 async move {
                     let listener = TcpListener::bind(addr).unwrap();
                     tx.send(()).unwrap();
-                    server.serve(listener, App).await;
+                    serve(server, listener).await;
                 }
             })
             .unwrap();
@@ -1422,5 +1443,37 @@ fn a_client_that_leaves_a_parked_connection_meanwhile_is_let_go() {
         server.own_again(&mut spare, home);
         drop(spare);
         server.settles_at(load);
+    }
+}
+
+/// The other worker answers with its own copy of the handler, and so under
+/// the capability grants its own `serve` runs under: not those of the worker
+/// held up, and not none.
+#[cfg(feature = "unstable-grants")]
+#[test]
+fn a_rescued_request_runs_under_the_grant_of_the_worker_that_answers() {
+    use giong::grant::Grant;
+
+    let of = |worker: usize| format!("the grant of worker {worker}");
+    for kind in drivers() {
+        let server = TestServer::start_by(kind, 2, rescuing(), move |server, listener| {
+            let grant = Grant::builder(of(giong::worker_id())).build().unwrap();
+            grant.scope(|| async move { server.serve(listener, App).await })
+        });
+        let answer = |conn: &mut Client| {
+            conn.get("/grant");
+            let reply = conn.reply();
+            let worker = reply.worker();
+            let expected = format!("{worker} {}", of(worker));
+            assert_eq!(String::from_utf8(reply.body).unwrap(), expected, "{kind:?}");
+            worker
+        };
+        let (mut conn, home) = server.owned();
+        answer(&mut conn);
+        let held = server.hold_up(home);
+        assert_ne!(answer(&mut conn), home, "{kind:?}: nobody rescued it");
+        held.end();
+        server.own_again(&mut conn, home);
+        answer(&mut conn);
     }
 }

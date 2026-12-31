@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use giong::companion::KeptRefusal;
 use giong::error::{Code as ErrorCode, Error};
 
 use crate::metadata::Metadata;
@@ -148,13 +149,15 @@ impl fmt::Display for Code {
 /// connection that broke, a message past the size limit) also carries a
 /// `GIONG-E41xx` code, [`Status::error_code`], and its message says what
 /// went wrong and how to fix it.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Status {
     code: Code,
     message: String,
     details: Vec<u8>,
     metadata: Metadata,
     error: Option<ErrorCode>,
+    /// The refusal of a capability grant that this comes from.
+    refusal: KeptRefusal,
 }
 
 impl Status {
@@ -171,6 +174,7 @@ impl Status {
             details: Vec::new(),
             metadata: Metadata::new(),
             error: None,
+            refusal: KeptRefusal::NONE,
         }
     }
 
@@ -185,6 +189,13 @@ impl Status {
         let mut status = Self::new(code, Error::new(error, what.into(), fix).to_string());
         status.error = Some(error);
         status
+    }
+
+    /// The same status, which came of `refusal`: `giong::grant::is_refusal`
+    /// finds it there.
+    pub(crate) fn refused_by(mut self, refusal: giong_http::client::Error) -> Self {
+        self.refusal = KeptRefusal::of(refusal);
+        self
     }
 
     /// Adds the details: an encoded `google.rpc.Status` message, sent in
@@ -222,7 +233,8 @@ impl Status {
     }
 
     /// The `GIONG-E41xx` code, for a status giong-grpc raised on this side
-    /// of the call; `None` for one a handler built or the other side sent.
+    /// of the call, or `GIONG-E0053` where a capability grant refused the
+    /// call; `None` for one a handler built or the other side sent.
     pub fn error_code(&self) -> Option<ErrorCode> {
         self.error
     }
@@ -256,7 +268,25 @@ impl fmt::Display for Status {
     }
 }
 
-impl std::error::Error for Status {}
+/// Whether they say the same: code, message, details, metadata and
+/// [`error_code`](Status::error_code).
+impl PartialEq for Status {
+    fn eq(&self, other: &Self) -> bool {
+        self.code == other.code
+            && self.message == other.message
+            && self.details == other.details
+            && self.metadata == other.metadata
+            && self.error == other.error
+    }
+}
+
+impl Eq for Status {}
+
+impl std::error::Error for Status {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.refusal.source()
+    }
+}
 
 impl From<Status> for std::io::Error {
     fn from(status: Status) -> Self {
@@ -292,6 +322,23 @@ mod tests {
         assert_eq!(Code::from_number(u32::MAX), Code::Unknown);
         assert_eq!(Code::from_http(503), Code::Unavailable);
         assert_eq!(Code::from_http(418), Code::Unknown);
+    }
+
+    /// Part of the API, whatever a status holds.
+    #[test]
+    fn a_status_goes_anywhere() {
+        use std::panic::{RefUnwindSafe, UnwindSafe};
+        fn is<T: Send + Sync + Unpin + UnwindSafe + RefUnwindSafe>() {}
+        is::<Status>();
+    }
+
+    /// Without giong's `unstable-grants` nothing is refused, and a status is
+    /// no larger for it.
+    #[test]
+    fn a_status_has_room_for_a_refusal_only_where_there_are_grants() {
+        type Rest = (Code, String, Vec<u8>, Metadata, Option<ErrorCode>);
+        let refusal = size_of::<KeptRefusal>();
+        assert_eq!(size_of::<Status>(), size_of::<Rest>() + refusal);
     }
 
     #[test]

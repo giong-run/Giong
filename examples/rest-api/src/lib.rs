@@ -80,8 +80,12 @@ mod markdown {
     mod api {}
     #[doc = include_str!("../../../docs/DEPLOYMENT.md")]
     mod deployment {}
+    #[doc = include_str!("../../../docs/design/capability-grants.md")]
+    mod design_grants {}
     #[doc = include_str!("../../../docs/errors/README.md")]
     mod errors {}
+    #[doc = include_str!("../../../docs/guides/grants.md")]
+    mod grants {}
     #[doc = include_str!("../../../giong-compat/README.md")]
     mod giong_compat {}
     #[doc = include_str!("../../../giong-http/README.md")]

@@ -179,12 +179,14 @@ pub(crate) fn list() -> Value {
         "grants",
         "Capability grants",
         "Ask this when an effect failed with GIONG-E0053 or GIONG-E0054. The capability \
-             grants alive in the process (giong::grant), each with its label, its rules, and \
-             how many effects it allowed, refused and let through in audit mode, then the \
-             latest decisions the grants journaled, refusals first, newest first: what was \
-             asked (connect, resolve, open, run, reveal secret), its target and the grant that \
-             decided. A refusal names what the work tried that no rule covers. Reads only: \
-             grants are never made or widened here.",
+             grants alive in the process (giong::grant), each with its label, its rules, the \
+             secrets it lets work use (their names, never their values), and how many effects \
+             it allowed, refused and let through in audit mode, then the latest decisions the \
+             grants journaled, refusals first, newest first: what was asked (connect, resolve, \
+             open, run, reveal secret), its target, the grant that decided and the rule that would \
+             have allowed it (null where there is none). A refusal names what the work tried that \
+             no rule covers: the work may have been led to try it, so a rule is for whoever wrote \
+             the grant to add. Reads only: grants are never made or widened here.",
         json!({
             "limit": { "type": "integer", "minimum": 1, "maximum": 1024, "default": 50,
                        "description": "How many decisions to list." },
@@ -873,7 +875,9 @@ fn grants(args: &Map) -> Result<Value, String> {
             json!({
                 "label": g.label(),
                 "audit": g.is_audit(),
-                "rules": g.rules(),
+                // The lines of the text form, and what that never has.
+                "rules": g.rules().lines().collect::<Vec<_>>(),
+                "secrets": g.secrets(),
                 "allowed": stats.allowed,
                 "refused": stats.refused,
                 "audited": stats.audited,
@@ -905,6 +909,7 @@ fn grants(args: &Map) -> Result<Value, String> {
                     Verdict::Audited => "audited",
                     _ => "allowed",
                 },
+                "rule": d.rule,
             })
         })
         .collect();
@@ -914,7 +919,7 @@ fn grants(args: &Map) -> Result<Value, String> {
             "note",
             json!(
                 "no capability grant is alive: the service runs no work under \
-                 Scope::grant, or its grants have finished"
+                 Grant::scope, or its grants have finished"
             ),
         );
     }
@@ -979,10 +984,25 @@ impl Drop for ProfileGuard<'_> {
     }
 }
 
+/// Refuses to switch `what` on where work under a capability grant started
+/// this server: it would change nothing, and what others have switched on
+/// gives that work nothing.
+pub(crate) fn may_switch_on(what: &str) -> Result<(), String> {
+    match observe::by_granted_work() {
+        true => Err(format!(
+            "{what} cannot be switched on: work under a capability grant started this server, \
+             and what is gathered about the whole service is not for that work to see. Start \
+             giong-mcp outside every grant"
+        )),
+        false => Ok(()),
+    }
+}
+
 async fn profile(state: &State, args: &Map) -> Result<Value, String> {
     check_args(args, &["duration_ms", "limit"])?;
     let duration_ms = int_arg(args, "duration_ms", Some(1000), 100, 10_000)?.unwrap_or(1000);
     let limit = int_arg(args, "limit", Some(20), 1, 500)?.unwrap_or(20) as usize;
+    may_switch_on("profiling")?;
     if state.profiling.get() {
         return Err("a profile is already being taken; ask again when it is done".into());
     }

@@ -134,6 +134,7 @@ pub mod mpsc {
             /// and a receiver polled because of that wake-up reads it
             /// after the clear (the wake-up orders the two), so the load
             /// needs no ordering of its own.
+            #[allow(clippy::disallowed_methods)] // one bound to a grant takes the lock
             pub(crate) fn still(&self, stored: &Copied, waker: &Waker) -> bool {
                 self.0.load(Ordering::Acquire) != 0
                     && stored.0.as_ref().is_some_and(|w| w.will_wake(waker))

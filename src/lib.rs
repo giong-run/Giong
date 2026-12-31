@@ -108,13 +108,16 @@ mod taskbox;
 #[clippy::msrv = "1.100"]
 pub mod arena;
 pub mod budget;
+#[doc(hidden)]
+pub mod companion;
 pub mod error;
 #[cfg(unix)]
 pub mod fs;
 #[cfg(windows)]
 #[path = "fs/windows.rs"]
 pub mod fs;
-#[cfg(feature = "unstable-grants")]
+// What of it is in every build is no promise until grants are stable.
+#[cfg_attr(not(feature = "unstable-grants"), doc(hidden))]
 pub mod grant;
 #[cfg(target_os = "linux")]
 pub mod ipc;
@@ -163,6 +166,8 @@ pub mod inject_enobufs;
 #[cfg(fuzzing)]
 #[doc(hidden)]
 pub mod fuzzing {
+    #[cfg(feature = "unstable-grants")]
+    pub use crate::grant::text::fuzzing::grant_rules;
     pub use crate::net::dns::fuzzing::{dns_response, resolv_conf};
 
     /// The control messages of a UDP receive (GRO segment size, ECN, the

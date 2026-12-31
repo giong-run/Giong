@@ -979,6 +979,19 @@ async fn rewrite_after(j: &FileJournal, id: u64) {
     assert!(key(j) != old, "not written anew");
 }
 
+/// A journal that was opened outside a runtime starts its writer with an
+/// append, whoever makes that one: the file is written under the grants it was
+/// opened under, and not under theirs. The last append of these has the log
+/// written anew.
+#[cfg(unix)]
+#[test]
+fn a_caller_under_a_narrow_grant_fails_no_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let j = FileJournal::open_with(&dir.path().join("j"), SMALL).unwrap();
+    let nothing = giong::grant::Grant::builder("nothing").build().unwrap();
+    giong::block_on(nothing.scope(|| rewrite_after(&j, 1)));
+}
+
 /// The journal is the file its path led to when it was opened, whatever the
 /// path leads to later.
 #[test]
@@ -1036,6 +1049,68 @@ fn a_link_is_a_name_of_the_same_journal() {
     assert!(FileJournal::open_with(&dir.path().join("no/j"), SMALL).is_err());
 }
 
+/// Under a capability grant a journal is opened where the grant allows
+/// writing, and its files stay in that directory, whatever is where it was. So
+/// do those of a journal in a directory further down, which the grant could
+/// put another in the place of.
+#[cfg(unix)]
+#[test]
+fn under_a_grant_the_files_are_where_it_allows_writing() {
+    use giong::grant::{Access, Grant};
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let at = |name: &str| root.join(name);
+    std::fs::create_dir_all(at("own/down/here")).unwrap();
+    std::fs::create_dir(at("others")).unwrap();
+    symlink(at("others/j"), at("own/link")).unwrap();
+    let files = |name| {
+        let entries = std::fs::read_dir(at(name)).unwrap();
+        let mut names: Vec<_> = entries.map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    let grant = |access| {
+        let grant = Grant::builder("tenant").files(at("own"), access);
+        grant.build().unwrap()
+    };
+    let refused = |name: &str| {
+        let e = FileJournal::open(at(name)).unwrap_err();
+        assert_eq!(e.code(), Code::GrantDenied, "{e}");
+        assert!(giong::grant::is_refusal(&e), "{e}");
+    };
+    giong::block_on(grant(Access::ReadOnly).scope(|| async { refused("own/j") }));
+    assert_eq!(files("own"), ["down", "link"]);
+    let work = async {
+        let j = FileJournal::open_with(&at("own/down/here/j"), SMALL).unwrap();
+        j.start(start(1, b"a")).await.unwrap();
+        rewrite_after(&j, 2).await;
+        drop(j);
+        assert_eq!(files("own/down/here"), ["j", "j.lock"]);
+        refused("others/j");
+        refused("own/link");
+        let j = FileJournal::open_with(&at("own/j"), SMALL).unwrap();
+        let s = start(1, b"a");
+        j.start(s.clone()).await.unwrap();
+        std::fs::rename(at("own"), at("moved")).unwrap();
+        symlink("others", at("own")).unwrap();
+        // It opens the file again.
+        fail_next(&j, Call::Write);
+        j.append(&s, step(1, b"b")).await.unwrap_err();
+        j.append(&s, step(1, b"c")).await.unwrap();
+        rewrite_after(&j, 2).await;
+    };
+    giong::block_on(grant(Access::ReadWrite).scope(|| work));
+    assert_eq!(files("others"), [""; 0]);
+    assert_eq!(files("moved"), ["down", "j", "j.lock", "link"]);
+    giong::block_on(async {
+        let j = FileJournal::open_with(&at("moved/j"), SMALL).unwrap();
+        let all = unfinished(&j).await.unwrap();
+        assert_eq!(all, [one(1, b"a", &[step(1, b"c")])]);
+    });
+}
+
 /// Who may not read the journal may not read the one that takes its place.
 #[cfg(unix)]
 #[test]
@@ -1057,12 +1132,16 @@ fn a_rewrite_keeps_the_mode() {
             assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
             assert!(!owner || after.uid() == id);
         }
-        // Nor for the moment before it is like the other: with that one
-        // gone, it stays as it was made.
+        // Nor for the moment before it is like the other.
+        let new = dir.path().join("j.new");
+        let at = giong::companion::EntryAt::new(&new, "make").unwrap();
+        let made = log::of_nobody_else(&at).unwrap().metadata().unwrap();
+        assert_eq!(made.mode() & 0o077, 0);
+        // With the other one gone, there is nothing to be like.
+        std::fs::remove_file(&new).unwrap();
         std::fs::remove_file(&path).unwrap();
         j.gc.backend().rewrite().await.unwrap_err();
-        let new = std::fs::metadata(dir.path().join("j.new")).unwrap();
-        assert_eq!(new.mode() & 0o077, 0);
+        assert!(!new.exists());
     });
 }
 
@@ -1387,15 +1466,16 @@ fn a_sync_is_the_kernels() {
         };
         disk.sync_data(&file).await.unwrap_err();
         disk.sync_all(&file).await.unwrap_err();
-        disk.sync_now(&null(), file.key, &path).unwrap_err();
+        let at = |path: &Path| giong::companion::EntryAt::new(path, "sync").unwrap();
+        disk.sync_now(&null(), file.key, &at(&path)).unwrap_err();
         let nowhere = Path::new("/proc/j");
         disk.sync_dir(nowhere).await.unwrap_err();
         let real = options.open(&path).unwrap();
-        disk.sync_now(&real, file.key, nowhere).unwrap_err();
-        disk.sync_now(&real, file.key, &path).unwrap();
+        disk.sync_now(&real, file.key, &at(nowhere)).unwrap_err();
+        disk.sync_now(&real, file.key, &at(&path)).unwrap();
         // A name alone is one in the current directory.
         disk.sync_dir(Path::new("j")).await.unwrap();
-        disk.sync_now(&real, file.key, Path::new("j")).unwrap();
+        disk.sync_now(&real, file.key, &at(Path::new("j"))).unwrap();
     });
 }
 

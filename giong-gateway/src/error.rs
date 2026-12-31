@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use giong::companion::KeptRefusal;
+
 /// What went wrong, in the gateway's configuration or with a request.
 ///
 /// Every kind has a code (`GIONG-E4400` and up) and a page under
@@ -377,13 +379,37 @@ impl ErrorKind {
 }
 
 /// An error of the gateway: its kind and what exactly.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Error {
     kind: ErrorKind,
     detail: String,
     /// Seconds a client should wait before it tries again.
     retry_after: Option<u32>,
+    /// The refusal of a capability grant that it comes from, if it does: for
+    /// [`giong::grant::is_refusal`]. It names rules of the grant, so it is in
+    /// the text for the program, and in none for a client.
+    refusal: KeptRefusal,
 }
+
+// By hand, and of all but the refusal: that there is one is in the detail.
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Error")
+            .field("kind", &self.kind)
+            .field("detail", &self.detail)
+            .field("retry_after", &self.retry_after)
+            .finish()
+    }
+}
+
+impl PartialEq for Error {
+    fn eq(&self, other: &Error) -> bool {
+        (self.kind, &self.detail, self.retry_after)
+            == (other.kind, &other.detail, other.retry_after)
+    }
+}
+
+impl Eq for Error {}
 
 impl Error {
     #[cold]
@@ -392,7 +418,56 @@ impl Error {
             kind,
             detail: detail.into(),
             retry_after: None,
+            refusal: KeptRefusal::NONE,
         }
+    }
+
+    /// An error of `what`, because of `e`.
+    #[cold]
+    pub(crate) fn because(
+        kind: ErrorKind,
+        what: impl fmt::Display,
+        e: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+    ) -> Error {
+        let e = e.into();
+        let detail = match giong::companion::refusal_code(&*e) {
+            Some(code) => format!("{what}: refused by a capability grant ({code})"),
+            None => format!("{what}: {e}"),
+        };
+        let mut error = Error::new(kind, detail);
+        error.refusal = KeptRefusal::of(e);
+        error
+    }
+
+    /// Its text for a client of the gateway: without the refusal that it comes
+    /// from, which says what else the grant allows.
+    pub(crate) fn for_client(&self) -> impl fmt::Display + '_ {
+        struct ForClient<'a>(&'a Error);
+        impl fmt::Display for ForClient<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.write(f, None)
+            }
+        }
+        ForClient(self)
+    }
+
+    fn write(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        refusal: Option<&dyn std::error::Error>,
+    ) -> fmt::Result {
+        let n = self.kind.number();
+        let (summary, detail) = (self.kind.summary(), &self.detail);
+        write!(f, "GIONG-E{n:04}: {summary}: {detail}")?;
+        if let Some(refusal) = refusal {
+            write!(f, ": {refusal}")?;
+        }
+        write!(
+            f,
+            ". Fix: {}. See \
+             https://github.com/giong-run/Giong/blob/main/docs/errors/E{n:04}.md",
+            self.kind.fix()
+        )
     }
 
     /// The same error, telling the client to wait `secs` (rounded up to a
@@ -426,19 +501,18 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let n = self.kind.number();
-        write!(
-            f,
-            "GIONG-E{n:04}: {}: {}. Fix: {}. See \
-             https://github.com/giong-run/Giong/blob/main/docs/errors/E{n:04}.md",
-            self.kind.summary(),
-            self.detail,
-            self.kind.fix()
-        )
+        let refusal = self.refusal.source();
+        self.write(f, refusal.map(|e| e as &dyn std::error::Error))
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    /// The refusal of a capability grant that it comes from; no other cause
+    /// is kept.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.refusal.source()
+    }
+}
 
 impl From<Error> for std::io::Error {
     fn from(err: Error) -> std::io::Error {

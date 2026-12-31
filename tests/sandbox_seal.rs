@@ -61,6 +61,8 @@ fn child() {
         "no_network" => case_no_network(),
         "metrics" => case_metrics(),
         "before_seal" => case_before_seal(),
+        #[cfg(feature = "unstable-grants")]
+        "before_seal_granted" => case_before_seal_granted(),
         "no_layers" => case_no_layers(),
         "read_only_no_network" => case_read_only_no_network(),
         "read_write" => case_read_write(),
@@ -75,11 +77,39 @@ fn child() {
         #[cfg(feature = "unstable-grants")]
         "unsealed" => case_unsealed(),
         #[cfg(feature = "unstable-grants")]
+        "root" => case_root(),
+        #[cfg(feature = "unstable-grants")]
+        "rename" => case_rename(),
+        #[cfg(feature = "unstable-grants")]
+        "stricter" => case_stricter(),
+        #[cfg(feature = "unstable-grants")]
+        "sealed_by_none" => case_sealed_by(FileAccess::None, false, FileAccess::None),
+        #[cfg(feature = "unstable-grants")]
+        "sealed_by_none_with_it" => case_sealed_by(FileAccess::None, true, FileAccess::None),
+        #[cfg(feature = "unstable-grants")]
+        "sealed_by_all" => case_sealed_by(FileAccess::ReadWrite, false, FileAccess::ReadOnly),
+        #[cfg(feature = "unstable-grants")]
+        "sealed_by_all_with_it" => {
+            case_sealed_by(FileAccess::ReadWrite, true, FileAccess::ReadOnly)
+        }
+        #[cfg(feature = "unstable-grants")]
+        "sealed_in_audit" => case_sealed_in_audit(),
+        #[cfg(feature = "unstable-grants")]
+        "sealed_before" => case_sealed_before(),
+        #[cfg(feature = "unstable-grants")]
+        "unix_bind" => case_unix_bind(),
+        #[cfg(feature = "unstable-grants")]
         "connect_filter" => case_connect_filter(),
         #[cfg(feature = "unstable-grants")]
         "later_manifest" => case_later_manifest(false),
         #[cfg(feature = "unstable-grants")]
         "later_manifest_that_writes" => case_later_manifest(true),
+        #[cfg(feature = "unstable-grants")]
+        "granted_manifest" => case_granted("manifest"),
+        #[cfg(feature = "unstable-grants")]
+        "granted_seal" => case_granted("seal"),
+        #[cfg(feature = "unstable-grants")]
+        "granted_threads" => case_granted("threads"),
         other => panic!("unknown case {other}"),
     }
 }
@@ -324,6 +354,8 @@ fn case_none() {
     // Empty where no cgroup file system is mounted.
     let cgroup = std::fs::read("/proc/self/cgroup").unwrap();
     let file = open_file("none");
+    #[cfg(feature = "unstable-grants")]
+    let kept = memory_files();
     giong::Builder::new()
         .sandbox(Sandbox::best_effort())
         .block_on(async {
@@ -370,6 +402,8 @@ fn case_none() {
             }
             let e = giong::observe::open_file(Path::new("/proc/version")).unwrap_err();
             assert!(refused(&e), "{e}");
+            #[cfg(feature = "unstable-grants")]
+            memory_files_under_a_grant(&kept).await;
             if landlock {
                 // The runtime's own figures stay readable.
                 assert!(std::fs::read_to_string("/proc/self/status").is_ok());
@@ -409,6 +443,42 @@ fn no_pair(family: libc::c_int, ty: libc::c_int) -> Option<i32> {
         }
     }
     None
+}
+
+/// The files of the process's memory cgroups that are there.
+#[cfg(feature = "unstable-grants")]
+fn memory_files() -> Vec<std::path::PathBuf> {
+    let own = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+    let mut files = Vec::new();
+    for line in own.lines() {
+        let (controllers, dir) = line.split_once(':').unwrap().1.split_once(':').unwrap();
+        let root = match controllers {
+            "" => "/sys/fs/cgroup",
+            "memory" => "/sys/fs/cgroup/memory",
+            _ => continue,
+        };
+        let dir = Path::new(root).join(dir.trim_start_matches('/'));
+        files.push(dir.join("memory.stat"));
+    }
+    files.retain(|file| file.exists());
+    files
+}
+
+/// A server that starts under a grant once the process is sealed: which
+/// cgroups are the process's cannot be read any more, and `files` are known
+/// by what the seal kept.
+#[cfg(feature = "unstable-grants")]
+async fn memory_files_under_a_grant(files: &[std::path::PathBuf]) {
+    let grant = giong::grant::Grant::builder("nothing").build().unwrap();
+    let open = || async {
+        giong::observe::open_file(Path::new("/proc/meminfo")).unwrap();
+        for file in files {
+            giong::observe::open_file(file).unwrap();
+        }
+        let e = giong::observe::open_file(Path::new("/proc/version")).unwrap_err();
+        assert!(giong::grant::is_refusal(&e), "{e}");
+    };
+    grant.scope(open).await;
 }
 
 fn case_no_network() {
@@ -520,6 +590,55 @@ fn case_before_seal() {
     // Too late for the seal: called at once, and none of them again.
     giong::sandbox::before_seal(|| note("late", 0));
     assert_eq!(*CALLED.lock().unwrap(), ["first", "slow", "late"]);
+}
+
+/// Work under a capability grant has something done before the seal, which is
+/// outside every grant. It is done under that work's own, it may ask for more
+/// itself, and its panic is no loss of the service's.
+#[cfg(feature = "unstable-grants")]
+fn case_before_seal_granted() {
+    use giong::grant::{is_refusal, Grant};
+    static TRIED: Mutex<Vec<(&str, bool)>> = Mutex::new(Vec::new());
+    fn listen(who: &'static str) {
+        let refused = match giong::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(_) => false,
+            Err(e) => {
+                assert!(is_refusal(&e), "{who}: {e}");
+                true
+            }
+        };
+        TRIED.lock().unwrap().push((who, refused));
+    }
+    let sandbox = Sandbox::best_effort().network(Network::Connect);
+    giong::Builder::new()
+        .sandbox(sandbox)
+        .block_on(async {
+            let library = Grant::builder("library").build().unwrap();
+            let work = async {
+                listen("the work");
+                giong::sandbox::before_seal(|| {
+                    listen("its hook");
+                    drop(giong::spawn(async { listen("a task of its hook") }));
+                    giong::sandbox::before_seal(|| listen("a hook of its hook"));
+                    panic!("the work's own");
+                });
+            };
+            library.scope(|| work).await;
+            giong::sandbox::before_seal(|| listen("a hook of the service"));
+            check_sealed(&giong::sandbox::seal().await.unwrap());
+            giong::yield_now().await;
+        })
+        .unwrap();
+    let mut tried = TRIED.lock().unwrap().clone();
+    tried.sort_unstable();
+    let as_it_was = [
+        ("a hook of its hook", true),
+        ("a hook of the service", false),
+        ("a task of its hook", true),
+        ("its hook", true),
+        ("the work", true),
+    ];
+    assert_eq!(tried, as_it_was);
 }
 
 fn case_read_only_no_network() {
@@ -746,6 +865,13 @@ fn what_is_asked_for_before_the_seal_is_done_before_it() {
 }
 
 #[test]
+#[cfg(feature = "unstable-grants")]
+fn what_granted_work_asks_for_before_the_seal_is_done_under_its_grant() {
+    let stderr = run_case("before_seal_granted", &[]);
+    assert!(stderr.contains("the work's own"), "{stderr}");
+}
+
+#[test]
 fn a_best_effort_that_seals_nothing_leaves_files_open() {
     run_case("no_layers", &[]);
 }
@@ -829,7 +955,8 @@ fn held_port() -> (std::os::fd::OwnedFd, u16) {
 #[cfg(feature = "unstable-grants")]
 fn case_manifest() {
     use giong::grant::{Access, Grant};
-    let base = std::env::temp_dir().join(format!("giong-manifest-{}", std::process::id()));
+    let tmp = std::env::temp_dir().canonicalize().unwrap();
+    let base = tmp.join(format!("giong-manifest-{}", std::process::id()));
     let (ro, rw) = (base.join("ro"), base.join("rw"));
     std::fs::create_dir_all(&ro).unwrap();
     std::fs::create_dir_all(&rw).unwrap();
@@ -948,6 +1075,125 @@ fn sealing_an_effect_manifest_keeps_each_directory_and_port_to_its_rule() {
     run_case("manifest", &[]);
 }
 
+/// A runtime with a manifest, and after it ones with a sandbox that forbids
+/// more: the manifest is for the process, and gives the one that does not have
+/// it nothing, and the one that has it nothing outside its directories.
+#[cfg(feature = "unstable-grants")]
+fn case_stricter() {
+    use giong::grant::{Access, Grant};
+    let tmp = std::env::temp_dir().canonicalize().unwrap();
+    let base = tmp.join(format!("giong-stricter-{}", std::process::id()));
+    let (dir, file) = (base.join("dir"), base.join("file"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a"), "a").unwrap();
+    std::fs::write(&file, "b").unwrap();
+    let manifest = Grant::builder("service").files(&dir, Access::ReadOnly);
+    let manifest = manifest.build().unwrap();
+    let with = |files| Sandbox::best_effort().files(files);
+    let try_both = |runtime: giong::Builder, says| {
+        let (inside, outside) = (dir.join("a"), file.clone());
+        let work = move || async move {
+            assert_eq!(giong::sandbox::report().unwrap().files, says);
+            let read = |path| async { giong::fs::read(path).await.map_err(|e| error::code(&e)) };
+            (read(inside).await.is_ok(), read(outside).await)
+        };
+        // Each on a thread of its own: what a runtime takes from its thread
+        // stays taken.
+        let on = std::thread::spawn(|| runtime.block_on(work()).unwrap());
+        on.join().unwrap()
+    };
+    let service = giong::Builder::new()
+        .sandbox(with(FileAccess::ReadOnly))
+        .effects(manifest.clone());
+    let read = try_both(service, FileAccess::ReadOnly);
+    assert_eq!(read, (true, Ok(b"b".to_vec())));
+    let strict = || giong::Builder::new().sandbox(with(FileAccess::None));
+    let refused = Err(Some(Code::SandboxDenied));
+    let read = try_both(strict(), FileAccess::None);
+    assert_eq!(read, (false, refused.clone()));
+    let read = try_both(strict().effects(manifest), FileAccess::None);
+    assert_eq!(read, (true, refused));
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// The seal keeps the manifest's directories for the process whichever runtime
+/// asks for it, and elsewhere what that one's sandbox has, `left` of the
+/// `ReadOnly` of the first one with the manifest.
+#[cfg(feature = "unstable-grants")]
+fn case_sealed_by(own: FileAccess, has_it: bool, left: FileAccess) {
+    use giong::grant::{Access, Grant};
+    let tmp = std::env::temp_dir().canonicalize().unwrap();
+    let base = tmp.join(format!("giong-sealed-by-{}", std::process::id()));
+    let (dir, other) = (base.join("dir"), base.join("other"));
+    for dir in [&dir, &other] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("a"), "a").unwrap();
+    }
+    let manifest = Grant::builder("service").files(&dir, Access::ReadWrite);
+    let manifest = manifest.build().unwrap();
+    let with = |files| giong::Builder::new().sandbox(Sandbox::best_effort().files(files));
+    let service = with(FileAccess::ReadOnly).effects(manifest.clone());
+    service.block_on(async {}).unwrap();
+    let sealer = with(own);
+    let sealer = if has_it {
+        sealer.effects(manifest)
+    } else {
+        sealer
+    };
+    let sealed = sealer.block_on(giong::sandbox::seal()).unwrap().unwrap();
+    assert_eq!(sealed.files, left);
+    // Without Landlock the directories get no more than all others do.
+    let landlock = state(&sealed, Layer::Landlock) == LayerState::Applied;
+    let reads = |dir: &Path| std::fs::read(dir.join("a")).is_ok();
+    let writes = |dir: &Path| std::fs::write(dir.join("a"), "b").is_ok();
+    let readable = left == FileAccess::ReadOnly;
+    let of_dir = (reads(&dir), writes(&dir));
+    assert_eq!(of_dir, (landlock || readable, landlock));
+    assert_eq!((reads(&other), writes(&other)), (readable, false));
+}
+
+/// A manifest that comes after the seal opens nothing again, and the report
+/// does not say so.
+#[cfg(feature = "unstable-grants")]
+fn case_sealed_before() {
+    use giong::grant::{Access, Grant};
+    let dir = std::env::temp_dir().canonicalize().unwrap();
+    let with = |files| {
+        let sandbox = Sandbox::best_effort().files(files);
+        let runtime = giong::Builder::new().driver(giong::DriverKind::Epoll);
+        runtime.sandbox(sandbox)
+    };
+    let manifest = Grant::builder("service").files(&dir, Access::ReadWrite);
+    let manifest = manifest.build().unwrap();
+    let sealed = with(FileAccess::None).block_on(giong::sandbox::seal());
+    assert_eq!(sealed.unwrap().unwrap().files, FileAccess::None);
+    for own in [FileAccess::ReadWrite, FileAccess::None] {
+        let later = with(own).effects(manifest.clone());
+        let report = later.block_on(async { giong::sandbox::report() });
+        assert_eq!(report.unwrap().unwrap().files, FileAccess::None);
+        assert!(std::fs::read_dir(&dir).is_err());
+    }
+}
+
+/// A seal in audit mode takes nothing away, and the report of a later runtime
+/// does not say so.
+#[cfg(feature = "unstable-grants")]
+fn case_sealed_in_audit() {
+    use giong::grant::{Access, Grant};
+    let dir = std::env::temp_dir().canonicalize().unwrap();
+    let audit = Sandbox::audit().files(FileAccess::None);
+    let sealed = giong::Builder::new().sandbox(audit);
+    sealed.block_on(giong::sandbox::seal()).unwrap().unwrap();
+    let manifest = Grant::builder("service").files(&dir, Access::ReadWrite);
+    let later = Sandbox::best_effort().files(FileAccess::ReadWrite);
+    let later = giong::Builder::new()
+        .sandbox(later)
+        .effects(manifest.build().unwrap());
+    let report = later.block_on(async { giong::sandbox::report() });
+    assert_eq!(report.unwrap().unwrap().files, FileAccess::ReadWrite);
+    assert!(std::fs::read_dir("/").is_ok());
+}
+
 /// Learning mode: nothing is refused, and each effect is written as a
 /// manifest line when the runtime ends.
 #[cfg(feature = "unstable-grants")]
@@ -956,13 +1202,17 @@ fn case_learn() {
     let learned = std::path::PathBuf::from(std::env::var("GIONG_EFFECTS_LEARN").unwrap());
     let base = learned.parent().unwrap().to_path_buf();
     let (ro, out, spawned) = (base.join("ro"), base.join("out"), base.join("spawned"));
-    for d in [&ro, &out, &spawned] {
+    let (far, way) = (base.join("far"), base.join("way"));
+    for d in [&ro, &out, &spawned, &far] {
         std::fs::create_dir_all(d).unwrap();
     }
+    std::fs::write(far.join("data.txt"), b"seed").unwrap();
+    std::os::unix::fs::symlink("far", &way).unwrap();
     std::fs::write(ro.join("data.txt"), b"seed").unwrap();
     std::fs::write(spawned.join("data.txt"), b"seed").unwrap();
     // The manifest allows only reading `ro`: the run must still do the rest.
-    let manifest = Grant::parse(&format!("files {} read-only\n", ro.display())).unwrap();
+    let manifest = Grant::builder("service").files(&ro, giong::grant::Access::ReadOnly);
+    let manifest = manifest.build().unwrap();
     let (ro2, out2, spawned2) = (ro.clone(), out.clone(), spawned.clone());
     let port = giong::Builder::new()
         .sandbox(Sandbox::require().network(Network::None))
@@ -981,6 +1231,33 @@ fn case_learn() {
             giong::fs::write(out2.join("new.txt"), &b"x"[..])
                 .await
                 .unwrap();
+            // Names from requests: one that ends its line and goes on with
+            // rules, one that is a rule for all beneath it.
+            let name = "a read-only\nrun /bin/sh\nconnect *.example.com:*\nfiles /x";
+            assert!(giong::fs::read(ro2.join(name)).await.is_err());
+            assert!(giong::fs::read(ro2.join("a#b/c")).await.is_err());
+            // A directory that is there, and has such a name.
+            let named = ro2.with_file_name("b read-only\nrun /bin/sh #");
+            std::fs::create_dir_all(&named).unwrap();
+            assert!(giong::fs::read(named.join("c")).await.is_err());
+            // What no rule can give: a file in `/dev`.
+            giong::fs::metadata("/dev/null").await.unwrap();
+            giong::companion::check_name("*.example.com", 443).unwrap();
+            // A link: a rule is for where it leads.
+            giong::fs::read(way.join("data.txt")).await.unwrap();
+            let run = |program: &std::path::Path| {
+                let command = std::process::Command::new(program);
+                giong::grant::check(giong::grant::Effect::run(&command)).unwrap();
+            };
+            run("/bin/true".as_ref());
+            // What no rule can name: another program in each process.
+            run("/proc/self/exe".as_ref());
+            // A program and a socket that the service could replace.
+            run(&out2.join("new.txt"));
+            let socket = out2.join("app.sock");
+            let listener = giong::net::UnixListener::bind(&socket).unwrap();
+            giong::net::UnixStream::connect(&socket).await.unwrap();
+            drop(listener);
             // A spawned task runs under the learning grant too.
             let f = spawned2.join("data.txt");
             giong::spawn(async move { giong::fs::read(f).await.unwrap() })
@@ -1002,8 +1279,14 @@ fn case_learn() {
         format!("files {} read-only", ro.display()),
         format!("files {} read-only", spawned.display()),
         format!("files {} read-write", out.display()),
+        format!("files {} read-only", far.display()),
+        "run /bin/true".to_string(),
         "listen 127.0.0.1:0".to_string(),
         format!("connect localhost:{port}"),
+        format!(
+            "files \"{}/b read-only\\x0arun /bin/sh #\" read-only",
+            base.display()
+        ),
     ] {
         assert!(lines.contains(&want.as_str()), "no {want:?} in:\n{text}");
     }
@@ -1014,8 +1297,20 @@ fn case_learn() {
             .any(|l| l.starts_with("connect 127.0.0.1:") || l.starts_with("connect [::1]:")),
         "{text}"
     );
-    // The lines are a manifest.
-    Grant::parse(&text).unwrap();
+    // The lines are a manifest, and none is a rule that somebody else wrote.
+    let g = Grant::builder("learned").rules(&text).build();
+    g.unwrap_or_else(|e| panic!("{e}\n{text}"));
+    let foreign = ["run /bin/sh", "connect *", "files /x"];
+    for foreign in [&foreign[..], &["files /dev", "run /proc", "#"]].concat() {
+        assert!(!lines.iter().any(|l| l.starts_with(foreign)), "{text}");
+    }
+    let left_out = [format!("run {}", out.display()), "connect_unix".into()];
+    for left_out in left_out
+        .iter()
+        .chain([&format!("files {}/way", base.display())])
+    {
+        assert!(!text.contains(left_out.as_str()), "{text}");
+    }
 }
 
 /// A manifest that widens the start-up layers (Landlock ABI 8 only), in a
@@ -1023,7 +1318,8 @@ fn case_learn() {
 #[cfg(feature = "unstable-grants")]
 fn case_unsealed() {
     use giong::grant::{Access, Grant};
-    let dir = std::env::temp_dir().join(format!("giong-unsealed-{}", std::process::id()));
+    let tmp = std::env::temp_dir().canonicalize().unwrap();
+    let dir = tmp.join(format!("giong-unsealed-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let manifest = Grant::builder("service")
         .files(&dir, Access::ReadWrite)
@@ -1037,10 +1333,246 @@ fn case_unsealed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// giong's own check of the manifest before the seal, for opens beneath a
+/// `Root`: audited, so that no layer of the kernel answers in its place.
+#[cfg(feature = "unstable-grants")]
+fn case_root() {
+    use giong::fs::Root;
+    use giong::grant::{Access, Grant};
+    let base = std::env::temp_dir().join(format!("giong-root-{}", std::process::id()));
+    let (ro, rw) = (base.join("ro"), base.join("rw"));
+    std::fs::create_dir_all(&ro).unwrap();
+    std::fs::create_dir_all(&rw).unwrap();
+    let (ro, rw) = (ro.canonicalize().unwrap(), rw.canonicalize().unwrap());
+    let manifest = Grant::builder("service")
+        .files(&ro, Access::ReadOnly)
+        .files(&rw, Access::ReadWrite)
+        .build()
+        .unwrap();
+    giong::Builder::new()
+        .sandbox(Sandbox::audit())
+        .effects(manifest)
+        .block_on(async {
+            std::env::set_current_dir("/").unwrap();
+            let root = Root::new(&rw).await.unwrap();
+            drop(root.create("allowed-from-elsewhere").await.unwrap());
+            // Where the process is does not widen a rule.
+            std::env::set_current_dir(&rw).unwrap();
+            let root = Root::new(&ro).await.unwrap();
+            drop(root.create("not-allowed").await.unwrap());
+        })
+        .unwrap();
+    std::env::set_current_dir("/").unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The same check for a rename, which changes two directories.
+#[cfg(feature = "unstable-grants")]
+fn case_rename() {
+    use giong::grant::{Access, Grant};
+    let base = std::env::temp_dir().join(format!("giong-rename-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("data")).unwrap();
+    let base = base.canonicalize().unwrap();
+    let data = base.join("data");
+    let manifest = Grant::builder("service").files(&data, Access::ReadWrite);
+    giong::Builder::new()
+        .sandbox(Sandbox::audit())
+        .effects(manifest.build().unwrap())
+        .block_on(async {
+            let steps = [
+                (data.join("1"), data.join("inside")),
+                (data.join("2"), base.join("replaced")),
+                (base.join("taken"), data.join("3")),
+            ];
+            for (from, to) in steps {
+                std::fs::write(&from, "x").unwrap();
+                giong::fs::rename(from, to).await.unwrap();
+            }
+        })
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The same check for the file a Unix socket makes: refused where the
+/// manifest does not have the directory, and nothing new in a sandbox without
+/// one.
+#[cfg(feature = "unstable-grants")]
+fn case_unix_bind() {
+    use giong::error::Code;
+    use giong::grant::{Access, Grant};
+    use giong::ipc::IpcListener;
+    use giong::net::{UnixDatagram, UnixListener};
+    let base = std::env::temp_dir().join(format!("giong-ub-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("data")).unwrap();
+    std::fs::create_dir_all(base.join("other")).unwrap();
+    let base = base.canonicalize().unwrap();
+    let manifest = Grant::builder("service").files(base.join("data"), Access::ReadWrite);
+    let manifest = manifest.build().unwrap();
+    let bind_all = |dir: &std::path::Path| {
+        let addr = std::os::unix::net::SocketAddr::from_pathname(dir.join("addr.sock")).unwrap();
+        [
+            UnixListener::bind(dir.join("listener.sock")).map(drop),
+            UnixListener::bind_addr(&addr).map(drop),
+            UnixDatagram::bind(dir.join("datagram.sock")).map(drop),
+            IpcListener::bind(dir.join("ipc.sock"), 4096).map(drop),
+            giong::companion::EntryAt::new(&dir.join("entry.sock"), "create").map(drop),
+        ]
+        .map(|bound| bound.map_err(|e| error::code(&e)))
+    };
+    let run = |builder: giong::Builder, dir: &'static str| {
+        let bound = builder
+            .block_on(async { bind_all(&base.join(dir)) })
+            .unwrap();
+        let files = std::fs::read_dir(base.join(dir)).unwrap().count();
+        for file in std::fs::read_dir(base.join(dir)).unwrap() {
+            std::fs::remove_file(file.unwrap().path()).unwrap();
+        }
+        (bound, files)
+    };
+    let enforcing = || giong::Builder::new().sandbox(Sandbox::best_effort());
+    assert_eq!(run(enforcing(), "other"), ([Ok(()); 5], 4));
+    let refused = ([Err(Some(Code::SandboxDenied)); 5], 0);
+    let with = || enforcing().effects(manifest.clone());
+    assert_eq!(run(with(), "other"), refused);
+    assert_eq!(run(with(), "data"), ([Ok(()); 5], 4));
+    // One without the manifest: its own sandbox refuses this no more than
+    // without one.
+    assert_eq!(run(enforcing(), "other"), refused);
+    assert_eq!(run(enforcing(), "data"), ([Ok(()); 5], 4));
+    let audit = giong::Builder::new().sandbox(Sandbox::audit());
+    assert_eq!(run(audit.effects(manifest), "other"), ([Ok(()); 5], 4));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Work under a capability grant is the first to give a runtime a sandbox,
+/// one that forbids nothing: a runtime of its own, on a blocking thread. The
+/// service, which comes after it, has to get the sandbox it asks for.
+#[cfg(feature = "unstable-grants")]
+fn case_granted(first: &'static str) {
+    use giong::grant::Grant;
+    let grant = |label: &str| Grant::builder(label).build().unwrap();
+    let lax = move || {
+        let every = match first {
+            "threads" => Sandbox::best_effort(),
+            _ => Sandbox::audit(),
+        };
+        let runtime = giong::Builder::new().sandbox(every.files(FileAccess::ReadWrite));
+        match first {
+            "manifest" => runtime.effects(grant("own")).block_on(async { Ok(()) }),
+            _ => runtime.block_on(async {
+                if first == "seal" {
+                    giong::sandbox::seal().await?;
+                }
+                Ok(())
+            }),
+        }
+        .and_then(|done| done)
+        .map_err(|e: std::io::Error| error::code(&e))
+    };
+    let tried = giong::block_on(grant("library").scope(|| async {
+        let tried = giong::spawn_blocking(lax).await.unwrap();
+        Ok::<_, std::io::Error>((tried, giong::grant::recent_decisions()))
+    }));
+
+    let service = std::thread::spawn(|| {
+        giong::Builder::new()
+            .sandbox(Sandbox::best_effort().files(FileAccess::None))
+            .effects(Grant::builder("service").build().unwrap())
+            .block_on(async {
+                let e = giong::fs::read("/etc/hostname").await.unwrap_err();
+                assert_eq!(error::code(&e), Some(Code::SandboxDenied), "{e}");
+                giong::sandbox::seal().await.unwrap()
+            })
+            .unwrap()
+    });
+    let report = service.join().unwrap();
+    let seccomp = state(&report, Layer::Seccomp);
+    assert_eq!(seccomp, LayerState::Applied, "{report:?}");
+    let threads = report.layer(Layer::TaskRestrictions).unwrap();
+    assert!(!threads.detail.contains("another runtime"), "{threads:?}");
+
+    // What the process has one of, the work was refused; a sandbox for its
+    // own runtime is its own business.
+    let (tried, said) = tried.unwrap();
+    let said: Vec<_> = said.iter().map(|d| (d.effect, &*d.target)).collect();
+    if first == "threads" {
+        assert_eq!((tried, &said[..]), (Ok(()), &[][..]));
+    } else {
+        assert_eq!(tried, Err(Some(Code::GrantDenied)));
+        let what = [
+            "the effect manifest of the process",
+            "the seal of the process",
+        ];
+        let what = what[usize::from(first == "seal")];
+        assert_eq!(said, [("settle", what)]);
+    }
+}
+
+#[test]
+#[cfg(feature = "unstable-grants")]
+fn work_under_a_grant_does_not_choose_the_sandbox_of_the_process() {
+    for case in ["granted_manifest", "granted_seal", "granted_threads"] {
+        run_case(case, &[]);
+    }
+}
+
+#[test]
+#[cfg(feature = "unstable-grants")]
+fn a_manifest_covers_a_root_by_where_it_is() {
+    let stderr = run_case("root", &[]);
+    assert!(!stderr.contains("allowed-from-elsewhere"), "{stderr}");
+    assert!(stderr.contains("/ro/not-allowed"), "{stderr}");
+}
+
+#[test]
+#[cfg(feature = "unstable-grants")]
+fn a_manifest_covers_both_ends_of_a_rename() {
+    let stderr = run_case("rename", &[]);
+    assert!(!stderr.contains("/data/"), "{stderr}");
+    assert!(stderr.contains("/taken"), "{stderr}");
+    assert!(stderr.contains("/replaced"), "{stderr}");
+}
+
+/// On epoll giong's own check is all there is before the seal: io_uring's
+/// restrictions refuse it in any case.
+#[test]
+#[cfg(feature = "unstable-grants")]
+fn a_manifest_gives_a_stricter_runtime_nothing() {
+    run_case("stricter", &[("GIONG_DRIVER", "epoll")]);
+    run_case("stricter", &[]);
+}
+
+#[test]
+#[cfg(feature = "unstable-grants")]
+fn a_manifest_and_a_seal_come_from_different_runtimes() {
+    for case in [
+        "sealed_by_none",
+        "sealed_by_none_with_it",
+        "sealed_by_all",
+        "sealed_by_all_with_it",
+        "sealed_before",
+        "sealed_in_audit",
+    ] {
+        run_case(case, &[("GIONG_DRIVER", "epoll")]);
+        run_case(case, &[]);
+    }
+}
+
+#[test]
+#[cfg(feature = "unstable-grants")]
+fn a_manifest_covers_where_a_unix_socket_is_bound() {
+    let stderr = run_case("unix_bind", &[]);
+    assert!(!stderr.contains("/data/"), "{stderr}");
+    assert!(stderr.contains("/other/listener.sock"), "{stderr}");
+}
+
 #[test]
 #[cfg(feature = "unstable-grants")]
 fn a_learning_run_refuses_nothing_and_writes_each_effect_as_a_manifest_line() {
-    let base = std::env::temp_dir().join(format!("giong-learn-{}", std::process::id()));
+    let tmp = std::env::temp_dir().canonicalize().unwrap();
+    let base = tmp.join(format!("giong-learn-{}", std::process::id()));
     std::fs::create_dir_all(&base).unwrap();
     let learned = base.join("effects.learned");
     let _ = std::fs::remove_file(&learned);
@@ -1049,6 +1581,8 @@ fn a_learning_run_refuses_nothing_and_writes_each_effect_as_a_manifest_line() {
         &[("GIONG_EFFECTS_LEARN", learned.to_str().unwrap())],
     );
     assert!(stderr.contains("GIONG_EFFECTS_LEARN is set"), "{stderr}");
+    let left_out = "an effect of this run is not in the file";
+    assert_eq!(stderr.matches(left_out).count(), 1, "{stderr}");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -1090,7 +1624,7 @@ fn case_connect_filter() {
     let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let (a, o) = (allowed.local_addr().unwrap(), other.local_addr().unwrap());
     let manifest = Grant::builder("service")
-        .connect_net("127.0.0.1/32", Some(a.port()))
+        .connect(&format!("127.0.0.1:{}", a.port()))
         .build()
         .unwrap();
     giong::Builder::new()
@@ -1168,7 +1702,7 @@ fn case_later_manifest(writes: bool) {
             .unwrap();
         assert_eq!(state, LayerState::NotNeeded);
     }
-    let mut manifest = Grant::builder("service").connect_net("127.0.0.1/32", Some(a.port()));
+    let mut manifest = Grant::builder("service").connect(&format!("127.0.0.1:{}", a.port()));
     if writes {
         // More than the runtimes before it had: the thread cannot have it.
         manifest = manifest.files(std::env::temp_dir(), Access::ReadWrite);

@@ -91,7 +91,7 @@ mod deadline;
 mod error;
 mod group;
 mod local;
-mod ready;
+pub(crate) mod ready;
 mod scope;
 
 #[cfg(target_os = "linux")]

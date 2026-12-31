@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use giong::companion::{Create, EntryAt, Opening};
 use giong::fs::File;
 use giong::yield_now;
 
@@ -100,6 +101,9 @@ struct Pending<'a> {
 
 pub(crate) struct Log {
     pub(super) path: PathBuf,
+    /// The path once more: under capability grants, in the directory they
+    /// allowed when the journal was opened, whatever is there since.
+    place: EntryAt,
     /// The file the path names. It is replaced together with the index: who
     /// takes a place from the index takes the file in the same turn.
     file: RefCell<Rc<LogFile>>,
@@ -185,19 +189,26 @@ fn taken(path: &Path) -> Error {
 impl Log {
     /// Opens (or creates) the log at `path`.
     pub(super) fn open(path: &Path, limits: Limits) -> Result<Log, Error> {
+        let entry = |path: &Path| EntryAt::new(path, "open the journal").map_err(Error::opening);
+        // Asked before anything is looked at there, and again for where a
+        // link led.
+        entry(path)?;
         let path = resolved(path).map_err(Error::journal)?;
-        let lock = lock(&path)?;
-        let tmp = temporary(&path);
-        if lock_of(&tmp).exists() {
+        let place = entry(&path)?;
+        let lock = lock(&place)?;
+        let tmp = place.beside(&temporary(&path));
+        let other = tmp.beside(&lock_of(tmp.path()));
+        if other.exists().unwrap_or(true) {
             return Err(taken(&path));
         }
         // A rewrite a crash interrupted before its rename: the log is whole
         // without it. One that cannot be removed only fails the next rewrite.
-        let _ = std::fs::remove_file(tmp);
+        let _ = tmp.remove();
         let disk = Disk::new(lock);
-        let opened = read_in(&disk, &path, limits.chunk, true)?;
+        let opened = read_in(&disk, &place, limits.chunk, true)?;
         Ok(Log {
             path,
+            place,
             file: RefCell::new(Rc::new(opened.file)),
             index: RefCell::new(opened.found.index),
             end: Cell::new(opened.found.end),
@@ -221,7 +232,7 @@ impl Log {
     /// run, and a disk that failed has held them up already.
     pub(super) fn reopen(&self) -> Result<(), Error> {
         let failed = |e: &dyn std::fmt::Display| {
-            Error::journal(format_args!(
+            Error::journal(format!(
                 "an earlier write to it failed, and opening it again did too: {e}"
             ))
         };
@@ -232,7 +243,7 @@ impl Log {
         if self.disk.is_writing() {
             return Err(failed(&"a write to it has not ended yet"));
         }
-        let opened = read_in(&self.disk, &self.path, self.limits.chunk, false);
+        let opened = read_in(&self.disk, &self.place, self.limits.chunk, false);
         let opened = opened.and_then(|opened| {
             let same = opened.file.key == self.file.borrow().key;
             if same && opened.found.end < self.end.get() {
@@ -505,7 +516,7 @@ impl Log {
                 // Others need the space that is left: this journal's next
                 // batches, and whatever else writes to the disk. Not async:
                 // the log must not grow again meanwhile.
-                let cut = std::fs::OpenOptions::new().write(true).open(&self.path);
+                let cut = self.place.open(Opening::WRITE);
                 let cut = cut.and_then(|f| f.set_len(from));
                 self.allocated
                     .set(if cut.is_ok() { from } else { from.max(len) });
@@ -526,13 +537,15 @@ impl Log {
         if giong::fs::metadata(lock_of(&tmp)).await.is_ok() {
             return Err(taken(&self.path));
         }
-        let new = LogFile {
-            file: File::from_std(successor(&self.path, &tmp).map_err(Error::journal)?),
-            key: Key::random(),
-        };
         // The last handle of the old file: closing that one frees all its
         // blocks, which takes long for a long log.
-        let last = std::fs::File::open(&self.path);
+        let last = self.place.open(Opening::READ);
+        let last = last.map_err(Error::journal)?;
+        let new = successor(&last, &self.place.beside(&tmp)).map_err(Error::journal)?;
+        let new = LogFile {
+            file: File::from_std(new),
+            key: Key::random(),
+        };
         let mut res = self.copy_live(&old, &new).await;
         if res.is_ok() {
             if let Err(e) = self.disk.rename(&new, &tmp, &self.path).await {
@@ -790,16 +803,21 @@ struct Opened {
     found: Contents,
 }
 
-/// Opens the log at `path`, or `create`s it, reads it, and makes durable
+/// Opens the log at `place`, or `create`s it, reads it, and makes durable
 /// what it holds. Not async.
-fn read_in(disk: &Disk, path: &Path, chunk: usize, create: bool) -> Result<Opened, Error> {
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(create)
-        .truncate(false)
-        .open(path)
-        .map_err(Error::journal)?;
+fn read_in(disk: &Disk, place: &EntryAt, chunk: usize, create: bool) -> Result<Opened, Error> {
+    let path = place.path();
+    let how = Opening {
+        read: true,
+        create: if create {
+            Create::IfMissing
+        } else {
+            Create::Never
+        },
+        mode: 0o666,
+        ..Opening::WRITE
+    };
+    let mut file = place.open(how).map_err(Error::journal)?;
     let mut start = Vec::new();
     (&mut file)
         .take(HEADER as u64)
@@ -816,7 +834,7 @@ fn read_in(disk: &Disk, path: &Path, chunk: usize, create: bool) -> Result<Opene
             if start.iter().any(|&b| b != 0) {
                 disk.write_now(&file, key, &vec![0; start.len()], 0)
                     .map_err(Error::journal)?;
-                disk.sync_now(&file, key, path).map_err(Error::journal)?;
+                disk.sync_now(&file, key, place).map_err(Error::journal)?;
             }
             Header {
                 key,
@@ -856,7 +874,7 @@ fn read_in(disk: &Disk, path: &Path, chunk: usize, create: bool) -> Result<Opene
         ),
     })?;
     settle(disk, &file, header, &found, &mut reader, chunk).map_err(Error::journal)?;
-    disk.sync_now(&file, key, path).map_err(Error::journal)?;
+    disk.sync_now(&file, key, place).map_err(Error::journal)?;
     Ok(Opened {
         file: LogFile {
             file: File::from_std(file),
@@ -912,23 +930,29 @@ fn settle(
     Ok(())
 }
 
-/// Creates `tmp`, which will take the place of the file at `path`: nobody
-/// may read it who may not read that one. Not async.
-fn successor(path: &Path, tmp: &Path) -> io::Result<std::fs::File> {
-    match std::fs::remove_file(tmp) {
+/// Creates `tmp`, which will take the place of `old`: nobody may read it who
+/// may not read that one. Not async.
+fn successor(old: &std::fs::File, tmp: &EntryAt) -> io::Result<std::fs::File> {
+    let file = of_nobody_else(tmp)?;
+    #[cfg(unix)]
+    like(&old.metadata()?, &file)?;
+    #[cfg(not(unix))]
+    let _ = old;
+    Ok(file)
+}
+
+/// Creates `tmp` anew, for its owner alone.
+pub(super) fn of_nobody_else(tmp: &EntryAt) -> io::Result<std::fs::File> {
+    match tmp.remove() {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let file = options.open(tmp)?;
-    #[cfg(unix)]
-    like(&std::fs::metadata(path)?, &file)?;
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(file)
+    tmp.open(Opening {
+        read: true,
+        create: Create::New,
+        mode: 0o600,
+        ..Opening::WRITE
+    })
 }
 
 /// Gives `file` the owner, group and mode in `old`.
@@ -981,18 +1005,16 @@ fn refused(path: &Path, why: &str) -> Error {
     )
 }
 
-/// Takes an exclusive lock on `<path>.lock`, held as long as what is
+/// Takes an exclusive lock on `<place>.lock`, held as long as what is
 /// returned: a second process (or a second journal in this one) opening the
 /// same journal fails instead of interleaving its writes.
-fn lock(path: &Path) -> Result<Lock, Error> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(false);
-    let name = lock_of(path);
-    let locked = Lock::take(&options, &name).map_err(Error::journal)?;
+fn lock(place: &EntryAt) -> Result<Lock, Error> {
+    let name = place.beside(&lock_of(place.path()));
+    let locked = Lock::take(&name).map_err(Error::journal)?;
     locked.ok_or_else(|| {
         Error::journal(format!(
             "{} is open in another journal: one process and one journal per file",
-            path.display()
+            place.path().display()
         ))
     })
 }

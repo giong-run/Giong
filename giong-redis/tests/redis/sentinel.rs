@@ -416,6 +416,8 @@ struct Says {
     silent: AtomicBool,
     /// It takes questions for its epoch, and answers none for now.
     ponders: AtomicBool,
+    /// It names the primary by its host name.
+    by_name: AtomicBool,
 }
 
 /// A sentinel that names `before` as the primary until a client asks to
@@ -435,6 +437,7 @@ fn scripted_sentinel(before: u16, after: u16, epoch: Option<u64>) -> Scripted {
         asked: AtomicUsize::new(0),
         silent: AtomicBool::new(false),
         ponders: AtomicBool::new(false),
+        by_name: AtomicBool::new(false),
     });
     let (tx, events) = mpsc::channel();
     let events = Arc::new(Mutex::new(events));
@@ -510,7 +513,11 @@ fn play_sentinel(
             }
             ("SENTINEL", _) => {
                 let port = says.primary.load(Ordering::SeqCst).to_string();
-                let at = [bulk("127.0.0.1"), bulk(&port)].concat();
+                let host = match says.by_name.load(Ordering::SeqCst) {
+                    true => "localhost",
+                    false => "127.0.0.1",
+                };
+                let at = [bulk(host), bulk(&port)].concat();
                 // Counted before the answer: that lets the pool open its first
                 // connection and subscribe, and this question came before.
                 if says.subscribed.load(Ordering::SeqCst) {
@@ -1308,5 +1315,260 @@ fn cancelled_connects_leave_nothing_behind() {
             })
         })
         .await;
+    });
+}
+
+/// The sentinels believe what is published on the primary's
+/// `__sentinel__:hello` channel, so who may publish there names the server
+/// they send everybody to, and no client can tell. What holds a pool to its
+/// servers is the grant it is made under: refused, it logs in nowhere else.
+#[cfg(feature = "unstable-grants")]
+#[test]
+fn a_pool_goes_only_to_the_servers_of_the_grant_it_was_made_under() {
+    use giong::grant::Grant;
+
+    run(None, |setup| async move {
+        // The sentinels come to see their new primary; the pool must not.
+        let elsewhere = giong::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = elsewhere.local_addr().unwrap().port();
+        let logins = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = logins.clone();
+        drop(giong::spawn(async move {
+            while let Ok(stream) = elsewhere.accept().await {
+                let seen = seen.clone();
+                drop(giong::spawn(async move {
+                    let sent = stream.recv().await.map(|b| b.to_vec()).unwrap_or_default();
+                    if String::from_utf8_lossy(&sent).contains("of-the-operator") {
+                        seen.set(seen.get() + 1);
+                    }
+                }));
+            }
+        }));
+        let mut servers = Grant::builder("redis");
+        for p in [setup.primary, setup.replica]
+            .iter()
+            .chain(&setup.sentinels)
+        {
+            servers = servers.connect(&format!("127.0.0.1:{p}"));
+        }
+        let config = setup.config().connect_timeout(Duration::from_secs(2));
+        let config = config.user("default").password("of-the-operator");
+        let servers = servers.build().unwrap();
+        let pool = servers.scope(|| async { Pool::new(config, 2) }).await;
+        let ping = cmd("PING");
+        assert_eq!(pool.query::<String>(&ping).await.unwrap(), "PONG");
+        // It hears of a new primary from the sentinel that its watch, which
+        // starts with the first connection, is subscribed to.
+        let mut watched = Vec::new();
+        for &port in &setup.sentinels {
+            watched.push(direct(plain(port)).await);
+        }
+        wait_until("the pool to watch a sentinel", || async {
+            for sentinel in &watched {
+                let list = sentinel.query::<String>(&cmd("CLIENT").arg("LIST")).await;
+                if list.unwrap().contains(" sub=1 ") {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+
+        let nothing = Grant::builder("nothing").build().unwrap();
+        let refused = nothing.scope(|| async {
+            // In time the sentinels find that no server is there, and go
+            // back: asked again until one connect fell in between.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            for epoch in 1000.. {
+                let hello = format!(
+                    "127.0.0.1,{port},{:040},{epoch},{MASTER},127.0.0.1,{port},{epoch}",
+                    1
+                );
+                let hello = cmd("PUBLISH").arg("__sentinel__:hello").arg(hello);
+                let _ = pool.query::<i64>(&hello).await;
+                match pool.query::<String>(&ping).await {
+                    Err(e) if e.to_string().contains("GIONG-E0053") => return Ok(e),
+                    got => assert!(
+                        Instant::now() < deadline,
+                        "the sentinels did not follow, or {} logins: {got:?}",
+                        logins.get()
+                    ),
+                }
+                giong::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(std::io::Error::other("not reached"))
+        });
+        let e = refused.await.unwrap();
+        assert!(e.to_string().contains(&port.to_string()), "{e}");
+        assert_eq!(logins.get(), 0, "logged in where the sentinels were sent");
+    });
+}
+
+/// Asking again changes nothing about a refusal: where grants alone are in the
+/// way, whether to the sentinels or to the primary they name, that is the
+/// error, and with all sentinels heard it does not take the connect timeout.
+#[cfg(feature = "unstable-grants")]
+#[test]
+fn what_a_grant_keeps_from_the_primary_is_said_at_once() {
+    use giong::grant::{is_refusal, Grant};
+
+    run(None, |setup| async move {
+        let connect = async |asked: &[u16], granted: &[u16], within: Duration| {
+            let mut grant = Grant::builder("some of them");
+            for port in granted {
+                grant = grant.connect(&format!("127.0.0.1:{port}"));
+            }
+            let asked: Vec<_> = asked.iter().map(|p| format!("127.0.0.1:{p}")).collect();
+            let asked: Vec<_> = asked.iter().map(String::as_str).collect();
+            let config = Config::new().sentinels(MASTER, &asked);
+            let config = config.connect_timeout(within);
+            let grant = grant.build().unwrap();
+            let connected = grant.scope(|| async { Client::connect(&config).await.map(drop) });
+            let soon = giong::time::timeout(Duration::from_secs(60), connected);
+            soon.await.expect("asked again and again")
+        };
+        let long = Duration::from_secs(600);
+        let all = &setup.sentinels[..];
+        let e = connect(all, &[], long).await.unwrap_err();
+        assert!(is_refusal(&e) && !e.is_transient(), "{e}");
+        // The sentinels answer, and name a server that is not granted.
+        let e = connect(all, all, long).await.unwrap_err();
+        assert!(is_refusal(&e) && !e.is_transient(), "{e}");
+        assert!(e.to_string().contains(&setup.primary.to_string()), "{e}");
+        // One sentinel is enough.
+        let granted = [all[2], setup.primary];
+        connect(all, &granted, long).await.unwrap();
+
+        // Another one that is out of reach may name one that is granted: the
+        // refusal is in what is said of the sentinels once the time is up.
+        let other = scripted_sentinel(setup.primary, setup.primary, None);
+        other.says.gone.store(true, Ordering::SeqCst);
+        let port = other.addr.rsplit(':').next().unwrap().parse().unwrap();
+        let two = &[port, all[2]];
+        connect(two, &[port, all[2], setup.primary], long)
+            .await
+            .unwrap();
+        let e = connect(two, two, Duration::from_millis(300)).await;
+        let e = e.unwrap_err();
+        assert!(!is_refusal(&e) && e.is_transient(), "{e}");
+        let named = format!("named 127.0.0.1:{} as the primary, but: ", setup.primary);
+        assert!(e.to_string().contains(&named), "{e}");
+        assert!(e.to_string().contains("GIONG-E0053"), "{e}");
+        let behind = scripted_sentinel(9, 9, None);
+        let behind = behind.addr.rsplit(':').next().unwrap().parse().unwrap();
+        let says = other.says.clone();
+        says.connects.store(0, Ordering::SeqCst);
+        std::thread::spawn(move || {
+            while says.connects.load(Ordering::SeqCst) < 2 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            says.gone.store(false, Ordering::SeqCst);
+        });
+        let granted = [behind, port, setup.primary];
+        connect(&[behind, port], &granted, long).await.unwrap();
+    });
+}
+
+/// A server that takes the connection and says nothing, as one does whose
+/// machine is gone, is named in the error.
+#[test]
+fn a_primary_that_does_not_answer_is_named() {
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent = silent.local_addr().unwrap();
+    let sentinel = scripted_sentinel(silent.port(), silent.port(), None);
+    let config = Config::new().sentinels(MASTER, &[&sentinel.addr]);
+    let config = config.connect_timeout(Duration::from_millis(300));
+    let e = giong::block_on(Client::connect(&config)).map(drop);
+    let e = e.unwrap_err().to_string();
+    let named = format!("named {silent} as the primary, which has not answered yet");
+    assert!(e.contains(&named), "{e}");
+
+    // Of two that name one server which is not there, both have answered.
+    let gone = |l: TcpListener| l.local_addr().unwrap();
+    let gone = gone(TcpListener::bind("127.0.0.1:0").unwrap());
+    let both = [(); 2].map(|()| scripted_sentinel(gone.port(), gone.port(), None));
+    let config = config.sentinels(MASTER, &[&both[0].addr, &both[1].addr]);
+    let config = config.connect_timeout(Duration::from_secs(1));
+    let e = giong::block_on(Client::connect(&config)).map(drop);
+    let e = e.unwrap_err().to_string();
+    assert!(
+        e.contains(&format!("named {gone} as the primary too")),
+        "{e}"
+    );
+}
+
+/// A secret goes only to the servers that it is bound to: where a sentinel
+/// that is behind names another one, the next is asked.
+#[cfg(feature = "unstable-grants")]
+#[test]
+fn a_sentinel_that_names_a_server_without_the_secret_is_not_the_last() {
+    use giong::grant::{is_refusal, secret, Grant, Secret};
+
+    run(None, |setup| async move {
+        // All of it, which keeps the servers running.
+        let setup = setup;
+        let other = giong::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let other = other.local_addr().unwrap().port();
+        let behind = scripted_sentinel(other, other, None);
+        let right = scripted_sentinel(setup.primary, setup.primary, None);
+        right.says.by_name.store(true, Ordering::SeqCst);
+        let password = Secret::new("REDIS", b"any".to_vec());
+        let grant = Grant::builder("one")
+            .connect(&behind.addr)
+            .connect(&right.addr)
+            .connect(&format!("127.0.0.1:{other}"))
+            .connect(&format!("localhost:{}", setup.primary))
+            .secret(&password, &format!("localhost:{}", setup.primary));
+        let connect = async |asked: &[&str]| {
+            let password = secret("REDIS").unwrap();
+            let config = Config::new().sentinels(MASTER, asked);
+            let config = config.user("default").password_secret(password);
+            Client::connect(&config).await.map(drop)
+        };
+        let work = || async {
+            let e = connect(&[&behind.addr]).await.unwrap_err();
+            assert!(is_refusal(&e), "{e}");
+            assert!(e.to_string().contains("GIONG-E0054"), "{e}");
+            connect(&[&behind.addr, &right.addr]).await.unwrap();
+        };
+        grant.build().unwrap().scope(work).await;
+    });
+}
+
+/// A refusal goes to whose attempt it was. The tasks that waited for that
+/// attempt make their own, whatever an attempt before it had failed with.
+#[cfg(feature = "unstable-grants")]
+#[test]
+fn who_waits_through_a_refused_attempt_is_not_told_of_an_older_failure() {
+    use giong::grant::{is_refusal, Grant};
+
+    // Nobody listens on either, and only the first is granted.
+    let ports = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    let [down, other] = ports.map(|l| l.local_addr().unwrap().port());
+    let sentinel = scripted_sentinel(down, other, None);
+    giong::block_on(async {
+        let grant = Grant::builder("the old primary")
+            .connect(&sentinel.addr)
+            .connect(&format!("127.0.0.1:{down}"));
+        let config = Config::new()
+            .sentinels(MASTER, &[&sentinel.addr])
+            .connect_timeout(Duration::from_millis(300));
+        let made = async { Pool::new(config, 4) };
+        let pool = grant.build().unwrap().scope(|| made).await;
+        let ping = async |pool: &Pool| pool.query::<String>(&cmd("PING")).await.unwrap_err();
+        let e = ping(&pool).await;
+        assert!(!is_refusal(&e) && e.is_transient(), "{e}");
+
+        sentinel.says.primary.store(other, Ordering::SeqCst);
+        // Longer than the pool waits after one failure.
+        giong::time::sleep(Duration::from_millis(30)).await;
+        let asks = (0..3).map(|_| {
+            let pool = pool.clone();
+            giong::spawn(async move { ping(&pool).await })
+        });
+        for asks in asks.collect::<Vec<_>>() {
+            let e = asks.await.unwrap();
+            assert!(is_refusal(&e) && !e.is_transient(), "{e}");
+        }
     });
 }

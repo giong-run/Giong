@@ -357,7 +357,8 @@ impl CopyIn<'_> {
         }
         // Woken when the writer takes `out`, or when the server ends the
         // copy.
-        conn.copy_room.set(Some(cx.waker().clone()));
+        conn.copy_room
+            .set(Some(giong::companion::kept_waker(cx.waker())));
         self.slot.inner.borrow_mut().wakers.register(cx.waker());
         Poll::Pending
     }
@@ -567,8 +568,11 @@ impl Conn {
             }
         }
         let mut wakers = self.idle_wakers.borrow_mut();
-        if !wakers.iter().any(|w| w.will_wake(cx.waker())) {
-            wakers.push(cx.waker().clone());
+        if !wakers
+            .iter()
+            .any(|w| giong::companion::wakes_same(w, cx.waker()))
+        {
+            wakers.push(giong::companion::kept_waker(cx.waker()));
         }
         Poll::Pending
     }

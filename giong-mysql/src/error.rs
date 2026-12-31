@@ -176,10 +176,11 @@ impl Error {
     }
 
     /// The giong error code, the one shown in front of the message: one
-    /// for each [`ErrorKind`]. For the server's own code, see
+    /// for each [`ErrorKind`], and [`Code::GrantDenied`] for a connection
+    /// that a capability grant refused. For the server's own code, see
     /// [`server_code`](Self::server_code).
     pub fn giong_code(&self) -> Code {
-        self.0.kind.giong_code()
+        giong::companion::refusal_code(self).unwrap_or_else(|| self.0.kind.giong_code())
     }
 
     /// The error the server reported, for [`ErrorKind::Db`] (and for
@@ -209,6 +210,9 @@ impl Error {
     /// transaction that hit a deadlock was rolled back by the server and is
     /// retried from its start, not from the failed statement.
     pub fn is_transient(&self) -> bool {
+        if giong::grant::is_refusal(self) {
+            return false;
+        }
         match self.0.kind {
             ErrorKind::Connect | ErrorKind::Closed | ErrorKind::PoolTimeout => true,
             ErrorKind::Db => match self.0.db.as_ref() {
@@ -239,7 +243,7 @@ impl Error {
             parts.push(db.to_string());
         }
         if let Some(source) = &inner.source {
-            parts.push(source.to_string());
+            parts.push(giong::companion::cause(self.giong_code(), source));
         }
         parts.join(": ")
     }

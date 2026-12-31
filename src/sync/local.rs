@@ -45,6 +45,8 @@ use std::future::poll_fn;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
+use crate::companion::{kept_waker, wakes_same};
+
 pub use super::mpsc::{SendError, TryRecvError, TrySendError};
 use crate::executor::store_waker;
 
@@ -494,7 +496,7 @@ impl<T> Sender<T> {
                             .push_back(value.take().expect("polled after completion"));
                         return Poll::Ready(Ok(state.rx_waker.take()));
                     }
-                    in_line.place = Some(state.take_place(cx.waker().clone()));
+                    in_line.place = Some(state.take_place(kept_waker(cx.waker())));
                     Poll::Pending
                 }
                 Some((index, _)) => match &mut state.places[index].1 {
@@ -508,8 +510,8 @@ impl<T> Sender<T> {
                         Poll::Ready(Ok(state.rx_waker.take()))
                     }
                     Place::Waiting(w) => {
-                        if !w.will_wake(cx.waker()) {
-                            _old = std::mem::replace(w, cx.waker().clone());
+                        if !wakes_same(w, cx.waker()) {
+                            _old = std::mem::replace(w, kept_waker(cx.waker()));
                         }
                         Poll::Pending
                     }

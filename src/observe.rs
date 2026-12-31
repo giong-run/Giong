@@ -66,11 +66,12 @@ use std::collections::HashMap;
 use std::fmt;
 use std::panic;
 use std::ptr;
-use std::rc::Weak;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use crate::companion::Kept;
 use crate::runtime;
 use crate::DriverKind;
 
@@ -705,7 +706,9 @@ pub struct PollProfile {
 /// gathered.
 #[derive(Default)]
 pub(crate) struct Local {
-    sources: RefCell<Vec<Weak<dyn Source>>>,
+    /// Each with the grants of the work that registered it: its code runs
+    /// under those, whoever asks.
+    sources: RefCell<Vec<Kept<Weak<dyn Source>>>>,
     /// The length of `sources` at which [`Local::register`] next drops the
     /// sources that are gone.
     prune_at: std::cell::Cell<usize>,
@@ -728,7 +731,7 @@ impl Local {
             list.retain(|s| s.strong_count() > 0);
             self.prune_at.set((list.len() * 2).max(16));
         }
-        list.push(source);
+        list.push(Kept::new(source));
     }
 
     /// Adds one timed poll of a task spawned at `location`.
@@ -802,10 +805,27 @@ static ROUTE_LISTS: OnceLock<fn() -> Vec<String>> = OnceLock::new();
 /// side instead of one after the other. It is per process; the function
 /// it holds reads per-thread state, so called on a worker it answers for
 /// that worker. The first function registered stays: a later call (a
-/// second copy of giong-web in the process) changes nothing.
+/// second copy of giong-web in the process) changes nothing. Nor does one
+/// under a capability grant, which is not to choose for the process: the
+/// apps built there are listed once one is built outside.
 #[doc(hidden)]
 pub fn register_route_lists(lists: fn() -> Vec<String>) {
+    if by_granted_work() {
+        return;
+    }
     let _ = ROUTE_LISTS.set(lists);
+}
+
+/// For the crates of this workspace; not part of the API. Whether work under
+/// a capability grant asks. What a worker or the process has one of, for
+/// whoever watches the service, is not for such work to take, to choose or to
+/// turn off.
+#[doc(hidden)]
+pub fn by_granted_work() -> bool {
+    #[cfg(feature = "unstable-grants")]
+    return crate::grant::enforced();
+    #[cfg(not(feature = "unstable-grants"))]
+    false
 }
 
 /// For the crates of this workspace; not part of the API. The route lists
@@ -846,17 +866,17 @@ pub fn snapshot() -> Snapshot {
         let sources = {
             let mut list = w.observe.sources.borrow_mut();
             list.retain(|s| s.strong_count() > 0);
-            list.iter().filter_map(Weak::upgrade).collect::<Vec<_>>()
+            let live = list.iter().filter_map(|s| Some(s.beside(s.upgrade()?)));
+            live.collect::<Vec<_>>()
         };
         // Called outside the borrow: a source may register another one.
-        let sources = sources
-            .iter()
-            .map(|s| SourceStats {
-                kind: s.kind(),
-                name: s.name(),
-                stats: s.stats(),
-            })
-            .collect();
+        let ask = |s: &mut Rc<dyn Source>| SourceStats {
+            kind: s.kind(),
+            name: s.name(),
+            stats: s.stats(),
+        };
+        let sources = sources.into_iter().filter_map(|mut s| s.attempt(ask));
+        let sources = sources.collect();
         let (io_in_flight, timers) = w.io_and_timers();
         Snapshot {
             worker: w.index,
@@ -907,11 +927,18 @@ pub fn register(source: Weak<dyn Source>) -> bool {
 /// was turned on with [`Handle::set_profiling`](crate::Handle::set_profiling)
 /// (or since the last call), longest total first, and starts over.
 ///
+/// Under a capability grant (`giong::grant`, feature `unstable-grants`) it
+/// returns nothing and takes nothing: what the tasks of the worker did is
+/// not for one of them to read, nor to take from whoever gathers it.
+///
 /// # Panics
 ///
 /// Panics when called outside of a giong runtime.
 pub fn take_profile() -> Vec<PollProfile> {
     runtime::with_worker(|w| {
+        if by_granted_work() {
+            return Vec::new();
+        }
         let mut list: Vec<_> = std::mem::take(&mut *w.observe.profile.borrow_mut())
             .into_values()
             .collect();
@@ -923,7 +950,6 @@ pub fn take_profile() -> Vec<PollProfile> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::rc::Rc;
 
     struct Dummy;
     impl Source for Dummy {

@@ -2,10 +2,12 @@
 //! for this crate, `GIONG-E0700` to `GIONG-E0719` (the `Durable*` variants of
 //! [`giong::error::Code`]), with what happened and how to fix it.
 
+use std::error::Error as StdError;
 use std::fmt;
 use std::io;
 use std::sync::Arc;
 
+use giong::companion::KeptRefusal;
 pub use giong::error::Code;
 
 /// An error from a durable workflow.
@@ -14,6 +16,9 @@ pub struct Error {
     code: Code,
     message: Arc<str>,
     fix: &'static str,
+    /// The refusal of a capability grant that this comes from, for
+    /// [`giong::grant::is_refusal`].
+    refusal: KeptRefusal,
 }
 
 impl Error {
@@ -22,18 +27,44 @@ impl Error {
             code,
             message: message.to_string().into(),
             fix,
+            refusal: KeptRefusal::NONE,
         }
     }
 
-    pub(crate) fn journal(e: impl fmt::Display) -> Self {
-        Error::new(
+    pub(crate) fn journal(e: impl Into<Box<dyn StdError + Send + Sync>>) -> Self {
+        let e = e.into();
+        let failed = Error::new(
             Code::DurableJournal,
             format!("the journal could not be written or read: {e}"),
             "check that the journal's database is reachable and was migrated, or that its file \
              can be written, and that the disk has space. The engine goes on with the workflows \
              it runs once the journal answers again; what was asked for from outside may or may \
              not have been recorded, so ask again with the same id.",
-        )
+        );
+        failed.by(e)
+    }
+
+    /// The same error, which came of `e`.
+    fn by(mut self, e: Box<dyn StdError + Send + Sync>) -> Self {
+        self.refusal = KeptRefusal::of(e);
+        self
+    }
+
+    /// The error for a journal's file that is not opened at all.
+    pub(crate) fn opening(e: io::Error) -> Self {
+        let refusal = e.get_ref().and_then(|e| e.downcast_ref());
+        let refusal = refusal.filter(|_| giong::grant::is_refusal(&e));
+        match refusal.map(giong::error::Error::message) {
+            Some(why) => Error::new(
+                Code::GrantDenied,
+                why,
+                "open the journal outside the grant, or give the grant the directory the file is \
+                 in: .files(directory, Access::ReadWrite). What the journal writes later is \
+                 judged by the grants it was opened under.",
+            )
+            .by(e.into()),
+            None => Error::journal(e),
+        }
     }
 
     pub(crate) fn config(what: impl fmt::Display) -> Self {
@@ -238,7 +269,11 @@ impl fmt::Debug for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl StdError for Error {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        self.refusal.source()
+    }
+}
 
 impl From<Error> for io::Error {
     /// Carries the error inside an [`io::Error`], where
@@ -246,5 +281,27 @@ impl From<Error> for io::Error {
     fn from(e: Error) -> Self {
         let code = e.code;
         io::Error::new(code.kind(), giong::error::Error::wrap(code, e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Part of the API, whatever an error holds.
+    #[test]
+    fn an_error_goes_anywhere() {
+        use std::panic::{RefUnwindSafe, UnwindSafe};
+        fn is<T: Clone + Send + Sync + Unpin + UnwindSafe + RefUnwindSafe>() {}
+        is::<Error>();
+    }
+
+    /// Without giong's `unstable-grants` nothing is refused, and an error is
+    /// no larger for it.
+    #[test]
+    fn an_error_has_room_for_a_refusal_only_where_there_are_grants() {
+        type Rest = (Code, Arc<str>, &'static str);
+        let refusal = size_of::<KeptRefusal>();
+        assert_eq!(size_of::<Error>(), size_of::<Rest>() + refusal);
     }
 }

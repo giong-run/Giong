@@ -650,27 +650,37 @@ fn ask(taker: &Taker, conns: Vec<Incoming>) -> (Arc<Share>, giong::RemoteJoinHan
 /// The listening socket at `path` that old processes hand their connections
 /// to, shared by every accept loop of this process (each gets a duplicate,
 /// as all accept from one queue). Bound once per path.
-pub(crate) fn listener(path: &Path) -> io::Result<UnixListener> {
+///
+/// Under a capability grant the path has to lie in a directory it allows
+/// changing, with no link on the way, and is made absolute, without `..`. The
+/// one returned is what [`join_round`] and [`deal`] know the socket by.
+pub(crate) fn listener(path: &Path) -> io::Result<(UnixListener, PathBuf)> {
+    let entry = giong::companion::EntryAt::new(path, "create")?;
     let mut bound = bound();
-    if let Some(b) = bound.iter().find(|b| b.path == path) {
-        return Ok(UnixListener::from_std(b.listener.try_clone()?));
+    if let Some(b) = bound.iter().find(|b| b.path == entry.real()) {
+        let l = UnixListener::from_std(b.listener.try_clone()?);
+        return Ok((l, b.path.clone()));
     }
     // Bound beside the path, then renamed over it: the path always leads to
     // a process that listens (the old one until the rename).
-    let mut beside = path.as_os_str().to_owned();
-    // SAFETY: plain system call.
-    beside.push(format!(".{}", unsafe { libc::getpid() }));
-    let beside = PathBuf::from(beside);
-    let _ = std::fs::remove_file(&beside);
-    let l = std::os::unix::net::UnixListener::bind(&beside)?;
-    std::fs::rename(&beside, path)?;
+    let l = entry.with(|path| {
+        let mut beside = path.as_os_str().to_owned();
+        // SAFETY: plain system call.
+        beside.push(format!(".{}", unsafe { libc::getpid() }));
+        let beside = PathBuf::from(beside);
+        let _ = std::fs::remove_file(&beside);
+        let l = std::os::unix::net::UnixListener::bind(&beside)?;
+        std::fs::rename(&beside, path)?;
+        Ok(l)
+    })?;
+    let path = entry.real().to_path_buf();
     bound.push(Bound {
-        path: path.to_path_buf(),
+        path: path.clone(),
         listener: l.try_clone()?,
         takers: Vec::new(),
         dealt: 0,
     });
-    Ok(UnixListener::from_std(l))
+    Ok((UnixListener::from_std(l), path))
 }
 
 /// Receives the connections an old process's accept loop sends on
@@ -894,5 +904,64 @@ mod tests {
             assert!(deal(&path, KIND_TCP, batch(3), LONG).await.is_empty());
         });
         assert_eq!(took[1], 1);
+    }
+
+    /// Binding the path removes, makes and renames files there.
+    #[cfg(feature = "unstable-grants")]
+    #[test]
+    fn the_hand_over_path_needs_a_grant() {
+        use giong::error::{code, Code};
+        use giong::grant::{Access, Grant};
+        // A rule names no link, and the directory is behind one on macOS.
+        let tmp = std::env::temp_dir().canonicalize().unwrap();
+        let base = tmp.join(format!("giong-handoff-g-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("in")).unwrap();
+        std::fs::create_dir_all(base.join("out")).unwrap();
+        let (dir, out) = (base.join("in"), base.join("out"));
+        std::fs::write(out.join("victim"), "victim").unwrap();
+        std::os::unix::fs::symlink(&out, dir.join("link")).unwrap();
+        let grant = Grant::builder("one directory")
+            .files(&dir, Access::ReadWrite)
+            .build()
+            .unwrap();
+        let work = async {
+            for path in [out.join("victim"), dir.join("link/victim"), out.join("new")] {
+                let e = listener(&path).map(drop).expect_err("it was bound");
+                assert_eq!(code(&e), Some(Code::GrantDenied), "{e}");
+            }
+            listener(&dir.join("handoff.sock")).map(drop)
+        };
+        giong::block_on(grant.scope(|| work)).unwrap();
+        assert_eq!(std::fs::read(out.join("victim")).unwrap(), b"victim");
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// The socket is bound, and moved into place, in the directory the grant
+    /// was built for, also when another directory has taken its name.
+    #[cfg(feature = "unstable-grants")]
+    #[test]
+    fn the_hand_over_socket_is_bound_where_it_was_granted() {
+        use giong::grant::{Access, Grant};
+        // A rule names no link, and the directory is behind one on macOS.
+        let tmp = std::env::temp_dir().canonicalize().unwrap();
+        let base = tmp.join(format!("giong-handoff-d-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("run")).unwrap();
+        let (dir, moved) = (base.join("run"), base.join("moved"));
+        let grant = Grant::builder("one directory")
+            .files(&dir, Access::ReadWrite)
+            .build()
+            .unwrap();
+        std::fs::rename(&dir, &moved).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        let work = async { listener(&dir.join("handoff.sock")).map(drop) };
+        giong::block_on(grant.scope(|| work)).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let names = std::fs::read_dir(&moved).unwrap();
+        let names: Vec<_> = names.map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["handoff.sock"]);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

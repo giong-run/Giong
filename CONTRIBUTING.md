@@ -105,7 +105,7 @@ cd ../giong-redis && cargo +nightly fuzz run replies       # also: connection, u
 cd ../giong-web && cargo +nightly fuzz run request         # also: routes
 cd ../giong-tls && cargo +nightly fuzz run ktls_records    # record framing and handshake messages around kernel TLS; also: records, key_shares, mlkem_reference
 cd ../giong-mcp && cargo +nightly fuzz run request         # the MCP server's checks and dispatch
-cd .. && cargo +nightly fuzz run dns_response              # also: resolv_conf (the core crate's resolver)
+cd .. && cargo +nightly fuzz run dns_response              # also: resolv_conf (the core crate's resolver), grant_rules
 ```
 
 Starting inputs are in each `fuzz/seeds/`; what the targets check is in each crate's

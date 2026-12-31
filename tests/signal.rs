@@ -183,3 +183,39 @@ fn a_sigterm_listener_and_shutdown_on_signals_work_together() {
         timeout(Duration::from_secs(5), early.recv()).await.unwrap();
     });
 }
+
+/// The thread that tells the listeners serves them all: a waker that panics
+/// costs none of the others its signal.
+#[test]
+fn a_waker_that_panics_costs_no_other_listener_its_signal() {
+    use std::sync::mpsc::{channel, Sender};
+    use std::sync::Arc;
+    use std::task::{Context, Wake, Waker};
+
+    /// Says that it was called, or panics.
+    struct Told(Option<Sender<()>>);
+    impl Wake for Told {
+        fn wake(self: Arc<Self>) {
+            let told = self.0.as_ref().expect("a listener's waker");
+            told.send(()).unwrap();
+        }
+    }
+
+    let (tx, rx) = channel();
+    let mut listeners = [None, Some(tx)].map(|told| {
+        let listener = signal::listen(SignalKind::CHILD).unwrap();
+        (listener, Waker::from(Arc::new(Told(told))))
+    });
+    for _ in 0..2 {
+        for (listener, waker) in &mut listeners {
+            let polled = listener.poll_recv(&mut Context::from_waker(waker));
+            assert!(polled.is_pending());
+        }
+        raise(libc::SIGCHLD);
+        rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        for (listener, waker) in &mut listeners {
+            let polled = listener.poll_recv(&mut Context::from_waker(waker));
+            assert!(polled.is_ready());
+        }
+    }
+}

@@ -10,6 +10,7 @@ use std::rc::{Rc, Weak};
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
+use giong::companion::MadeUnder;
 use giong::time::Instant;
 use giong::JoinHandle;
 
@@ -144,6 +145,9 @@ struct Inner {
     /// The pool as `giong::observe` sees it; registered by a weak reference,
     /// so it leaves snapshots when the pool is dropped.
     _observed: Rc<Observed>,
+    /// Those of the code that made the pool, which its connections are
+    /// opened under: the pool stands for them, whoever uses it.
+    grants: MadeUnder,
 }
 
 impl Drop for Inner {
@@ -254,6 +258,8 @@ struct State {
     /// with `failing` until then, rather than try again (see
     /// [`connect_backoff`]).
     retry_at: Option<Instant>,
+    /// How often `failing` was set.
+    failures: u64,
     opened: u64,
     /// Attempts to open a connection that failed.
     connect_errors: u64,
@@ -809,6 +815,7 @@ impl Pool {
                 max_lifetime: Duration::from_secs(30 * 60),
                 state,
                 _observed: observed,
+                grants: MadeUnder::new(),
             }),
         }
     }
@@ -1025,15 +1032,21 @@ impl Pool {
     /// closed.
     #[cfg(feature = "listen")]
     pub async fn listen(&self, channel: &str) -> Result<Listener, Error> {
-        Listener::open(self.inner.config.clone(), channel).await
+        Listener::open(
+            self.inner.config.clone(),
+            self.inner.grants.clone(),
+            channel,
+        )
+        .await
     }
 
-    /// A connection with the pool's settings, outside the pool and its size:
-    /// giong-durable renews its lease on one when every connection of the
-    /// pool is taken.
+    /// A connection with the pool's settings, outside the pool and its size
+    /// and under its grants: giong-durable renews its lease on one when every
+    /// connection of the pool is taken.
     #[doc(hidden)]
     pub async fn connect_outside(&self) -> Result<Client, Error> {
-        Client::connect(&self.inner.config).await
+        let connect = Client::connect(&self.inner.config);
+        self.inner.grants.run(connect).await
     }
 
     /// Takes a connection for this task alone, for a transaction, session
@@ -1242,15 +1255,16 @@ impl Pool {
             pool: self.clone(),
             to: to.clone(),
         };
-        // Outside the budget of the task that needs it first: every task of
-        // the worker shares the connection.
-        let task = giong::budget::outside(|| giong::spawn(attempt.run()));
+        // Outside the budget and the capability grants of the task that needs it
+        // first: every task of the worker shares the connection.
+        let start = || giong::budget::outside(|| giong::spawn(attempt.run()));
+        let task = self.inner.grants.call(start);
         let mut opening = Opening(task);
         poll_fn(|cx| {
             if let Some(result) = to.result.take() {
                 return Poll::Ready(result.map(Some));
             }
-            to.waker.set(Some(cx.waker().clone()));
+            to.waker.set(Some(giong::companion::kept_waker(cx.waker())));
             Pin::new(&mut opening.0).poll(cx).map(|ended| match ended {
                 Ok(()) => Ok(None),
                 Err(e) => match e.try_into_panic() {
@@ -1280,7 +1294,13 @@ impl Pool {
             return;
         };
         st.connect_errors += 1;
+        // Says nothing about the server, and is not for the tasks that wait or
+        // come next to be told.
+        if giong::grant::is_refusal(e) {
+            return;
+        }
         st.failing = Some(e.clone());
+        st.failures += 1;
         st.failures_in_row = st.failures_in_row.saturating_add(1);
         st.retry_at = Some(Instant::now() + connect_backoff(st.failures_in_row));
     }
@@ -1331,7 +1351,9 @@ impl Pool {
         let idle_timeout = self.inner.idle_timeout;
         let period = (self.inner.idle_timeout.min(self.inner.max_lifetime) / 4)
             .clamp(Duration::from_millis(50), Duration::from_secs(30));
-        giong::budget::outside(|| giong::spawn(reap(state, idle_timeout, period)));
+        let reap = reap(state, idle_timeout, period);
+        let start = || giong::budget::outside(|| giong::spawn(reap));
+        self.inner.grants.call(start);
     }
 
     /// Runs `decide` until it hands out a connection (`Ok`), or a new one is
@@ -1351,7 +1373,7 @@ impl Pool {
         // Failed attempts to open a connection so far: when one fails while
         // this task waits, and the pool has no connection open to wait for,
         // the task fails with its error rather than try again at once.
-        let mut failed_before = self.inner.state.borrow().connect_errors;
+        let mut failed_before = self.inner.state.borrow().failures;
         loop {
             if let Some(ticket) = ticket {
                 self.let_called_look(ticket).await;
@@ -1359,7 +1381,7 @@ impl Pool {
             let decision = {
                 let mut st = self.inner.state.borrow_mut();
                 let none_open = st.shared.is_empty() && st.taken == 0;
-                if waiting.is_some() && none_open && st.connect_errors != failed_before {
+                if waiting.is_some() && none_open && st.failures != failed_before {
                     if let Some(e) = st.failing.clone() {
                         drop(st);
                         return Err(e);
@@ -1419,7 +1441,7 @@ impl Pool {
                     }
                     // It looks as one that comes now.
                     deadline = Instant::now() + self.inner.wait_timeout;
-                    failed_before = self.inner.state.borrow().connect_errors;
+                    failed_before = self.inner.state.borrow().failures;
                 }
                 Decision::Wait => {
                     let w = waiting.get_or_insert_with(|| Waiting {
@@ -1440,16 +1462,17 @@ impl Pool {
                             cx.waker().wake_by_ref();
                         }
                         let mut st = self.inner.state.borrow_mut();
+                        let waker = giong::companion::kept_waker(cx.waker());
                         match w.id {
                             Some(id) => {
-                                st.queue_shared(id, cx.waker().clone());
+                                st.queue_shared(id, waker);
                                 w.queued = true;
                                 if st.shared_waiters.front().map(|w| w.id) != w.id {
                                     return Poll::Pending;
                                 }
                             }
                             None if behind.is_some() => {}
-                            None => st.get_waiters.push(cx.waker().clone()),
+                            None => st.get_waiters.push(waker),
                         }
                         // A connection kept busy only by requests whose tasks
                         // stopped waiting (a timeout dropped them) frees up
@@ -1503,7 +1526,7 @@ async fn reap(state: Weak<RefCell<State>>, idle_timeout: Duration, period: Durat
             if st.stopped {
                 return Poll::Ready(true);
             }
-            st.reaper_waker = Some(cx.waker().clone());
+            st.reaper_waker = Some(giong::companion::kept_waker(cx.waker()));
             drop(st);
             sleep.as_mut().poll(cx).map(|()| false)
         })

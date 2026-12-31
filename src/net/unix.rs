@@ -34,7 +34,7 @@ use crate::error::{raise, Code};
 // sockets: Linux only for now.
 #[cfg(target_os = "linux")]
 use {
-    super::fds::{self, PeerCred, To},
+    super::fds::{self, Peer, PeerCred, To},
     super::room::{self, Lookouts},
     super::{close_socket, os_err, MultiSlot},
     crate::driver::{Io, MultiKind},
@@ -90,43 +90,155 @@ fn connect_socket(_nonblocking: bool) -> io::Result<crate::sys::socket::Socket> 
     new_socket()
 }
 
-/// Checks connecting or sending to the Unix socket at `path` against the
-/// capability grant in force.
-#[cfg(feature = "unstable-grants")]
-fn grant_peer_path(path: &Path) -> io::Result<()> {
-    crate::grant::check(&crate::grant::Effect::ConnectUnix(path))
+/// The address of the peer at `path` for the kernel, once the capability
+/// grant in force allows it. Takes the path, which the future of who sends or
+/// connects then does not keep.
+#[cfg(target_os = "linux")]
+fn peer_at(path: impl AsRef<Path>) -> io::Result<Peer> {
+    let path = path.as_ref();
+    #[cfg(feature = "unstable-grants")]
+    if let Some(plain) = crate::grant::unix_peer(path)? {
+        return Peer::beneath(&plain, path);
+    }
+    Ok(SockAddr::unix(path)?.into())
 }
 
-/// [`grant_peer_path`] for an address: an abstract or unnamed one is
-/// checked under a name no rule can match.
-#[cfg(feature = "unstable-grants")]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn grant_peer_addr(addr: &UnixSocketAddr) -> io::Result<()> {
-    let path = addr
-        .as_pathname()
-        .unwrap_or(Path::new("(an abstract Unix address)"));
-    grant_peer_path(path)
+/// As on Linux. macOS and Windows have no name for a socket file that is
+/// open: between the look at the path and the connect a link can still take
+/// its place.
+#[cfg(not(target_os = "linux"))]
+fn peer_at(path: impl AsRef<Path>) -> io::Result<crate::sys::socket::SockAddr> {
+    let path = path.as_ref();
+    #[cfg(feature = "unstable-grants")]
+    if let Some(plain) = crate::grant::unix_peer(path)? {
+        #[cfg(unix)]
+        crate::fs::no_link_at(&plain, path)?;
+        return socket_addr(&plain);
+    }
+    socket_addr(path)
 }
 
-/// Checks creating the socket file `path` (binding) against the
-/// capability grant in force: an operation by path that writes.
-#[cfg(feature = "unstable-grants")]
-fn grant_bind_path(path: &Path) -> io::Result<()> {
-    crate::grant::check(&crate::grant::Effect::Path {
-        path,
-        write: true,
-        what: "bind a Unix socket at",
-    })
+/// [`peer_at`] an address, which may be an abstract one: no rule names
+/// those.
+#[cfg(target_os = "linux")]
+fn peer_of(addr: &UnixSocketAddr) -> io::Result<Peer> {
+    #[cfg(feature = "unstable-grants")]
+    if crate::grant::active() {
+        match addr.as_pathname() {
+            Some(path) => return peer_at(path),
+            None => crate::grant::refuse_abstract("connect to")?,
+        }
+    }
+    Ok(fds::sock_addr(addr)?.into())
 }
 
-/// [`grant_bind_path`] for an address.
+/// [`peer_of`] the address of a datagram socket, which can be that of a sender.
+/// One that names a descriptor of the thread that bound it (see
+/// [`grant_bind`]) would lead to whatever is open here by that number.
+#[cfg(target_os = "linux")]
+fn answer_to(addr: &UnixSocketAddr) -> io::Result<Peer> {
+    if addr.as_pathname().is_some_and(fds::bound_by_descriptor) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the socket at that address was bound under a capability grant, and its address says \
+             nothing outside the thread that bound it: to get answers, bind it outside the grant",
+        ));
+    }
+    peer_of(addr)
+}
+
+/// The address a socket was asked to be bound to, where the kernel knows it
+/// by another (see [`grant_bind`]).
 #[cfg(feature = "unstable-grants")]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn grant_bind_addr(addr: &UnixSocketAddr) -> io::Result<()> {
-    let path = addr
-        .as_pathname()
-        .unwrap_or(Path::new("(an abstract Unix address)"));
-    grant_bind_path(path)
+pub(super) type Asked = Option<UnixSocketAddr>;
+#[cfg(not(feature = "unstable-grants"))]
+#[derive(Default)]
+pub(super) struct Asked(());
+
+/// Binds `sock` to `path`: creates the socket file there.
+#[cfg(unix)]
+fn bind_to(sock: &Socket, path: &Path) -> io::Result<Asked> {
+    #[cfg(feature = "unstable-grants")]
+    {
+        if !crate::grant::is_abstract(path) {
+            crate::sandbox::check_made(BIND, path)?;
+        }
+        if crate::grant::active() {
+            return grant_bind(sock, path);
+        }
+    }
+    sock.bind(&socket_addr(path)?)?;
+    Ok(Asked::default())
+}
+
+/// [`bind_to`] an address, which may be an abstract one.
+#[cfg(target_os = "linux")]
+fn bind_to_addr(sock: &Socket, addr: &UnixSocketAddr) -> io::Result<Asked> {
+    if let Some(path) = addr.as_pathname() {
+        return bind_to(sock, path);
+    }
+    #[cfg(feature = "unstable-grants")]
+    if crate::grant::active() {
+        crate::grant::refuse_abstract(BIND)?;
+    }
+    sock.bind(&fds::sock_addr(addr)?)?;
+    Ok(Asked::default())
+}
+
+#[cfg(all(unix, feature = "unstable-grants"))]
+const BIND: &str = "bind a Unix socket at";
+
+/// How long the name of a socket file can be under a grant, in bytes, whatever
+/// the number of the descriptor that names its directory: an address has room
+/// for 107, and `/proc/thread-self/fd/12345/` takes 27.
+#[cfg(all(target_os = "linux", feature = "unstable-grants"))]
+const NAME_FITS: usize = 80;
+
+/// [`bind_to`] under a capability grant: the directory the file appears in
+/// must be reached beneath a granted one without following links.
+///
+/// `bind` takes a path and no directory. So the path it gets names the open
+/// directory by its descriptor: whatever other work does to the directories on
+/// the way meanwhile, the file appears in the one that was checked. The kernel
+/// keeps that path as the socket's address, which its peers see.
+#[cfg(all(unix, feature = "unstable-grants"))]
+fn grant_bind(sock: &Socket, given: &Path) -> io::Result<Asked> {
+    if crate::grant::is_abstract(given) {
+        crate::grant::refuse_abstract(BIND)?;
+        sock.bind(&socket_addr(given)?)?;
+        return Ok(None);
+    }
+    let path = &*crate::grant::absolute(given)?;
+    let Some(beneath) = crate::grant::place(path, crate::grant::Reach::Entry, BIND)? else {
+        sock.bind(&socket_addr(given)?)?;
+        return Ok(None);
+    };
+    let (dir, entry) = crate::fs::entry_beneath(beneath, path, given, BIND)?;
+    // It may have slashes at its end.
+    let name = entry.as_bytes().split(|&b| b == b'/').next();
+    if matches!(name, Some(b"." | b"..")) {
+        // There is a directory, as the system says too. The path made plain
+        // ends in its name, which another file of that name in it is not.
+        return Err(io::Error::from_raw_os_error(libc::EADDRINUSE));
+    }
+    let plain = &*crate::grant::lexical(path)?;
+    let bind = |path: &Path| match socket_addr(path) {
+        Ok(addr) => sock.bind(&addr),
+        // The rest of `path` leads to the directory, and is short.
+        #[cfg(target_os = "linux")]
+        Err(_) if name.is_some_and(|n| n.len() > NAME_FITS) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the name of the socket is too long: under a grant one of up to {NAME_FITS} bytes \
+                 always fits, however long the path is"
+            ),
+        )),
+        Err(e) => Err(e),
+    };
+    crate::grant::in_open_dir(&dir, plain, given, BIND, bind)?;
+    // The first of the two that an address has room for.
+    let asked = [plain, given].map(UnixSocketAddr::from_pathname);
+    Ok(asked.into_iter().find_map(Result::ok))
 }
 
 /// The address of the socket file `path`.
@@ -137,12 +249,25 @@ fn socket_addr(path: &Path) -> io::Result<SockAddr> {
 
 /// Binds a new socket to `path`.
 #[cfg(unix)]
-fn bind_socket(path: &Path) -> io::Result<Socket> {
+fn bind_socket(path: &Path) -> io::Result<(Socket, Asked)> {
     let sock = new_socket()?;
+    let asked = bind_to(&sock, path)?;
+    Ok((sock, asked))
+}
+
+/// The address `sock` is bound to, or the one it was asked to be bound to
+/// where that is not the same.
+fn bound_addr(
+    asked: &Asked,
+    sock: impl FnOnce() -> io::Result<UnixSocketAddr>,
+) -> io::Result<UnixSocketAddr> {
     #[cfg(feature = "unstable-grants")]
-    grant_bind_path(path)?;
-    sock.bind(&socket_addr(path)?)?;
-    Ok(sock)
+    if let Some(addr) = asked {
+        return Ok(addr.clone());
+    }
+    #[cfg(not(feature = "unstable-grants"))]
+    let Asked(()) = asked;
+    sock()
 }
 
 #[cfg(windows)]
@@ -155,6 +280,7 @@ use super::unix_windows::{bind_socket, local_addr, new_socket, peer_addr, socket
 /// already exists.
 pub struct UnixListener {
     inner: ListenSocket,
+    asked: Asked,
 }
 
 impl UnixListener {
@@ -165,10 +291,11 @@ impl UnixListener {
     /// path of 108 bytes or more (in UTF-8) with
     /// [`Code::UnixPathTooLong`](crate::error::Code::UnixPathTooLong).
     pub fn bind<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-        let sock = bind_socket(path.as_ref())?;
+        let (sock, asked) = bind_socket(path.as_ref())?;
         sock.listen(4096)?;
         Ok(Self {
             inner: ListenSocket::new(sock),
+            asked,
         })
     }
 
@@ -178,12 +305,11 @@ impl UnixListener {
     #[cfg(target_os = "linux")]
     pub fn bind_addr(addr: &SocketAddr) -> io::Result<Self> {
         let sock = new_socket()?;
-        #[cfg(feature = "unstable-grants")]
-        grant_bind_addr(addr)?;
-        sock.bind(&fds::sock_addr(addr)?)?;
+        let asked = bind_to_addr(&sock, addr)?;
         sock.listen(4096)?;
         Ok(Self {
             inner: ListenSocket::new(sock),
+            asked,
         })
     }
 
@@ -195,12 +321,13 @@ impl UnixListener {
         let sock = unsafe { Socket::from_raw_fd(listener.into_raw_fd()) };
         Self {
             inner: ListenSocket::new(sock),
+            asked: Asked::default(),
         }
     }
 
     /// The address this listener is bound to.
     pub fn local_addr(&self) -> io::Result<UnixSocketAddr> {
-        local_addr(self.inner.socket())
+        bound_addr(&self.asked, || local_addr(self.inner.socket()))
     }
 
     /// Waits for the next incoming connection.
@@ -292,10 +419,8 @@ impl UnixStream {
     /// On Windows, a path of 108 bytes or more (in UTF-8) fails with
     /// [`Code::UnixPathTooLong`](crate::error::Code::UnixPathTooLong).
     pub async fn connect<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-        #[cfg(feature = "unstable-grants")]
-        grant_peer_path(path.as_ref())?;
-        let addr = socket_addr(path.as_ref())?;
-        let inner = StreamSocket::connect_new(connect_socket, addr).await?;
+        let peer = peer_at(path)?;
+        let inner = StreamSocket::connect_new(connect_socket, peer).await?;
         Ok(Self::wrap(inner))
     }
 
@@ -305,10 +430,8 @@ impl UnixStream {
     /// Cancel safe, as [`connect`](Self::connect).
     #[cfg(target_os = "linux")]
     pub async fn connect_addr(addr: &SocketAddr) -> io::Result<Self> {
-        #[cfg(feature = "unstable-grants")]
-        grant_peer_addr(addr)?;
-        let addr = fds::sock_addr(addr)?;
-        let inner = StreamSocket::connect_new(connect_socket, addr).await?;
+        let peer = peer_of(addr)?;
+        let inner = StreamSocket::connect_new(connect_socket, peer).await?;
         Ok(Self::wrap(inner))
     }
 
@@ -633,6 +756,7 @@ pub struct UnixDatagram {
     sock: ManuallyDrop<Socket>,
     /// Never armed: `close_socket` takes one.
     slot: MultiSlot,
+    asked: Asked,
     /// Say when a receiver that is full has room.
     pub(super) lookouts: Lookouts,
     _not_send: PhantomData<*const ()>,
@@ -644,6 +768,7 @@ impl UnixDatagram {
         Self {
             sock: ManuallyDrop::new(sock),
             slot: MultiSlot::new(MultiKind::Recv),
+            asked: Asked::default(),
             lookouts: Lookouts::default(),
             _not_send: PhantomData,
         }
@@ -673,20 +798,20 @@ impl UnixDatagram {
     /// [`UnixListener::bind`], fails with `AddrInUse` if the file exists.
     pub fn bind<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let new = Self::new_socket()?;
-        #[cfg(feature = "unstable-grants")]
-        grant_bind_path(path.as_ref())?;
-        new.0.bind(&SockAddr::unix(path)?)?;
-        Ok(Self::wrap_new(new))
+        let asked = bind_to(&new.0, path.as_ref())?;
+        let mut bound = Self::wrap_new(new);
+        bound.asked = asked;
+        Ok(bound)
     }
 
     /// Binds to `addr`: a path, or on Linux an abstract name (see
     /// [`UnixListener::bind_addr`]).
     pub fn bind_addr(addr: &SocketAddr) -> io::Result<Self> {
         let new = Self::new_socket()?;
-        #[cfg(feature = "unstable-grants")]
-        grant_bind_addr(addr)?;
-        new.0.bind(&fds::sock_addr(addr)?)?;
-        Ok(Self::wrap_new(new))
+        let asked = bind_to_addr(&new.0, addr)?;
+        let mut bound = Self::wrap_new(new);
+        bound.asked = asked;
+        Ok(bound)
     }
 
     /// A socket bound to no address, for sending. Peers see it as unnamed
@@ -710,16 +835,18 @@ impl UnixDatagram {
     /// Sets the only peer this socket sends to and receives from. Never
     /// waits: a datagram connect only records the address.
     pub fn connect<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
-        #[cfg(feature = "unstable-grants")]
-        grant_peer_path(path.as_ref())?;
-        self.sock.connect(&SockAddr::unix(path)?)
+        self.connect_to(peer_at(path)?)
     }
 
-    /// [`connect`](Self::connect) to a path or an abstract name.
+    /// [`connect`](Self::connect) to a path or an abstract name. The same
+    /// addresses are errors as in [`send_to_addr`](Self::send_to_addr).
     pub fn connect_addr(&self, addr: &SocketAddr) -> io::Result<()> {
-        #[cfg(feature = "unstable-grants")]
-        grant_peer_addr(addr)?;
-        self.sock.connect(&fds::sock_addr(addr)?)
+        self.connect_to(answer_to(addr)?)
+    }
+
+    fn connect_to(&self, peer: Peer) -> io::Result<()> {
+        let res = self.sock.connect(peer.addr());
+        res.map_err(|e| peer.explain(e))
     }
 
     /// Sends `buf` as one message to the connected peer. Returns its length.
@@ -760,18 +887,16 @@ impl UnixDatagram {
         buf: B,
         path: P,
     ) -> (io::Result<usize>, B) {
-        #[cfg(feature = "unstable-grants")]
-        if let Err(e) = grant_peer_path(path.as_ref()) {
-            return (Err(e), buf);
-        }
-        match SockAddr::unix(path) {
+        match peer_at(path) {
             Ok(to) => fds::send(self.as_raw_fd(), buf, &[], To::Addr(&to, &self.lookouts)).await,
             Err(e) => (Err(e), buf),
         }
     }
 
     /// Sends `buf` as one message to `addr`, such as an address
-    /// [`recv_from`](Self::recv_from) returned.
+    /// [`recv_from`](Self::recv_from) returned. That of a socket which was
+    /// bound under a capability grant is an error (`InvalidInput`): it says
+    /// nothing to anyone else.
     ///
     /// Not cancel safe, as [`send`](Self::send).
     pub async fn send_to_addr<B: IoBuf>(
@@ -779,11 +904,7 @@ impl UnixDatagram {
         buf: B,
         addr: &SocketAddr,
     ) -> (io::Result<usize>, B) {
-        #[cfg(feature = "unstable-grants")]
-        if let Err(e) = grant_peer_addr(addr) {
-            return (Err(e), buf);
-        }
-        match fds::sock_addr(addr) {
+        match answer_to(addr) {
             Ok(to) => fds::send(self.as_raw_fd(), buf, &[], To::Addr(&to, &self.lookouts)).await,
             Err(e) => (Err(e), buf),
         }
@@ -851,11 +972,7 @@ impl UnixDatagram {
         fds: &[BorrowedFd<'_>],
         path: P,
     ) -> (io::Result<usize>, B) {
-        #[cfg(feature = "unstable-grants")]
-        if let Err(e) = grant_peer_path(path.as_ref()) {
-            return (Err(e), buf);
-        }
-        match SockAddr::unix(path) {
+        match peer_at(path) {
             Ok(to) => fds::send(self.as_raw_fd(), buf, fds, To::Addr(&to, &self.lookouts)).await,
             Err(e) => (Err(e), buf),
         }
@@ -883,7 +1000,9 @@ impl UnixDatagram {
 
     /// The address this socket is bound to.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        with_std_datagram(&self.sock, std::os::unix::net::UnixDatagram::local_addr)
+        bound_addr(&self.asked, || {
+            with_std_datagram(&self.sock, std::os::unix::net::UnixDatagram::local_addr)
+        })
     }
 
     /// The address of the connected peer.

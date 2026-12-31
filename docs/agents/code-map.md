@@ -67,7 +67,8 @@ unless the task is about benchmarks.
 | `src/error.rs` | `Code`: every `GIONG-Exxxx` code, of every crate |
 | `src/notify.rs` | the cross-thread wake-up handshakes, model-checked with loom |
 | `src/sandbox.rs`, `src/sandbox/` | `Builder::sandbox`: io_uring restrictions on each worker's ring, Linux 7.0's per-task restrictions and open filters (`linux.rs`), the check `giong::fs` makes before an operation by path, audit mode; `sandbox::seal()`: Landlock (`landlock.rs`) and seccomp (`seccomp.rs`) on every thread, then the self-proof (`seal.rs`, which submits `Io::Probe` on each ring) |
-| `src/grant.rs` | capability grants (`unstable-grants`): `Grant`, the chain of grants a task runs under, the checks the network, `giong::fs` and `Command` make, secrets, the journal of refusals |
+| `src/grant/` | capability grants. In every build, `mod.rs`: `check`, `Effect`, `is_refusal`. With `unstable-grants`, `chain.rs`: `Grant` and its builder, the chain of grants a task runs under, the checks the network, `giong::fs` and `Command` make, secrets, the journal of refusals; `scope.rs`: `Grant::scope`; `text.rs`: rules as text, read and written; `net.rs`: hosts, ranges, and the special and private addresses; `paths.rs`: what a path of a rule may be. Without it, `without.rs`: the same names for giong and its companion crates, which do nothing |
+| `src/companion.rs` | `giong::companion`, hidden: what the companion crates use of the grants, from `chain.rs` or `without.rs` |
 | `src/observe.rs` | `Handle::pulse`, `snapshot`, profiles and `Source`s: what giong-mcp reads |
 | `src/observe/requests.rs` | request tracing: `RequestTrace`, `wait`, `set_route`, `take_requests` |
 | `src/observe/hang.rs` | `Builder::hang_guard`: the thread that reads each worker's pulse, the JSON line on stderr (`GIONG-E0027`), `Handle::hangs()` |

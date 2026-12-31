@@ -5,19 +5,25 @@
 //!
 //! Everything here blocks; it runs on the blocking lane, except the answer
 //! to a check another process ordered.
+//!
+//! Under capability grants the directory is judged by those of the code that
+//! started the client, whoever asks (a handshake is some connection's): what
+//! is written, by [`EntryAt`], and what is read, by [`read`].
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use giong::companion::{Create, EntryAt, Opening};
 use giong_json::{json, Value};
 use giong_tls::sibling::acme::sha256;
 
 /// The files of one state directory.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(super) struct Store {
     dir: PathBuf,
+    grants: giong::companion::MadeUnder,
 }
 
 /// Held by the process that talks to the authority; released when dropped,
@@ -78,19 +84,29 @@ fn time(value: &Value) -> Option<SystemTime> {
 
 /// The file's content, or `None` if there is no such file.
 fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match fs::read(path) {
+    match giong::companion::read_granted(path) {
         Ok(content) => Ok(Some(content)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(io::Error::new(
-            e.kind(),
-            format!("{} cannot be read: {e}", path.display()),
-        )),
+        Err(e) => Err(failed(path, "read", e)),
     }
+}
+
+/// That `path` cannot be `done`, because of `e`: a refusal by a capability
+/// grant says so itself.
+fn failed(path: &Path, done: &str, e: io::Error) -> io::Error {
+    if giong::grant::is_refusal(&e) {
+        return e;
+    }
+    io::Error::new(
+        e.kind(),
+        format!("{} cannot be {done}: {e}", path.display()),
+    )
 }
 
 impl Store {
     pub(super) fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        let grants = giong::companion::MadeUnder::new();
+        Self { dir, grants }
     }
 
     pub(super) fn dir(&self) -> &Path {
@@ -101,26 +117,60 @@ impl Store {
         self.dir.join(format!("{kind}-{id}.{extension}"))
     }
 
-    /// Creates the directory, for its owner alone.
-    fn create(&self) -> io::Result<()> {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&self.dir)
+    /// The lock's file, in the directory, which is created for its owner
+    /// alone if it is not there.
+    fn lock_file(&self) -> io::Result<EntryAt> {
+        let path = self.dir.join("lock");
+        let lock = EntryAt::new(&path, "open for writing");
+        match &lock {
+            Ok(lock) if !lock.held() => {
+                let mut builder = fs::DirBuilder::new();
+                #[cfg(unix)]
+                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+                builder.recursive(true).create(&self.dir)?;
+            }
+            // Beneath a granted directory, one after the other.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let create = |dir: &Path| {
+                    let dir = EntryAt::new(dir, "create the directory")?;
+                    match dir.make_dir(0o700) {
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+                        created => created,
+                    }
+                };
+                let mut missing = Vec::new();
+                for dir in self.dir.ancestors() {
+                    match create(dir) {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => missing.push(dir),
+                        created => {
+                            created?;
+                            break;
+                        }
+                    }
+                }
+                missing.into_iter().rev().try_for_each(create)?;
+                return EntryAt::new(&path, "open for writing");
+            }
+            _ => {}
+        }
+        lock
     }
 
     /// Takes the lock; `None` while another process has it. Creates the
     /// directory again if it was lost.
     pub(super) fn try_lock(&self) -> io::Result<Option<Lock>> {
-        self.create()?;
-        let mut options = OpenOptions::new();
-        options.create(true).truncate(false).write(true);
-        private(&mut options);
-        // Windows: nobody else may open the file while it is open here.
-        #[cfg(windows)]
-        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
-        let file = match options.open(self.dir.join("lock")) {
+        self.grants.call(|| self.try_lock_here())
+    }
+
+    fn try_lock_here(&self) -> io::Result<Option<Lock>> {
+        let lock = self.lock_file()?;
+        let how = Opening {
+            create: Create::IfMissing,
+            mode: PRIVATE,
+            alone: true,
+            ..Opening::WRITE
+        };
+        let file = match lock.open(how) {
             Ok(file) => file,
             // ERROR_SHARING_VIOLATION
             #[cfg(windows)]
@@ -147,39 +197,45 @@ impl Store {
     /// another process, or this one after a crash, sees the old content or
     /// the new.
     fn write(&self, path: &Path, content: &[u8]) -> io::Result<()> {
-        let mut temporary = path.as_os_str().to_owned();
-        temporary.push(".new");
-        let temporary = PathBuf::from(temporary);
-        let written = (|| {
+        let written = || {
+            let entry = EntryAt::new(path, "open for writing")?;
+            let mut temporary = path.as_os_str().to_owned();
+            temporary.push(".new");
+            let temporary = entry.beside(Path::new(&temporary));
             // One left by a crash may have another owner's mode.
-            match fs::remove_file(&temporary) {
+            match temporary.remove() {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
                 _ => {}
             }
-            let mut options = OpenOptions::new();
-            options.create_new(true).write(true);
-            private(&mut options);
-            let mut file = options.open(&temporary)?;
+            let mut file = temporary.open(Opening {
+                create: Create::New,
+                mode: PRIVATE,
+                ..Opening::WRITE
+            })?;
             file.write_all(content)?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&temporary, path)?;
+            temporary.rename(&entry)?;
             // The rename lasts through a power cut once the directory is
             // on the disk; Windows has no such call.
-            #[cfg(unix)]
-            File::open(&self.dir)?.sync_all()?;
-            Ok(())
-        })();
-        written.map_err(|e: io::Error| {
-            io::Error::new(
-                e.kind(),
-                format!("{} cannot be written: {e}", path.display()),
-            )
-        })
+            entry.sync_dir()
+        };
+        self.grants
+            .call(written)
+            .map_err(|e| failed(path, "written", e))
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+        self.grants.call(|| read(path))
+    }
+
+    fn remove(&self, path: &Path) {
+        let remove = || EntryAt::new(path, "remove")?.remove();
+        let _ = self.grants.call(remove);
     }
 
     pub(super) fn account(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
-        read(&self.path("account", id, "pem"))
+        self.read(&self.path("account", id, "pem"))
     }
 
     pub(super) fn save_account(&self, id: &str, key_pem: &str) -> io::Result<()> {
@@ -189,7 +245,7 @@ impl Store {
     /// The certificate's private key and chain, in one PEM file so that
     /// they always belong together.
     pub(super) fn certificate(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
-        read(&self.path("cert", id, "pem"))
+        self.read(&self.path("cert", id, "pem"))
     }
 
     pub(super) fn save_certificate(&self, id: &str, pem: &[u8]) -> io::Result<()> {
@@ -199,21 +255,25 @@ impl Store {
     /// Every certificate in the directory, for a server whose own is not
     /// there yet.
     pub(super) fn all_certificates(&self) -> Vec<Vec<u8>> {
-        let Ok(entries) = fs::read_dir(&self.dir) else {
+        let list = || EntryAt::new(&self.dir.join("cert"), "list")?.names();
+        let Ok(names) = self.grants.call(list) else {
             return Vec::new();
         };
         let is_ours = |name: &str| name.starts_with("cert-") && name.ends_with(".pem");
-        entries
-            .flatten()
-            .filter(|entry| entry.file_name().to_str().is_some_and(is_ours))
-            .filter_map(|entry| fs::read(entry.path()).ok())
+        names
+            .into_iter()
+            .filter_map(|name| name.into_string().ok())
+            .filter(|name| is_ours(name))
+            .filter_map(|name| self.read(&self.dir.join(name)).ok()?)
             .collect()
     }
 
     /// Nothing is known if the file is missing or damaged: a certificate is
     /// then renewed by its own dates.
     pub(super) fn renewal(&self, id: &str) -> io::Result<Renewal> {
-        let content = read(&self.path("cert", id, "json"))?.unwrap_or_default();
+        let content = self
+            .read(&self.path("cert", id, "json"))?
+            .unwrap_or_default();
         let v = giong_json::parse_bytes(&content).unwrap_or(Value::Null);
         let text = |key: &str| v[key].as_str().map(str::to_owned);
         let number = |key: &str| v[key].as_u64().unwrap_or(0).min(1000) as u32;
@@ -251,7 +311,9 @@ impl Store {
 
     /// The order in progress, if a process died with one.
     pub(super) fn pending(&self, id: &str) -> io::Result<Option<Pending>> {
-        let content = read(&self.path("order", id, "json"))?.unwrap_or_default();
+        let content = self
+            .read(&self.path("order", id, "json"))?
+            .unwrap_or_default();
         let Ok(v) = giong_json::parse_bytes(&content) else {
             return Ok(None);
         };
@@ -271,7 +333,7 @@ impl Store {
     }
 
     pub(super) fn forget_pending(&self, id: &str) {
-        let _ = fs::remove_file(self.path("order", id, "json"));
+        self.remove(&self.path("order", id, "json"));
     }
 
     fn answer_path(&self, name: &str) -> PathBuf {
@@ -285,19 +347,14 @@ impl Store {
     }
 
     pub(super) fn answer(&self, name: &str) -> Option<[u8; 32]> {
-        fs::read(self.answer_path(name)).ok()?.try_into().ok()
+        self.read(&self.answer_path(name)).ok()??.try_into().ok()
     }
 
     pub(super) fn forget_answer(&self, name: &str) {
-        let _ = fs::remove_file(self.answer_path(name));
+        self.remove(&self.answer_path(name));
     }
 }
 
-/// A new file is readable and writable by its owner alone. (On Windows it
-/// has the rights of its directory.)
-fn private(options: &mut OpenOptions) {
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(options, 0o600);
-    #[cfg(not(unix))]
-    let _ = options;
-}
+/// The mode of a new file: readable and writable by its owner alone. (On
+/// Windows it has the rights of its directory.)
+const PRIVATE: u32 = 0o600;

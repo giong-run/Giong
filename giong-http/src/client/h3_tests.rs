@@ -379,8 +379,8 @@ fn an_early_get_goes_out_in_the_datagram_that_opens_its_connection() {
         }
         // There without an answer: it has early data.
         let origins = second.shared.h3.origins.borrow();
-        let slot = origins.values().next();
-        assert!(matches!(slot, Some(super::H3Slot::Open(_))));
+        let slot = origins.values().flatten().next();
+        assert!(slot.is_some_and(|slot| slot.open().is_some()));
         // A GET alone is some hundred bytes. (After a second without an answer
         // the client sends the whole again.)
         assert!(sizes.iter().all(|n| *n == 1200), "{sizes:?}");
@@ -407,6 +407,36 @@ fn a_burst_of_requests_shares_one_connection() {
         }
         assert_eq!(total, 20 * 4 + 20 * 17);
         assert_eq!(PEERS.with(|p| p.borrow().len()), 1);
+    });
+}
+
+/// So does one after the connection was closed, which is not kept beside the
+/// new one.
+#[test]
+fn a_burst_after_the_connection_closed_shares_one_too() {
+    run(|| async {
+        let (url, client) = served();
+        // How many are open, and how many are kept.
+        let kept = || {
+            let origins = client.shared.h3.origins.borrow();
+            let slots: Vec<_> = origins.values().flatten().collect();
+            (slots.iter().filter_map(|s| s.open()).count(), slots.len())
+        };
+        for _ in 0..3 {
+            let tasks: Vec<_> = (0..10)
+                .map(|_| giong::spawn(client.get(&format!("{url}/")).send()))
+                .collect();
+            for task in tasks {
+                assert_eq!(task.await.unwrap().unwrap().status(), 200);
+            }
+            assert_eq!(kept(), (1, 1));
+            for slot in client.shared.h3.origins.borrow().values().flatten() {
+                slot.open().unwrap().conn.close();
+            }
+            while kept().0 > 0 {
+                giong::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
     });
 }
 
@@ -569,18 +599,22 @@ fn a_request_the_server_rejected_unprocessed_is_sent_again() {
 
 /// A server that rejects its first request with H3_REQUEST_REJECTED,
 /// before or after reading it to its end, then answers the next with the
-/// length of its body.
-fn rejects_first(endpoint: Endpoint, read_first: bool) {
+/// length of its body. Says how many requests it took so far.
+fn rejects_first(endpoint: Endpoint, read_first: bool) -> Rc<Cell<u32>> {
+    let requests = Rc::new(Cell::new(0));
+    let took = requests.clone();
     drop(giong::spawn(async move {
         let conn = endpoint.accept().await.unwrap();
         let _control = control(&conn).await;
         let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        took.set(1);
         if read_first {
             let _ = recv.read_to_end(1 << 20).await;
         }
         send.reset(0x10b);
         recv.stop(0x10b);
         while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+            took.set(took.get() + 1);
             let bytes = recv.read_to_end(1 << 20).await.unwrap_or_default();
             // The HEADERS frame, then the body's DATA frames.
             let mut rest = &bytes[..];
@@ -598,17 +632,21 @@ fn rejects_first(endpoint: Endpoint, read_first: bool) {
             let _ = send.finish();
         }
     }));
+    requests
 }
 
 #[test]
 fn a_streamed_request_rejected_before_its_body_was_taken_is_sent_again() {
     run(|| async {
         let (endpoint, url, client) = pair();
-        rejects_first(endpoint, false);
+        let requests = rejects_first(endpoint, false);
         let (request, body) = client.post(&format!("{url}/")).streamed_body();
         let producer = giong::spawn(async move {
-            // After the rejection: the source is still whole.
-            giong::time::sleep(Duration::from_millis(100)).await;
+            // After the client met the rejection, for it sends the request
+            // again: the source is still whole.
+            while requests.get() < 2 {
+                giong::time::sleep(Duration::from_millis(1)).await;
+            }
             body.send("abc").await.unwrap();
         });
         let res = request.send().await.unwrap();
@@ -1863,6 +1901,75 @@ fn a_client_that_is_dropped_closes_its_connections() {
     });
 }
 
+/// A request has a connection opened that others wait for, and its capability
+/// grants refuse it: that says nothing about the server. The others may be
+/// under other grants and are not told, and an alternative is as good as it
+/// was.
+#[cfg(feature = "unstable-grants")]
+#[test]
+fn a_refusal_by_a_grant_is_kept_for_nobody() {
+    use super::{Alternative, Error, Gate, H3Opening, H3Slot, H3State};
+    use giong::grant::{check, Effect, Grant};
+    use std::io;
+    use std::time::Instant;
+
+    run(|| async {
+        let (endpoint, url, client) = pair();
+        drop(giong::spawn(async move {
+            Server::new().serve_h3(endpoint, App).await
+        }));
+        let url = format!("{url}/");
+        let origin = super::Url::parse(&url).unwrap().origin();
+        let nothing = Grant::builder("nothing").build().unwrap();
+        let ask = async { check(Effect::connect(([192, 0, 2, 1], 443).into())) };
+        let refusal = nothing.scope(|| ask).await.unwrap_err();
+        let failure = io::ErrorKind::ConnectionRefused.into();
+        for (e, told) in [(failure, true), (refusal, false)] {
+            let opening = H3Opening {
+                client: client.clone(),
+                origin: origin.clone(),
+                only: None,
+                gate: Rc::new(Gate::default()),
+            };
+            let slot = H3Slot {
+                only: None,
+                state: H3State::Opening(opening.gate.clone()),
+            };
+            let origins = &client.shared.h3.origins;
+            origins.borrow_mut().insert(origin.clone(), vec![slot]);
+            let mut waits = Box::pin(client.get(&url).send());
+            assert!(polled_once(&mut waits).await);
+            opening.ended(Err(Error::io(ErrorKind::Connect, "cannot connect", e)));
+            // Not told, it has a connection opened itself.
+            assert_eq!(waits.await.is_err(), told);
+        }
+
+        let quic = &client.shared.config.http3.as_ref().unwrap().quic;
+        let origin = super::Url::parse("https://service.test/").unwrap().origin();
+        let refused = nothing.scope(|| async { Ok::<_, io::Error>(Client::new()) });
+        let nowhere = Some((Vec::new(), Duration::ZERO));
+        let clients = [
+            (refused.await.unwrap(), None, false),
+            (Client::new(), nowhere, true),
+        ];
+        for (client, leads, broken) in clients {
+            let known = Alternative {
+                port: 443,
+                until: Instant::now() + Duration::from_secs(60),
+                broken_until: None,
+            };
+            let alternatives = &client.shared.h3.alternatives;
+            alternatives.borrow_mut().insert(origin.clone(), known);
+            let within = Duration::from_secs(20);
+            let opened = client.h3_open_usable(quic, &origin, 443, within, leads);
+            let e = opened.await.map(drop).unwrap_err();
+            assert_eq!(giong::grant::is_refusal(&e), !broken, "{e}");
+            let until = alternatives.borrow()[&origin].broken_until;
+            assert_eq!(until.is_some(), broken);
+        }
+    });
+}
+
 /// Finding HTTP/3 through `Alt-Svc`: the origin is an HTTPS server over
 /// TCP that says where its HTTP/3 is.
 #[cfg(feature = "tls")]
@@ -1879,6 +1986,20 @@ mod alt_svc {
     /// also be the limit of the connects that must succeed, and those take
     /// ten times as long on a crowded machine as on a quiet one.
     fn origin(alt_svc: impl Fn(u16) -> String + 'static, h3: bool) -> (String, Client) {
+        let serve = |endpoint| {
+            drop(giong::spawn(async move {
+                Server::new().serve_h3(endpoint, App).await
+            }))
+        };
+        let (url, client) = origin_with(alt_svc, h3.then_some(serve));
+        (url, client.build())
+    }
+
+    /// The same with another server behind the port, or none.
+    fn origin_with(
+        alt_svc: impl Fn(u16) -> String + 'static,
+        h3: Option<impl FnOnce(Endpoint)>,
+    ) -> (String, ClientBuilder) {
         let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
         let (pem, key_pem) = (cert.cert.pem(), cert.key_pair.serialize_pem());
         let der = cert.cert.der().clone();
@@ -1900,16 +2021,14 @@ mod alt_svc {
         client_tls.alpn_protocols = vec![b"h3".to_vec()];
 
         // HTTP/3 on a UDP port, or a UDP port where nothing answers.
-        let udp_port = if h3 {
+        let udp_port = if let Some(serve) = h3 {
             let endpoint = Endpoint::server(
                 "127.0.0.1:0".parse().unwrap(),
                 ServerConfig::new(server_tls).unwrap(),
             )
             .unwrap();
             let port = endpoint.local_addr().unwrap().port();
-            drop(giong::spawn(async move {
-                Server::new().serve_h3(endpoint, App).await
-            }));
+            serve(endpoint);
             port
         } else {
             let silent = giong::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1925,16 +2044,19 @@ mod alt_svc {
         let addr = listener.local_addr().unwrap();
         let value = alt_svc(udp_port);
         drop(giong::spawn(async move {
-            let handler = move |_: Request| {
+            let handler = move |req: Request| {
                 let value = value.clone();
-                async move { Response::text("over TCP").header("alt-svc", value) }
+                async move {
+                    Response::text("over TCP")
+                        .header("alt-svc", value)
+                        .header("x-length", req.body().len().to_string())
+                }
             };
             Server::new().serve_tls(listener, acceptor, handler).await
         }));
         let client = Client::builder()
             .tls(TlsConnector::with_root_pem(pem.as_bytes()).unwrap())
-            .http3(ClientConfig::new(client_tls).unwrap())
-            .build();
+            .http3(ClientConfig::new(client_tls).unwrap());
         (format!("https://{addr}"), client)
     }
 
@@ -1987,6 +2109,74 @@ mod alt_svc {
             }
             let took = started.elapsed();
             assert!(took < ALTERNATIVE_TIMEOUT, "{took:?}");
+        });
+    }
+
+    /// A server that answers one request over HTTP/3 and stops: it closes the
+    /// connection under the next one, or says that it goes away and rejects
+    /// it, and takes no other connection.
+    fn stops(endpoint: Endpoint, rejects: bool) {
+        drop(giong::spawn(async move {
+            let conn = endpoint.accept().await.unwrap();
+            drop(endpoint);
+            let mut control = control(&conn).await;
+            let mut send = request(&conn).await;
+            send.write_all(&headers(Some(200), &[])).await.unwrap();
+            send.finish().unwrap();
+            while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                if !rejects {
+                    return conn.close(0x100, b"");
+                }
+                // What comes after it is on the way already.
+                let _ = control.write_all(&goaway(4)).await;
+                send.reset(0x10b);
+                recv.stop(0x10b);
+            }
+        }));
+    }
+
+    #[test]
+    fn a_request_that_http3_leaves_unanswered_goes_over_tcp() {
+        run(|| async {
+            for rejects in [false, true] {
+                let known = || async move {
+                    let serve = move |endpoint| stops(endpoint, rejects);
+                    let (url, client) =
+                        origin_with(|port| format!("h3=\":{port}\"; ma=60"), Some(serve));
+                    let (url, client) = (format!("{url}/"), client.build());
+                    for version in [Version::Http2, Version::Http3] {
+                        let res = client.get(&url).send().await.unwrap();
+                        assert_eq!(res.version(), version);
+                    }
+                    (url, client)
+                };
+                let answered = |res: crate::client::Response, length| {
+                    assert_eq!(res.version(), Version::Http2);
+                    assert_eq!(res.header("x-length"), Some(length));
+                };
+                let (url, client) = known().await;
+                answered(client.get(&url).send().await.unwrap(), "0");
+                if !rejects {
+                    continue;
+                }
+                // Nothing of it was processed: whatever its method, and with
+                // its body, one written meanwhile too.
+                let (url, client) = known().await;
+                answered(client.post(&url).body("once").send().await.unwrap(), "4");
+                let (url, client) = known().await;
+                let (request, body) = client.post(&url).streamed_body();
+                let writes = giong::spawn(async move {
+                    // Once HTTP/3 is given up: nothing was taken before.
+                    let gone = |a: &super::super::Alternative| a.broken_until.is_some();
+                    let known = &client.shared.h3.alternatives;
+                    while !known.borrow().values().any(gone) {
+                        giong::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    body.send("in pieces").await.unwrap();
+                });
+                answered(request.send().await.unwrap(), "9");
+                writes.await.unwrap();
+            }
         });
     }
 
@@ -2384,11 +2574,8 @@ fn an_opening_goes_on_while_a_request_waits_for_it() {
         let url = format!("{url}/");
         let opening = |client: &Client| {
             let origins = client.shared.h3.origins.borrow();
-            let slot = origins.values().next();
-            slot.map(|slot| match slot {
-                super::H3Slot::Opening(gate) => Rc::as_ptr(gate),
-                super::H3Slot::Open(_) => panic!("nobody accepts yet"),
-            })
+            let slot = origins.values().flatten().next();
+            slot.map(|slot| Rc::as_ptr(slot.opening().expect("nobody accepts yet")))
         };
         let mut waiting: Vec<_> = (0..3).map(|_| Box::pin(client.get(&url).send())).collect();
         for request in &mut waiting {

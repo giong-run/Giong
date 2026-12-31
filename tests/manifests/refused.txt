@@ -1,0 +1,370 @@
+# Texts that are no manifest (see README.md): the line that is wrong, then the text.
+
+# Words that are no rule: whatever an older giong does not know.
+1 Connect a.example:443
+1 CONNECT a.example:443
+1 "connect" a.example:443
+1 connect: a.example:443
+1 allow a.example:443
+1 deny /etc
+1 - run /bin/true
+1 include /etc/more.rules
+1 version 2
+1 unix /run/app.sock
+1 connect_net 10.0.0.0/8 port 443
+1 connect_net 10.0.0.0/8 any port
+1 secret KEY to a.example:443
+1 label web
+1 audit
+1 audit on
+1 connect_public 443
+1 connect-private a.example:1
+1 connect_privat a.example:1
+1 a.example:443
+1 443
+1 "
+1 \
+1 run#
+1 =
+1 {}
+
+# Characters that are not seen, or that change how a line looks, also in a comment.
+1 # <e2><80><ae>
+1 #<e2><81><a7>
+1 # <d8><9c>
+1 # <e2><80><8e>
+1 # <e2><80><8f>
+1 # <e2><80><a8>
+1 # <e2><80><a9>
+1 # <e2><80><aa>
+1 # <e2><81><a6>
+1 # <e2><81><a9>
+1 # <00>
+1 # <1b>[2K
+1 # <07>
+1 # <7f>
+1 # <c2><85>
+1 # <c2><9b>
+1 # <0b>
+1 # <0c>
+1 <0c>
+1 <0d>
+1 run /a<0d>
+1 # <0d>
+1 run /a # <0d>
+1 run /a<0d> <0a>
+1 <ef><bb><bf>
+1 <ef><bb><bf>run /a
+1 <c2><a0>run /a
+1 run<c2><a0>/a
+1 run<e3><80><80>/a
+1 run<0b>/a
+1 run<0c>/a
+1 run /a<e2><80><83>
+1 <e2><80><8b>run /a
+1 run /a<e2><80><8b>
+1 files /srv/docs<e3><85><a4>read-only read-write
+1 run /usr/bin/wc<e1><85><9f>
+
+# Rules with a word too few or too many.
+1 connect
+1 connect<20>
+1 connect<09>
+1 connect # a.example:443
+1 connect_private
+1 connect_unix
+1 listen
+1 files
+1 run
+1 connect a.example:443 b.example:443
+1 connect a.example:443 tcp
+1 connect a.example 443
+1 connect a.example: 443
+1 connect a.example:443, b.example:443
+1 connect_private a.example:1 x
+1 listen 127.0.0.1:0 udp
+1 connect_unix /run/a b
+1 run /bin/sh -c
+1 run /bin/sh "-c"
+1 files /a
+1 files read-only
+1 files read-only /a
+1 files /a read
+1 files /a Read-Only
+1 files /a "read-only"
+1 files /a read-only read-write
+1 files /a write-only
+1 files /a b read-only
+1 files /a read-only,
+
+# Hosts and ports.
+1 connect a
+1 connect a:
+1 connect a:0
+1 connect a:00
+1 connect a:+443
+1 connect a:-1
+1 connect a:0443
+1 connect a:65536
+1 connect a:99999999999999999999
+1 connect a:4<d9><a4>
+1 connect a:https
+1 connect a:443#x
+1 connect a:443/
+1 connect a:*x
+1 connect a:**
+1 connect :
+1 connect :443
+1 connect .:443
+1 connect *
+1 connect *:443
+1 connect *:*
+1 connect *.:443
+1 connect *.*.example:443
+1 connect a.*.example:443
+1 connect foo*.example:443
+1 connect *example.com:443
+1 connect *a:1
+1 connect **.example:1
+1 connect a..example:1
+1 connect .example:1
+1 connect a.example..:1
+1 connect a/b:1
+1 connect a.example/24:1
+1 connect user@a.example:1
+1 connect a,b:1
+1 connect a%20b:1
+1 connect vi<e1><bb><87>t.example:1
+1 connect ex<c3><a4>mple.com:1
+1 connect <ef><bd><81>.example:1
+1 connect aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example:1
+1 connect a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.example:1
+1 connect https://a.example/
+1 connect https://a.example:443
+1 connect "a.example:443"
+1 connect 'a.example:443'
+1 connect a.example:443\
+1 connect a\.example:443
+
+# What some resolver reads as an address.
+1 connect 127.1:80
+1 connect 2130706433:80
+1 connect 0x7f000001:80
+1 connect 0x7f.1:80
+1 connect 0177.0.0.1:80
+1 connect 0x:80
+1 connect a.0x7F:80
+1 connect 127.0.0.0x1:80
+1 connect 1.2.3.4.5:80
+1 connect 10.0.0.7.:80
+1 connect 256.0.0.1:80
+1 connect 010.0.0.1:80
+1 connect *.1:80
+1 connect a.1:80
+
+# Addresses.
+1 connect ::1
+1 connect ::1:443
+1 connect fd00::1:443
+1 connect fd00::/8:443
+1 connect [::1]
+1 connect [::1
+1 connect [::1]443
+1 connect [::1]:
+1 connect [::1]:0
+1 connect []:1
+1 connect [[::1]]:1
+1 connect [::1]]:1
+1 connect [a.example]:80
+1 connect [*.example]:80
+1 connect [10.0.0.1]:80
+1 connect [10.0.0.0/8]:80
+1 connect [::1%lo]:1
+1 connect [fe80::1%eth0]:1
+1 connect [fe80::1%25eth0]:1
+1 connect [::ffff:1.2.3.4]:80
+1 connect [::ffff:102:304]:80
+1 connect [::ffff:10.0.0.0/104]:80
+1 connect [::ffff:0:0/96]:80
+1 connect 0.0.0.0:80
+1 connect 0.0.0.0/32:80
+1 connect [::]:80
+1 connect [::/128]:80
+1 connect_private 10.0.0.7:1
+1 connect_private 10.0.0.0/8:1
+1 connect_private 127.0.0.1:1
+1 connect_private [fd00::1]:1
+1 connect_private [fd00::/8]:1
+
+# Ranges that are none, or that hold an address which no range gives.
+1 connect 10.0.0.7/8:1
+1 connect 10.0.0.1/31:1
+1 connect [fd00::1/8]:1
+1 connect 10.0.0.0/33:1
+1 connect 10.0.0.0/08:1
+1 connect 10.0.0.0/+8:1
+1 connect 10.0.0.0/:1
+1 connect 10.0.0.0/-1:1
+1 connect 10.0.0.0/8/8:1
+1 connect 10.0.0.0/256:1
+1 connect 10.0.0.0/255.0.0.0:1
+1 connect [fd00::/129]:1
+1 connect [fd00::]/8:1
+1 connect 0.0.0.0/0:1
+1 connect [::/0]:1
+1 connect 0.0.0.0/1:1
+1 connect 0.0.0.0/8:1
+1 connect 0.0.0.0/7:1
+1 connect 128.0.0.0/1:1
+1 connect 192.0.0.0/2:1
+1 connect 126.0.0.0/7:1
+1 connect 127.0.0.0/8:1
+1 connect 127.0.0.0/31:1
+1 connect 169.254.0.0/16:1
+1 connect 169.254.169.254/31:1
+1 connect 168.0.0.0/7:1
+1 connect 192.0.0.0/24:1
+1 connect 192.0.0.0/16:1
+1 connect 192.0.0.192/27:1
+1 connect 224.0.0.0/4:1
+1 connect 239.0.0.0/8:1
+1 connect 240.0.0.0/4:1
+1 connect 255.255.255.254/31:1
+1 connect [::/8]:1
+1 connect [::/96]:1
+1 connect [::/127]:1
+1 connect [8000::/1]:1
+1 connect [fe80::/10]:1
+1 connect [fe80::/64]:1
+1 connect [fc00::/6]:1
+1 connect [ff00::/8]:1
+1 connect [ff02::/16]:1
+1 connect [64:ff9b::/96]:1
+1 connect [64:ff9b::a00:0/104]:1
+1 connect [64:ff9b:1::/48]:1
+1 connect [64:ff9b:1::/96]:1
+1 connect [2002::/16]:1
+1 connect [2002:a00::/24]:1
+
+# Listening, which is on one address.
+1 listen 80
+1 listen :80
+1 listen :0
+1 listen *:80
+1 listen 0
+1 listen 127.0.0.1
+1 listen 127.0.0.1:
+1 listen 127.0.0.1:*
+1 listen 0.0.0.0:*
+1 listen [::]:*
+1 listen 0.0.0.0:080
+1 listen 0.0.0.0:00
+1 listen 0.0.0.0:+80
+1 listen 0.0.0.0:65536
+1 listen localhost:80
+1 listen a.example:80
+1 listen 10.0.0.0/8:80
+1 listen 10.0.0.7/32:80
+1 listen ::1:80
+1 listen [127.0.0.1]:80
+1 listen [::ffff:127.0.0.1]:80
+1 listen [::1%lo]:80
+1 listen [fe80::1%eth0]:80
+1 listen 127.1:80
+1 listen tcp://127.0.0.1:80
+1 listen "127.0.0.1:80"
+1 listen /run/app.sock
+
+# Paths, of which each has one spelling.
+1 run true
+1 run bin/true
+1 run ./true
+1 run ../true
+1 run ~/bin/x
+1 run $HOME/x
+1 run ""
+1 run " /a"
+1 run '/a'
+1 run /a/
+1 run "/a/"
+1 run //a
+1 run /a//b
+1 run /a///
+1 run /.
+1 run /..
+1 run /./a
+1 run /a/.
+1 run /a/./b
+1 run /a/..
+1 run /a/../b
+1 run "/a/../b"
+1 files // read-only
+1 files /srv/ read-only
+1 files . read-only
+1 connect_unix app.sock
+1 connect_unix @name
+1 connect_unix "\x00name"
+1 connect_unix unix:/run/app.sock
+1 run /a#b
+1 run /a#
+1 run /opt/c#/bin/tool
+1 run /a"b"
+1 run /a"
+1 run /a\ b
+1 run /a\b
+1 run /a\
+1 run /srv/caf<c3><a9>
+1 run "/srv/caf<c3><a9>"
+1 files /srv/<d0><b0> read-only
+1 run "
+1 run "/a
+1 run "/a\"
+1 run "/a\
+1 run "/a"b
+1 run "/a"#
+1 run "/a""b"
+1 run "/a" "
+1 run "/a<09>b"
+1 run "/a\tb"
+1 run "/a\nb"
+1 run "/a\ b"
+1 run "/a\/b"
+1 run "/a\'b"
+1 run "/a\u00e9"
+1 run "/a\303"
+1 run "/a\x00"
+1 run "/\x61"
+1 run "/a\x20b"
+1 run "/a\x22"
+1 run "/a\x5c"
+1 run "/a\x23"
+1 run "\x2fa"
+1 run "/a\x7e"
+1 run "/a\xC3"
+1 run "/a\xc"
+1 run "/a\x"
+1 run "/a\xg0"
+1 run "/a\x0"
+1 run "/a\X0a"
+1 run "/a\x+a"
+1 run "/a\x<c3><a9>"
+
+# A word more than 16 columns away from what is before it, where a tab is 8.
+1 <20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20> run /a
+1 <09><09><20>run /a
+1 <20><09><09>"/a"
+1 run<20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20> /a
+1 run<09><09><20>"/a"
+1 files /a <20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20> read-only
+1 connect a.example:1 <20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20><20> b.example:1
+2 files /a read-only<0a><09><09><09>run /bin/sh<0a>
+
+# The line that is wrong is named by its number, of those that end with LF or CRLF.
+2 connect a.example:1<0a>connect a.example
+3 <0a><0a>run a<0a>
+3 # a<0d><0a><0d><0a>run a<0d><0a>
+4 # a<0a><0a>run /a<0d><0a>run /a<0d><0d><0a>
+2 run /a<0a><ef><bb><bf>run /b
+1 run /a<0d>run /b
+1 run a<0a>run b
+5 run /a<0a>run /b<0a>run /c<0a>run /d<0a>x

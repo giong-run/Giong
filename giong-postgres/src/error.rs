@@ -30,7 +30,7 @@ struct Inner {
     /// A SQLSTATE for an error the server did not send as such (a `COMMIT`
     /// it turned into a rollback).
     sqlstate: Option<&'static str>,
-    source: Option<io::Error>,
+    source: Option<Arc<io::Error>>,
 }
 
 /// What kind of error it is.
@@ -138,7 +138,7 @@ impl Error {
             message: message.into(),
             db: None,
             sqlstate: None,
-            source: Some(source),
+            source: Some(Arc::new(source)),
         }))
     }
 
@@ -198,11 +198,7 @@ impl Error {
             },
             db: self.0.db.clone(),
             sqlstate: self.0.sqlstate,
-            source: self
-                .0
-                .source
-                .as_ref()
-                .map(|e| io::Error::new(e.kind(), e.to_string())),
+            source: self.0.source.clone(),
         }))
     }
 
@@ -212,10 +208,11 @@ impl Error {
     }
 
     /// The giong error code, the one shown in front of the message: one
-    /// for each [`ErrorKind`]. For the server's own code, see
+    /// for each [`ErrorKind`], and [`Code::GrantDenied`] for a connection
+    /// that a capability grant refused. For the server's own code, see
     /// [`server_code`](Self::server_code).
     pub fn giong_code(&self) -> Code {
-        self.0.kind.giong_code()
+        giong::companion::refusal_code(self).unwrap_or_else(|| self.0.kind.giong_code())
     }
 
     /// The error the server reported, for [`ErrorKind::Db`] (and for
@@ -256,6 +253,9 @@ impl Error {
     /// as long again. Nor is [`NotificationsMissed`](ErrorKind::NotificationsMissed):
     /// it asks for the state to be read again, which a retry loop would skip.
     pub fn is_transient(&self) -> bool {
+        if giong::grant::is_refusal(self) {
+            return false;
+        }
         match self.0.kind {
             ErrorKind::Connect | ErrorKind::Closed | ErrorKind::PoolTimeout => true,
             ErrorKind::Db => match self.server_code() {
@@ -293,7 +293,7 @@ impl Error {
             parts.push(db.to_string());
         }
         if let Some(source) = &inner.source {
-            parts.push(source.to_string());
+            parts.push(giong::companion::cause(self.giong_code(), source));
         }
         parts.join(": ")
     }
@@ -320,7 +320,7 @@ impl fmt::Debug for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.0.source {
-            Some(e) => Some(e),
+            Some(e) => Some(&**e),
             None => self.0.db.as_ref().map(|db| db as _),
         }
     }
@@ -509,6 +509,18 @@ mod tests {
                 .replace("blob/main", concat!("blob/v", env!("CARGO_PKG_VERSION")))
         );
         assert_eq!(e.giong_code(), Code::PostgresAuth);
+    }
+
+    /// `giong::grant::is_refusal` looks there, and so do `is_transient` and
+    /// whoever wants the system's own number.
+    #[test]
+    fn a_context_keeps_the_source_itself() {
+        let source = io::Error::from_raw_os_error(5);
+        let e = Error::io(ErrorKind::Connect, "cannot connect", source).context("the listener");
+        assert!(e.to_string().contains("the listener: cannot connect: "));
+        let source = std::error::Error::source(&e).unwrap();
+        let source = source.downcast_ref::<io::Error>().unwrap();
+        assert_eq!(source.raw_os_error(), Some(5));
     }
 
     #[test]

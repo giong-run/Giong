@@ -134,6 +134,17 @@ impl Notes {
         self.answers[i] = Some(note);
     }
 
+    /// Sentinel `i` named `server`, which is asked now: that is what is said
+    /// if the time is up before it answers, unless an earlier round heard
+    /// from the same server why it will not do.
+    fn asking(&mut self, i: usize, server: &str) {
+        let named = format!("named {server} as the primary, ");
+        let known = format!("{named}but: ");
+        if !matches!(&self.answers[i], Some(note) if note.starts_with(&known)) {
+            self.answers[i] = Some(named + "which has not answered yet");
+        }
+    }
+
     fn summary(&self, addrs: &[(String, u16)]) -> String {
         let mut out = String::new();
         for ((host, port), answer) in addrs.iter().zip(&self.answers) {
@@ -175,24 +186,43 @@ pub(crate) async fn connect(config: &Config, sentinels: &Sentinels) -> Result<St
     let notes = RefCell::new(Notes {
         answers: vec![None; addrs.len()],
     });
-    match giong::time::timeout(
-        config.connect_timeout,
-        search(config, sentinels, &addrs, &notes),
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => Err(Error::new(
-            ErrorKind::Connect,
-            format!(
-                "cannot connect to {}: no primary found within the connect timeout of {:?} \
-                 (raise it with Config::connect_timeout, or check the sentinels and the master \
-                 name). The sentinels answered: {}",
-                sentinels.describe(),
-                config.connect_timeout,
-                notes.borrow().summary(&addrs)
-            ),
-        )),
+    let search = search(config, sentinels, &addrs, &notes);
+    if let Ok(result) = giong::time::timeout(config.connect_timeout, search).await {
+        return result;
+    }
+    let notes = notes.into_inner();
+    let summary = notes.summary(&addrs);
+    Err(Error::new(
+        ErrorKind::Connect,
+        format!(
+            "cannot connect to {}: no primary found within the connect timeout of {:?} (raise it \
+             with Config::connect_timeout, or check the sentinels and the master name). The \
+             sentinels answered: {summary}",
+            sentinels.describe(),
+            config.connect_timeout,
+        ),
+    ))
+}
+
+/// Where capability grants let a round not go.
+#[derive(Default)]
+struct Denied {
+    /// How many sentinels, and the last of these refusals.
+    sentinels: usize,
+    sentinel: Option<Error>,
+    /// The server that a sentinel named as the primary.
+    primary: Option<Error>,
+    /// Something else was in the way too, and may be over soon: a sentinel did
+    /// not answer, which may name another primary than one that is behind, or a
+    /// server that was named could not be reached.
+    more: bool,
+}
+
+impl Denied {
+    /// The refusal that asking all `n` sentinels again will not change.
+    fn last(self, n: usize) -> Option<Error> {
+        let sentinel = self.sentinel.filter(|_| self.sentinels == n);
+        self.primary.filter(|_| !self.more).or(sentinel)
     }
 }
 
@@ -209,6 +239,7 @@ async fn search(
         let first = sentinels.last.load(Ordering::Relaxed) % n;
         let mut unknown = 0;
         let mut refused = 0;
+        let mut denied = Denied::default();
         let mut tried: Vec<(String, u16)> = Vec::new();
         for k in 0..n {
             let i = (first + k) % n;
@@ -219,6 +250,7 @@ async fn search(
                     notes
                         .borrow_mut()
                         .set(i, format!("no answer within {share:?}"));
+                    denied.more = true;
                     continue;
                 }
                 Ok(Err(e)) if e.kind() == ErrorKind::Config => return Err(e),
@@ -227,6 +259,12 @@ async fn search(
                         refused += 1;
                     }
                     notes.borrow_mut().set(i, e.to_string());
+                    if giong::grant::is_refusal(&e) {
+                        denied.sentinels += 1;
+                        denied.sentinel = Some(e);
+                    } else if e.kind() != ErrorKind::Auth {
+                        denied.more = true;
+                    }
                     continue;
                 }
                 Ok(Ok(None)) => {
@@ -239,12 +277,15 @@ async fn search(
                 }
                 Ok(Ok(Some(named))) => named,
             };
-            if tried.contains(&named) {
-                continue;
-            }
             let primary = config.for_primary(&named.0, named.1);
             let where_ = primary.target();
+            if tried.contains(&named) {
+                let note = format!("named {where_} as the primary too");
+                notes.borrow_mut().set(i, note);
+                continue;
+            }
             tried.push(named);
+            notes.borrow_mut().asking(i, &where_);
             match open_primary(&primary).await {
                 Ok(mut startup) => {
                     // Not over what a watch has set meanwhile: this search
@@ -254,11 +295,19 @@ async fn search(
                     startup.at = Some(primary);
                     return Ok(startup);
                 }
-                // Wrong credentials or settings: asking again will not help.
-                Err(e) if matches!(e.kind(), ErrorKind::Auth | ErrorKind::Config) => return Err(e),
-                Err(e) => notes
-                    .borrow_mut()
-                    .set(i, format!("named {where_} as the primary, but: {e}")),
+                Err(e) => {
+                    let refused = giong::grant::is_refusal(&e);
+                    // Wrong credentials or settings: asking again will not help.
+                    if !refused && matches!(e.kind(), ErrorKind::Auth | ErrorKind::Config) {
+                        return Err(e);
+                    }
+                    let note = format!("named {where_} as the primary, but: {e}");
+                    notes.borrow_mut().set(i, note);
+                    match refused {
+                        true => denied.primary = Some(e),
+                        false => denied.more = true,
+                    }
+                }
             }
         }
         if unknown == n {
@@ -282,6 +331,9 @@ async fn search(
                     notes.borrow().summary(addrs)
                 ),
             ));
+        }
+        if let Some(e) = denied.last(n) {
+            return Err(e);
         }
         // A failover under way, or sentinels out of reach: ask again soon.
         giong::time::sleep(pause).await;
@@ -798,6 +850,26 @@ mod tests {
             let e = parse_addr(bad).unwrap_err();
             assert_eq!(e.kind(), ErrorKind::Config, "{bad:?}");
         }
+    }
+
+    /// Out of time in the middle of a round, the error keeps the reason that
+    /// the server gave in the round before.
+    #[test]
+    fn a_reason_that_is_known_is_kept_while_the_server_is_asked_again() {
+        let addrs = [("s".to_owned(), 26379)];
+        let mut notes = Notes {
+            answers: vec![None],
+        };
+        notes.asking(0, "a:1");
+        let waits = "s:26379: named a:1 as the primary, which has not answered yet";
+        assert_eq!(notes.summary(&addrs), waits);
+        notes.set(0, "named a:1 as the primary, but: it is a slave".to_owned());
+        notes.asking(0, "a:1");
+        let known = "s:26379: named a:1 as the primary, but: it is a slave";
+        assert_eq!(notes.summary(&addrs), known);
+        // Of another server nothing is known.
+        notes.asking(0, "a:10");
+        assert_eq!(notes.summary(&addrs), waits.replace("a:1", "a:10"));
     }
 
     #[test]

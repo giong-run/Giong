@@ -1209,7 +1209,7 @@ impl Inner {
                     tx.writing = true;
                     return Poll::Ready(Ok(true));
                 }
-                tx.waiters.push(cx.waker().clone());
+                tx.waiters.push(giong::companion::kept_waker(cx.waker()));
                 Poll::Pending
             })
             .await?;
@@ -1383,7 +1383,7 @@ impl Inner {
                 if !tx.writing || tx.failed {
                     return Poll::Ready(());
                 }
-                tx.waiters.push(cx.waker().clone());
+                tx.waiters.push(giong::companion::kept_waker(cx.waker()));
                 Poll::Pending
             }),
         )

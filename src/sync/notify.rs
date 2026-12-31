@@ -8,6 +8,7 @@ use std::task::{Context, Poll};
 
 use super::shim::{const_unless_loom, lock, AtomicUsize, Mutex, MutexGuard, Ordering};
 use super::wait::{self, List, Waiter, WakeList};
+use crate::companion::kept_waker;
 
 // The state word: the generation of `notify_waiters` above two flags.
 //
@@ -310,7 +311,7 @@ impl Future for Notified<'_> {
         unsafe {
             let links = this.node.links();
             links.tag = this.generation;
-            links.waker = Some(cx.waker().clone());
+            links.waker = Some(kept_waker(cx.waker()));
             list.push_back(NonNull::from(&this.node));
         }
         this.queued = true;

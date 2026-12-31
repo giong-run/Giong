@@ -104,12 +104,12 @@ use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
-#[cfg(feature = "http3")]
 use std::io;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use giong::companion::{check_name, may_use};
 use giong_tls::TlsConnector;
 
 use self::conn::{Conn, Failure};
@@ -380,6 +380,11 @@ impl ClientBuilder {
 
     /// How many connections to one origin may be open at once (default 16,
     /// at least 1). Requests beyond that wait for one to be free.
+    ///
+    /// Work under a capability grant (giong's `unstable-grants`) uses an open
+    /// connection only if the grant gives the address it goes to. Where it
+    /// does not, the work's requests open connections of their own, and this
+    /// many of those as well.
     pub fn max_connections_per_host(mut self, n: usize) -> Self {
         self.max_connections_per_host = n.max(1);
         self
@@ -450,7 +455,8 @@ impl ClientBuilder {
     /// is not followed. If the alternative does not answer within 2 s (or
     /// [`connect_timeout`](Self::connect_timeout), when that is shorter)
     /// the request goes over TCP as before, and HTTP/3 is left alone for
-    /// that origin for five minutes. Not through a proxy.
+    /// that origin for five minutes. So does a request that has to be sent
+    /// again and finds no new connection there. Not through a proxy.
     ///
     /// `quic` is as for
     /// [`http3_prior_knowledge`](Self::http3_prior_knowledge), which this
@@ -577,7 +583,13 @@ impl ClientBuilder {
                 last: RefCell::new(None),
                 swept: Cell::new(Instant::now()),
                 #[cfg(feature = "http3")]
-                h3: H3Pool::default(),
+                h3: H3Pool {
+                    origins: RefCell::default(),
+                    alternatives: RefCell::default(),
+                    v4: OnceCell::new(),
+                    v6: OnceCell::new(),
+                    grants: giong::companion::MadeUnder::new(),
+                },
             }),
         }
     }
@@ -607,23 +619,73 @@ struct Shared {
     h3: H3Pool,
 }
 
-/// The HTTP/3 connections of a client: one for each origin, on a QUIC
-/// endpoint for each address family, bound when first needed.
+/// The HTTP/3 connections of a client: one for each origin (see [`H3Slot`]
+/// for the exception), on a QUIC endpoint for each address family, bound when
+/// first needed.
 #[cfg(feature = "http3")]
-#[derive(Default)]
 struct H3Pool {
-    origins: RefCell<HashMap<url::Origin, H3Slot>>,
+    origins: RefCell<HashMap<url::Origin, Vec<H3Slot>>>,
     /// What origins advertised with `Alt-Svc`.
     alternatives: RefCell<HashMap<url::Origin, Alternative>>,
     v4: OnceCell<giong_quic::Endpoint>,
     v6: OnceCell<giong_quic::Endpoint>,
+    /// Those of the code that made the client, which the endpoints send
+    /// under: they send for every request, whatever that one is held to
+    /// before its connection is asked for.
+    grants: giong::companion::MadeUnder,
+}
+
+/// A connection of an origin, or the place for one.
+#[cfg(feature = "http3")]
+struct H3Slot {
+    only: Only,
+    state: H3State,
+}
+
+/// The addresses of an origin that the capability grants of a request leave,
+/// in order, where those are not all: such requests share a connection, and
+/// the failure to open one, with each other alone. `None` for all others,
+/// under a grant or not.
+#[cfg(feature = "http3")]
+type Only = Option<Vec<std::net::SocketAddr>>;
+
+#[cfg(feature = "http3")]
+enum H3State {
+    /// A request is connecting: the others wait for it at the gate.
+    Opening(Rc<Gate>),
+    Open(Rc<H3Open>),
 }
 
 #[cfg(feature = "http3")]
-enum H3Slot {
-    /// A connection is being opened: the requests wait for it at the gate.
-    Opening(Rc<Gate>),
-    Open(h3::Connection),
+impl H3Slot {
+    /// The connection, while it is open.
+    fn open(&self) -> Option<&H3Open> {
+        match &self.state {
+            H3State::Open(open) if open.conn.is_open() => Some(open),
+            _ => None,
+        }
+    }
+
+    /// The gate, while a request is connecting.
+    fn opening(&self) -> Option<&Rc<Gate>> {
+        match &self.state {
+            H3State::Opening(gate) => Some(gate),
+            H3State::Open(_) => None,
+        }
+    }
+
+    /// Its connection is closed: the place is free.
+    fn is_over(&self) -> bool {
+        self.open().is_none() && self.opening().is_none()
+    }
+}
+
+/// An origin's open HTTP/3 connection.
+#[cfg(feature = "http3")]
+struct H3Open {
+    conn: h3::Connection,
+    /// What the grants its endpoint sends under know of its address.
+    known: giong::companion::KnownAddr,
 }
 
 /// Where requests wait while the connection they will share is being opened.
@@ -633,7 +695,7 @@ struct Gate {
     /// The connection, or why there is none, which opens the gate: the
     /// requests that waited for it give up at once, rather than each trying
     /// again in turn.
-    opened: RefCell<Option<Result<h3::Connection, Error>>>,
+    opened: RefCell<Option<Result<Rc<H3Open>, Error>>>,
     ended: giong::sync::Notify,
     /// How many requests wait.
     waiters: Cell<usize>,
@@ -646,7 +708,7 @@ struct Gate {
 impl Gate {
     /// Waits for the connection. The last request that is dropped here gives
     /// up the opening.
-    async fn passed(&self) -> Result<h3::Connection, Error> {
+    async fn passed(&self) -> Result<Rc<H3Open>, Error> {
         struct Waits<'a>(&'a Gate);
         impl Drop for Waits<'_> {
             fn drop(&mut self) {
@@ -677,16 +739,31 @@ impl Gate {
 struct H3Opening {
     client: Client,
     origin: url::Origin,
+    /// Whose place in the pool it is.
+    only: Only,
     gate: Rc<Gate>,
 }
 
 #[cfg(feature = "http3")]
 impl H3Opening {
+    /// The connection takes the place, or there is none and it is free.
     fn ended(&self, opened: Result<h3::Connection, Error>) {
-        let mut origins = self.client.shared.h3.origins.borrow_mut();
-        match &opened {
-            Ok(conn) => drop(origins.insert(self.origin.clone(), H3Slot::Open(conn.clone()))),
-            Err(_) => drop(origins.remove(&self.origin)),
+        let pool = &self.client.shared.h3;
+        let opened = opened.map(|conn| {
+            let to = conn.peer_addr().ip();
+            let known = pool.grants.call(|| giong::companion::KnownAddr::new(to));
+            Rc::new(H3Open { conn, known })
+        });
+        let open = opened.as_ref().ok().map(|open| H3Slot {
+            only: self.only.clone(),
+            state: H3State::Open(open.clone()),
+        });
+        let mut origins = pool.origins.borrow_mut();
+        let slots = origins.entry(self.origin.clone()).or_default();
+        slots.retain(|slot| !slot.opening().is_some_and(|g| Rc::ptr_eq(g, &self.gate)));
+        slots.extend(open);
+        if slots.is_empty() {
+            origins.remove(&self.origin);
         }
         drop(origins);
         self.gate.opened.replace(Some(opened));
@@ -727,10 +804,23 @@ impl Lease {
             .expect("a lease holds its connection until it ends")
     }
 
+    /// Whether the request on `route` may use the connection (see [`given`]).
+    fn is_given(&mut self, route: &Route) -> bool {
+        !self.reused || given(route, || self.conn().peer_addr())
+    }
+
     /// Puts the connection back for the next request.
     fn give_back(mut self, idle_timeout: Duration) {
         if let Some(mut conn) = self.conn.take() {
             conn.idle_since = giong::time::turn_clock();
+            pool::put_back(&self.pool, conn, idle_timeout);
+        }
+    }
+
+    /// Puts a connection back that carried no request: its idle time is not
+    /// reset.
+    fn give_back_unused(mut self, idle_timeout: Duration) {
+        if let Some(conn) = self.conn.take() {
             pool::put_back(&self.pool, conn, idle_timeout);
         }
     }
@@ -845,15 +935,15 @@ impl Client {
     }
 
     /// How many connections are open to `url`'s origin, and how many of
-    /// them are idle. For tests and metrics.
+    /// them are idle. For tests and metrics: it counts those of everybody who
+    /// uses this client, under whatever capability grant.
     pub fn connections(&self, url: &str) -> (usize, usize) {
         let Ok(url) = Url::parse(url) else {
             return (0, 0);
         };
-        match self.shared.hosts.borrow().get(&self.route(&url)) {
-            Some(pool) => pool.borrow().counts(),
-            None => (0, 0),
-        }
+        let pools = self.pools(&self.route(&url));
+        let counts = pools.iter().map(|pool| pool.borrow().counts());
+        counts.fold((0, 0), |all, one| (all.0 + one.0, all.1 + one.1))
     }
 
     /// Opens a connection to `url`'s origin before the first request needs
@@ -902,44 +992,38 @@ impl Client {
     pub async fn preconnect(&self, url: &str) -> Result<Version, Error> {
         let url = Url::parse(url).map_err(Error::request)?;
         let config = &self.shared.config;
-        let route = self.route(&url);
+        let mut route = self.route(&url);
+        granted(&route)?;
         let run = async {
             // An origin requests go to over HTTP/3 gets its QUIC connection.
             // A known alternative is tried as requests try it: briefly, with
             // TCP to fall back on.
             #[cfg(feature = "http3")]
             if let (Some(http3), true, None) = (&config.http3, url.https, &route.proxy) {
-                let origin = url.origin();
-                if http3.prior_knowledge {
-                    self.h3_connection(&http3.quic, &origin, origin.port, config.connect_timeout)
-                        .await?;
+                if self.h3_or_tcp(http3, &url.origin()).await?.is_some() {
                     return Ok(Version::Http3);
-                }
-                if let Some(port) = self.h3_alternative(&origin) {
-                    let within = config.connect_timeout.min(ALTERNATIVE_TIMEOUT);
-                    if self
-                        .h3_connection(&http3.quic, &origin, port, within)
-                        .await
-                        .is_ok()
-                    {
-                        return Ok(Version::Http3);
-                    }
                 }
             }
             loop {
                 let pool = self.host(&route);
-                if pool::has_usable_h2(&pool) {
+                let usable = pool::usable_h2(&pool);
+                if usable.iter().any(|conn| given(&route, || conn.peer_addr())) {
                     return Ok(Version::Http2);
                 }
-                match self.checkout(&route, pool, false).await? {
+                if !usable.is_empty() {
+                    route.apart += 1;
+                    continue;
+                }
+                match self.checkout(&mut route, pool, false).await? {
                     Checkout::Retry => continue,
                     Checkout::H2(_) | Checkout::Shared(_) => return Ok(Version::Http2),
                     Checkout::H1(mut lease) => {
-                        // Back unused: its idle time is not reset.
-                        if let Some(conn) = lease.conn.take() {
-                            pool::put_back(&lease.pool, conn, config.idle_timeout);
+                        let given = lease.is_given(&route);
+                        lease.give_back_unused(config.idle_timeout);
+                        if given {
+                            return Ok(Version::Http11);
                         }
-                        return Ok(Version::Http11);
+                        route.apart += 1;
                     }
                 }
             }
@@ -975,7 +1059,8 @@ impl Client {
     ///   them; an acknowledged connection counts as used, so its
     ///   [`idle_timeout`](ClientBuilder::idle_timeout) starts again. `Ok(0)`
     ///   means there was no idle HTTP/2 connection to probe (none open,
-    ///   all busy with requests, or the origin speaks HTTP/1.1): call
+    ///   all busy with requests, or the origin speaks HTTP/1.1; or none that
+    ///   a capability grant lets the caller use): call
     ///   [`preconnect`](Self::preconnect) to open one.
     /// * [`ErrorKind::Timeout`]: a connection did not acknowledge in time.
     ///   If no request was sent on it during the probe, it is closed at
@@ -1007,17 +1092,24 @@ impl Client {
                  a healthy server may take to answer, such as a few round trips",
             ));
         }
-        let Some(pool) = self.shared.hosts.borrow().get(&self.route(&url)).cloned() else {
-            return Ok(0);
-        };
-        let mut probes: Vec<_> = pool::idle_h2(&pool)
-            .into_iter()
-            .filter_map(|(id, conn)| {
+        // In a block, so that the wait below does not keep the route.
+        let mut probes: Vec<_> = {
+            let route = self.route(&url);
+            granted(&route)?;
+            let mut idle = Vec::new();
+            for pool in self.pools(&route) {
+                let mut conns = pool::idle_h2(&pool);
+                conns.retain(|(_, conn)| given(&route, || conn.peer_addr()));
+                let conns = conns.into_iter();
+                idle.extend(conns.map(|(id, conn)| ((pool.clone(), id), conn)));
+            }
+            let probe = |(place, conn): (_, h2::Connection)| {
                 // Requests sent from here on show up in `opened`.
                 let opened = conn.opened();
-                conn.ping().map(|ping| (id, conn, opened, ping, None))
-            })
-            .collect();
+                conn.ping().map(|ping| (place, conn, opened, ping, None))
+            };
+            idle.into_iter().filter_map(probe).collect()
+        };
         let all = std::future::poll_fn(|cx| {
             let mut waiting = false;
             for (_, _, _, ping, result) in &mut probes {
@@ -1038,7 +1130,7 @@ impl Client {
         let origin = url.origin();
         let (mut answered, mut retired, mut busy, mut ended) = (0, 0, 0, None);
         let probed = probes.len();
-        for (id, conn, opened, ping, result) in probes {
+        for ((pool, id), conn, opened, ping, result) in probes {
             drop(ping);
             match result {
                 // Acknowledged, but the server said GOAWAY too (often in
@@ -1128,11 +1220,15 @@ impl Client {
     fn route(&self, url: &Url) -> Route {
         match &self.shared.config.proxy {
             Some(proxy) => proxy.route(url),
-            None => Route {
-                origin: url.origin(),
-                proxy: None,
-            },
+            None => Route::new(url.origin(), None),
         }
+    }
+
+    /// The pools of connections that go where those on `route` do.
+    fn pools(&self, route: &Route) -> Vec<pool::Shared> {
+        let hosts = self.shared.hosts.borrow();
+        let same = hosts.iter().filter(|(r, _)| r.goes_as(route));
+        same.map(|(_, pool)| pool.clone()).collect()
     }
 
     fn host(&self, route: &Route) -> pool::Shared {
@@ -1180,19 +1276,19 @@ impl Client {
         });
         // An HTTP/3 connection closes by its own idle timeout, QUIC's.
         #[cfg(feature = "http3")]
-        shared
-            .h3
-            .origins
-            .borrow_mut()
-            .retain(|_, slot| !matches!(slot, H3Slot::Open(conn) if !conn.is_open()));
+        shared.h3.origins.borrow_mut().retain(|_, slots| {
+            slots.retain(|slot| !slot.is_over());
+            !slots.is_empty()
+        });
     }
 
     /// A connection on `route`: an idle one unless `fresh`, otherwise a
     /// new one, waiting in line while the origin has as many open as
     /// allowed. A new connection that speaks HTTP/2 joins the pool, shared.
+    /// `Retry` may come with another `route`, whose pool is to be asked.
     async fn checkout(
         &self,
-        route: &Route,
+        route: &mut Route,
         pool: pool::Shared,
         fresh: bool,
     ) -> Result<Checkout, Error> {
@@ -1201,9 +1297,14 @@ impl Client {
             config.http2_prior_knowledge && !route.origin.https && route.proxy.is_none();
         // Outside this request's budget, as is all that others share.
         let open = || {
+            if route.is_moved() {
+                return None;
+            }
             let opening = pool::SharedOpening::new(&pool, route);
+            let id = opening.id();
             let task = self.clone().open_shared(opening, prior_knowledge);
-            giong::budget::outside(|| giong::spawn(task))
+            let task = giong::budget::outside(|| giong::spawn(task));
+            Some(pool::Attempt::new(id, task))
         };
         let taken = pool::acquire(
             &pool,
@@ -1220,20 +1321,27 @@ impl Client {
             pool::Taken::New(conn) => (conn, false),
             pool::Taken::NewH2(conn) => return Ok(Checkout::H2(conn)),
             pool::Taken::Failed(e) => return Err(e),
-            pool::Taken::Retry => return Ok(Checkout::Retry),
+            pool::Taken::Retry => {
+                route.has_moved();
+                return Ok(Checkout::Retry);
+            }
             pool::Taken::Open => {
                 let mut opening = Opening { pool: Some(&pool) };
+                if route.has_moved() {
+                    return Ok(Checkout::Retry);
+                }
                 // Boxed: opening is rare next to reusing a connection, and its
                 // future (DNS, TCP, a proxy tunnel, the TLS handshake) is large,
                 // so it would otherwise make every request's future larger to
                 // move. Outside this request's budget: others may share it, as
                 // the server may choose HTTP/2 this time.
-                let open = giong::budget::run_outside(self.open(route));
+                let open = giong::budget::run_outside(self.open(route, || ()));
                 let conn = Box::pin(open).await?;
                 opening.pool = None;
                 drop(opening);
                 if conn.is_h2() {
-                    return Ok(Checkout::H2(self.start_h2(&pool, conn)));
+                    let conn = self.start_h2(&pool, conn, pool::Opener::none());
+                    return Ok(Checkout::H2(conn));
                 }
                 if route.origin.https {
                     pool::opened_h1(&pool);
@@ -1248,30 +1356,35 @@ impl Client {
         }))
     }
 
-    /// Opens a connection on `route`.
-    async fn open(&self, route: &Route) -> Result<Conn, Error> {
+    /// Opens a connection on `route`. `left_out` as for [`Conn::open`].
+    async fn open(&self, route: &Route, left_out: impl FnOnce()) -> Result<Conn, Error> {
         let tls = if route.origin.https {
             Some(self.tls()?)
         } else {
             None
         };
-        Conn::open(route, tls.as_ref(), &self.shared.config, false).await
+        Conn::open(route, tls.as_ref(), &self.shared.config, false, left_out).await
     }
 
     /// The task that opens a connection for all who wait in line for it.
     async fn open_shared(self, opening: pool::SharedOpening, prior_knowledge: bool) {
         let config = &self.shared.config;
-        match self.open(opening.route()).await {
+        match self.open(opening.route(), || opening.set_apart()).await {
             Ok(conn) if conn.is_h2() || prior_knowledge => {
-                self.start_h2(&opening.opened(), conn);
+                let (pool, opener) = opening.opened();
+                self.start_h2(&pool, conn, opener);
             }
-            Ok(conn) => pool::share_h1(&opening.opened(), conn, config.idle_timeout),
+            Ok(conn) => {
+                let (pool, opener) = opening.opened();
+                pool::share_h1(&pool, conn, opener, config.idle_timeout);
+            }
             Err(e) => opening.failed(e, config.max_connections_per_host).await,
         }
     }
 
-    /// Speaks HTTP/2 on a connection just opened, and puts it in the pool.
-    fn start_h2(&self, pool: &pool::Shared, conn: Conn) -> h2::Connection {
+    /// Speaks HTTP/2 on a connection just opened, by or for `opener`, and puts
+    /// it in the pool.
+    fn start_h2(&self, pool: &pool::Shared, conn: Conn, opener: pool::Opener) -> h2::Connection {
         let config = &self.shared.config;
         let id = pool::next_h2_id(pool);
         let weak = Rc::downgrade(pool);
@@ -1293,7 +1406,7 @@ impl Client {
         // Those who wait for it are woken before its task is started: the first
         // request goes out with the connection's own first bytes then, and is
         // there when the server says GOAWAY.
-        pool::add_h2(pool, id, h2.clone());
+        pool::add_h2(pool, id, h2.clone(), opener);
         // Outside the budget of the request that opened the connection: the
         // requests of every task go over it.
         drop(giong::budget::outside(|| giong::spawn(driver)));
@@ -1317,8 +1430,22 @@ impl Client {
     ) -> Result<Pending, Error> {
         let config = &self.shared.config;
         let streamed = source.is_some();
-        let route = self.route(url);
-        let what = url.describe(method);
+        let mut route = self.route(url);
+        granted(&route)?;
+        #[cfg_attr(not(feature = "http3"), allow(unused_mut))]
+        let mut what = url.describe(method);
+        // Its connection says that it goes to the proxy, which reads the
+        // request, or takes it to a host the secret is not bound to.
+        #[cfg(feature = "unstable-grants")]
+        if let (Some((name, secret)), Some(_)) = (secrets.first(), &route.proxy) {
+            let e = secret.withheld(
+                "the request goes through a proxy, and a secret is sent only to the host it is \
+                 bound to, over a connection to that host",
+                "send it without the proxy: list the host in Proxy::no_proxy, or use a client \
+                 that has none",
+            );
+            return Err(not_revealed(&what, name, e));
+        }
         let decompress = config.decompress
             && !headers
                 .iter()
@@ -1331,27 +1458,14 @@ impl Client {
         let http3 = config.http3.as_ref();
         #[cfg(feature = "http3")]
         if let (Some(http3), true, None) = (http3, url.https, &route.proxy) {
-            let origin = url.origin();
-            let to = if http3.prior_knowledge {
-                Some((origin.port, config.connect_timeout))
-            } else {
-                // An alternative is used once it is known to answer:
-                // until then the request has TCP to go over.
-                let within = config.connect_timeout.min(ALTERNATIVE_TIMEOUT);
-                match self.h3_alternative(&origin) {
-                    Some(port) => self
-                        .h3_connection(&http3.quic, &origin, port, within)
-                        .await
-                        .ok()
-                        .map(|_| (port, within)),
-                    None => None,
-                }
-            };
-            if let Some(to) = to {
-                return self
+            let origin = &url.origin();
+            if let Some(first) = self.h3_or_tcp(http3, origin).await? {
+                let what = &mut what;
+                let answered = self
                     .execute_h3(
                         http3,
-                        to,
+                        origin,
+                        first,
                         method,
                         url,
                         headers,
@@ -1361,7 +1475,10 @@ impl Client {
                         trailers,
                         what,
                     )
-                    .await;
+                    .await?;
+                if let Some(pending) = answered {
+                    return Ok(pending);
+                }
             }
         }
         let mut request = None;
@@ -1370,15 +1487,27 @@ impl Client {
         loop {
             // An HTTP/2 connection with room takes the request at once.
             let pool = self.host(&route);
-            let checkout = match pool::h2_with_room(&pool) {
-                Some(conn) => Checkout::Shared(conn),
-                None => self.checkout(&route, pool, fresh).await?,
+            let checkout = match pool::h2_with_room(&pool, |c| given(&route, || c.peer_addr())) {
+                Ok(Some(conn)) => Checkout::Shared(conn),
+                Ok(None) => self.checkout(&mut route, pool, fresh).await?,
+                Err(pool::NotGiven) => {
+                    // It may have been told of the room after a wait in
+                    // line: the next one there can use it.
+                    pool::h2_stream_closed(&pool);
+                    route.apart += 1;
+                    continue;
+                }
             };
             let (conn, reused) = match checkout {
                 Checkout::Retry => continue,
                 Checkout::Shared(conn) => (conn, true),
                 Checkout::H2(conn) => (conn, false),
                 Checkout::H1(mut lease) => {
+                    if !lease.is_given(&route) {
+                        lease.give_back_unused(config.idle_timeout);
+                        route.apart += 1;
+                        continue;
+                    }
                     // A secret is revealed to each connection anew.
                     #[cfg(feature = "unstable-grants")]
                     if !secrets.is_empty() {
@@ -1596,13 +1725,17 @@ impl Client {
 
     /// Sends a request over HTTP/3. One the server did not process is sent
     /// again, whatever its method; an idempotent one that meets a
-    /// connection closing under it is sent once more on a new one.
+    /// connection closing under it is sent once more on a new one. `None`
+    /// where there is no connection to send it on again (see
+    /// [`h3_or_tcp`](Self::h3_or_tcp)): the request is whole, a streamed
+    /// body too, and `what`, which the answer takes, is as it was.
     #[cfg(feature = "http3")]
     #[allow(clippy::too_many_arguments)]
     async fn execute_h3(
         &self,
         http3: &Http3,
-        (port, connect_timeout): (u16, Duration),
+        origin: &url::Origin,
+        (mut conn, mut reused): (h3::Connection, bool),
         method: &str,
         url: &Url,
         headers: &[(String, String)],
@@ -1610,10 +1743,9 @@ impl Client {
         source: &mut Option<StreamBody>,
         decompress: bool,
         trailers: bool,
-        what: String,
-    ) -> Result<Pending, Error> {
+        what: &mut String,
+    ) -> Result<Option<Pending>, Error> {
         let config = &self.shared.config;
-        let origin = url.origin();
         let streamed = source.is_some();
         let fields = h2_fields(
             method,
@@ -1641,9 +1773,6 @@ impl Client {
         let mut again = false;
         let mut too_early = false;
         loop {
-            let (conn, reused) = self
-                .h3_connection(&http3.quic, &origin, port, connect_timeout)
-                .await?;
             let body = source.take().map(|s| Rc::new(h3::BodySource::new(s)));
             let response = async {
                 let Some(body) = &body else {
@@ -1675,14 +1804,14 @@ impl Client {
                     let fields = stream.take_fields();
                     let head = h2_head(stream.head(), fields);
                     self.note_alt_svc(url, &head, &stream.head().bytes);
-                    return Ok(Pending::new(
+                    return Ok(Some(Pending::new(
                         None,
                         Body::H3(Box::new(stream)),
                         head,
                         url,
-                        what,
+                        std::mem::take(what),
                         decompress,
-                    ));
+                    )));
                 }
                 Err(h2::StreamError::Refused(m)) => {
                     if !resend {
@@ -1712,8 +1841,41 @@ impl Client {
                     }
                     again = true;
                 }
-                Err(e) => return Err(h3_error(e, &what)),
+                Err(e) => return Err(h3_error(e, what)),
             }
+            match self.h3_or_tcp(http3, origin).await? {
+                Some(next) => (conn, reused) = next,
+                None => return Ok(None),
+            }
+        }
+    }
+
+    /// The HTTP/3 connection for a request to `origin`, and whether it was
+    /// there already or is known to answer, so that one it closes under can
+    /// be sent again. `None` where HTTP/3 is only an offer of the server and
+    /// this request gets no connection, whatever the reason: it goes over
+    /// TCP. A request that is sent again asks anew, as the offer, or what a
+    /// capability grant leaves of it, may be another by then.
+    #[cfg(feature = "http3")]
+    async fn h3_or_tcp(
+        &self,
+        http3: &Http3,
+        origin: &url::Origin,
+    ) -> Result<Option<(h3::Connection, bool)>, Error> {
+        let within = self.shared.config.connect_timeout;
+        let (port, within) = if http3.prior_knowledge {
+            (origin.port, within)
+        } else {
+            match self.h3_alternative(origin) {
+                Some(port) => (port, within.min(ALTERNATIVE_TIMEOUT)),
+                None => return Ok(None),
+            }
+        };
+        match self.h3_connection(&http3.quic, origin, port, within).await {
+            // One to an alternative has answered before it is used.
+            Ok((conn, reused)) => Ok(Some((conn, reused || !http3.prior_knowledge))),
+            Err(_) if !http3.prior_knowledge => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
@@ -1722,6 +1884,11 @@ impl Client {
     /// wait for that too, so that a burst of requests shares one connection.
     /// Cancel safe: the last request to be dropped while it waits gives up
     /// the opening.
+    ///
+    /// A request whose capability grants leave out an address of the origin,
+    /// or the one its connection goes to, has one of its own opened (see
+    /// [`Only`]), and neither waits for the others nor has them wait. To an
+    /// alternative it does not: it fails, and the request goes over TCP.
     #[cfg(feature = "http3")]
     async fn h3_connection(
         &self,
@@ -1730,29 +1897,89 @@ impl Client {
         port: u16,
         connect_timeout: Duration,
     ) -> Result<(h3::Connection, bool), Error> {
+        let pool = &self.shared.h3;
+        let http3 = self.shared.config.http3.as_ref();
+        let prior_knowledge = http3.is_some_and(|http3| http3.prior_knowledge);
+        // Where the name leads, and how long it took to find out: asked first
+        // under a grant, as what that leaves says whose connection it is.
+        let mut leads: Option<(Vec<std::net::SocketAddr>, Duration)> = None;
         loop {
-            let (gate, opens) = {
-                let mut origins = self.shared.h3.origins.borrow_mut();
-                match origins.get(origin) {
-                    Some(H3Slot::Open(conn)) if conn.is_open() => return Ok((conn.clone(), true)),
-                    Some(H3Slot::Opening(gate)) => (gate.clone(), false),
-                    _ => {
-                        let gate = Rc::new(Gate::default());
-                        origins.insert(origin.clone(), H3Slot::Opening(gate.clone()));
-                        (gate, true)
+            let waiting = {
+                let mut origins = pool.origins.borrow_mut();
+                let slots = origins.get(origin).map_or(&[][..], Vec::as_slice);
+                let is_given = |open: &&H3Open| {
+                    // It was opened to the port advertised at the time.
+                    let to = open.conn.peer_addr();
+                    giong::companion::may_resolve(&origin.host, to.port())
+                        && may_use(&origin.host, to.port(), || Ok(to))
+                };
+                if let Some(open) = slots.iter().filter_map(H3Slot::open).find(is_given) {
+                    check_name(&origin.host, open.conn.peer_addr().port())
+                        .map_err(|e| conn::connect_error(origin, e))?;
+                    open.known.renew();
+                    return Ok((open.conn.clone(), true));
+                }
+                // One that is open is not for this request.
+                let others = slots.iter().any(|slot| slot.open().is_some());
+                let only = match &leads {
+                    None if giong::companion::active() => None,
+                    None => Some(None),
+                    Some((all, _)) => Some(only(origin, port, all, others)),
+                };
+                if !prior_knowledge && (others || matches!(only, Some(Some(_)))) {
+                    return Err(Error::new(
+                        ErrorKind::Connect,
+                        format!(
+                            "a capability grant leaves out an address of {origin} over HTTP/3 \
+                             (UDP port {port}); the request goes over TCP"
+                        ),
+                    ));
+                }
+                match only {
+                    None => None,
+                    Some(only) => {
+                        let mut same = slots.iter().filter(|slot| slot.only == only);
+                        match same.find_map(H3Slot::opening) {
+                            Some(gate) => Some((gate.clone(), None)),
+                            None => {
+                                // The port may be another than the origin's own.
+                                check_name(&origin.host, port)
+                                    .map_err(|e| conn::connect_error(origin, e))?;
+                                let gate = Rc::new(Gate::default());
+                                let slots = origins.entry(origin.clone()).or_default();
+                                slots.retain(|slot| !slot.is_over());
+                                slots.push(H3Slot {
+                                    only: only.clone(),
+                                    state: H3State::Opening(gate.clone()),
+                                });
+                                let opening = H3Opening {
+                                    client: self.clone(),
+                                    origin: origin.clone(),
+                                    only,
+                                    gate: gate.clone(),
+                                };
+                                Some((gate, Some(opening)))
+                            }
+                        }
                     }
                 }
             };
-            if opens {
-                let opening = H3Opening {
-                    client: self.clone(),
-                    origin: origin.clone(),
-                    gate: gate.clone(),
+            let Some((gate, opening)) = waiting else {
+                let started = Instant::now();
+                let lookup = Box::pin(self.h3_lookup(origin, port));
+                let all = match giong::time::timeout(connect_timeout, lookup).await {
+                    Ok(all) => all?,
+                    Err(_) => return Err(h3_too_slow(origin, port, connect_timeout)),
                 };
-                let quic = quic.clone();
+                leads = Some((all, started.elapsed()));
+                continue;
+            };
+            let opens = opening.is_some();
+            if let Some(opening) = opening {
+                let (quic, leads) = (quic.clone(), leads.take());
                 let open = async move {
                     let (client, origin) = (&opening.client, &opening.origin);
-                    let opened = client.h3_open_usable(&quic, origin, port, connect_timeout);
+                    let opened = client.h3_open_usable(&quic, origin, port, connect_timeout, leads);
                     opening.ended(opened.await);
                 };
                 // Outside the budget of this request: the endpoint and the
@@ -1760,16 +1987,26 @@ impl Client {
                 let task = giong::budget::outside(|| giong::spawn(open));
                 gate.task.replace(Some(task));
             }
-            let conn = gate.passed().await?;
-            // The one that had it opened learns from it why it closed, if it
-            // did already. The others have another opened.
-            if opens || conn.is_open() {
-                return Ok((conn, !opens));
+            match gate.passed().await {
+                // The one that had it opened learns from it why it closed, if
+                // it did already. It may be polled again long after.
+                Ok(open) if opens => {
+                    open.known.renew();
+                    return Ok((open.conn.clone(), false));
+                }
+                // The others look whether it is still open, and for them.
+                Ok(_) => {}
+                // A refusal by a capability grant says nothing about the
+                // server and is that request's alone: the others may be under
+                // other grants, and look again.
+                Err(e) if !opens && giong::grant::is_refusal(&e) => {}
+                Err(e) => return Err(e),
             }
         }
     }
 
-    /// Opens an HTTP/3 connection to `origin` that requests can go on.
+    /// Opens an HTTP/3 connection to `origin` that requests can go on. What
+    /// `leads` says was found out already, and took that long.
     #[cfg(feature = "http3")]
     async fn h3_open_usable(
         &self,
@@ -1777,9 +2014,19 @@ impl Client {
         origin: &url::Origin,
         port: u16,
         connect_timeout: Duration,
+        leads: Option<(Vec<std::net::SocketAddr>, Duration)>,
     ) -> Result<h3::Connection, Error> {
         let started = Instant::now();
-        let opened = self.h3_open(quic, origin, port, connect_timeout).await;
+        let (all, spent) = match leads {
+            Some((all, spent)) => (Some(all), spent),
+            None => (None, Duration::ZERO),
+        };
+        let left = connect_timeout.saturating_sub(spent);
+        let open = self.h3_open(quic, origin, port, all);
+        let opened = match giong::time::timeout(left, open).await {
+            Ok(opened) => opened,
+            Err(_) => Err(h3_too_slow(origin, port, connect_timeout)),
+        };
         // With a ticket, a connection opens without a packet from the
         // server (0-RTT). An origin's advertised alternative is used
         // only once the server has answered, within the same connect
@@ -1791,7 +2038,7 @@ impl Client {
         let http3 = shared.config.http3.as_ref();
         let opened = match opened {
             Ok(conn) if !http3.is_some_and(|http3| http3.prior_knowledge) => {
-                let left = connect_timeout.saturating_sub(started.elapsed());
+                let left = left.saturating_sub(started.elapsed());
                 match giong::time::timeout(left, conn.handshake()).await {
                     Ok(()) if conn.is_open() => Ok(conn),
                     Ok(()) => Err(Error::new(
@@ -1812,7 +2059,7 @@ impl Client {
             }
             other => other,
         };
-        if opened.is_err() {
+        if opened.as_ref().is_err_and(|e| !giong::grant::is_refusal(e)) {
             // An alternative that does not answer is left alone
             // for a while; the requests go over TCP meanwhile.
             if let Some(alternative) = shared.h3.alternatives.borrow_mut().get_mut(origin) {
@@ -1822,43 +2069,41 @@ impl Client {
         opened
     }
 
-    /// Connects to `origin` over QUIC, trying its addresses in turn, and
-    /// starts HTTP/3 on the connection.
+    /// The addresses of `origin`, looked up under the grants that the
+    /// endpoints send under, which remember what the names they allow lead to.
+    #[cfg(feature = "http3")]
+    async fn h3_lookup(
+        &self,
+        origin: &url::Origin,
+        port: u16,
+    ) -> Result<Vec<std::net::SocketAddr>, Error> {
+        let lookup = giong::net::lookup_host((&*origin.host, port));
+        let all = self.shared.h3.grants.run(lookup).await;
+        all.map_err(|e| h3_failed(origin, port, e))
+    }
+
+    /// Connects to `origin` over QUIC, trying in turn its addresses, `all` if
+    /// they were looked up already, and starts HTTP/3 on the connection.
     #[cfg(feature = "http3")]
     async fn h3_open(
         &self,
         quic: &giong_quic::ClientConfig,
         origin: &url::Origin,
         port: u16,
-        connect_timeout: Duration,
+        all: Option<Vec<std::net::SocketAddr>>,
     ) -> Result<h3::Connection, Error> {
-        let failed = |e: io::Error| {
-            Error::io(
-                ErrorKind::Connect,
-                format!(
-                    "cannot connect to {origin} over HTTP/3 (does the server speak HTTP/3 on \
-                     UDP port {port}, and is UDP allowed on the way?)"
-                ),
-                e,
-            )
+        let all = match all {
+            Some(all) => all,
+            None => self.h3_lookup(origin, port).await?,
         };
-        let connect = async {
-            let addrs = giong::net::lookup_host((&*origin.host, port))
-                .await
-                .map_err(failed)?;
-            self.h3_open_any(quic, origin, &addrs).await.map_err(failed)
+        // The grants of the request allowed the name, and are asked whether
+        // it may lead there.
+        let leads = giong::companion::check_leads(&origin.host, port, all);
+        let opened = match leads {
+            Ok(addrs) => self.h3_open_any(quic, origin, &addrs).await,
+            Err(e) => Err(e),
         };
-        match giong::time::timeout(connect_timeout, connect).await {
-            Ok(result) => result,
-            Err(_) => Err(Error::new(
-                ErrorKind::Timeout,
-                format!(
-                    "connecting to {origin} over HTTP/3 took longer than {connect_timeout:?}; \
-                     check that the server speaks HTTP/3 on UDP port {port} and that UDP is \
-                     allowed on the way, or raise ClientBuilder::connect_timeout"
-                ),
-            )),
-        }
+        opened.map_err(|e| h3_failed(origin, port, e))
     }
 
     /// Connects to the first of `addrs` that answers, racing them as Happy
@@ -1891,11 +2136,16 @@ impl Client {
                 Some(endpoint) => endpoint,
                 None => {
                     let any = any.parse().expect("a literal address");
-                    let endpoint = giong_quic::Endpoint::client(any)?;
+                    let bind = || giong_quic::Endpoint::client(any);
+                    let endpoint = pool.grants.call(bind)?;
                     slot.get_or_init(|| endpoint)
                 }
             };
-            let conn = endpoint.connect_early(addr, &origin.host, quic).await?;
+            // Also under the grants the endpoint was made under, which know
+            // the address from the lookup: those of the request were asked
+            // about the name and where it leads, and know no address.
+            let connect = endpoint.connect_early(addr, &origin.host, quic);
+            let conn = pool.grants.run(connect).await?;
             let conn =
                 h3::Connection::start(conn, config.max_head_size, config.qpack_table_size).await?;
             // With a ticket the connection opens before any packet comes
@@ -1917,7 +2167,9 @@ impl Client {
     }
 
     /// The UDP port `origin` advertised HTTP/3 on, while that holds and the
-    /// alternative is not known to be out of reach.
+    /// alternative is not known to be out of reach. None either for a request
+    /// under a capability grant that has no rule for that port: it asked for
+    /// the origin alone, which it has over TCP.
     #[cfg(feature = "http3")]
     fn h3_alternative(&self, origin: &url::Origin) -> Option<u16> {
         let mut alternatives = self.shared.h3.alternatives.borrow_mut();
@@ -1929,6 +2181,19 @@ impl Client {
         }
         if alternative.broken_until.is_some_and(|until| now < until) {
             return None;
+        }
+        if giong::companion::active() {
+            // The port of the connection that is there may be an earlier one.
+            let origins = self.shared.h3.origins.borrow();
+            let open = origins
+                .get(origin)
+                .into_iter()
+                .flatten()
+                .find_map(H3Slot::open);
+            let open = open.map(|open| open.conn.peer_addr().port());
+            if !giong::companion::may_resolve(&origin.host, open.unwrap_or(alternative.port)) {
+                return None;
+            }
         }
         Some(alternative.port)
     }
@@ -2006,8 +2271,9 @@ impl Client {
         let streamed = source.is_some();
         let mut hops = 0;
         let mut method = Cow::Borrowed(method);
-        // The URL redirected to, once there is one.
+        // The URL redirected to, once there is one, and by which.
         let mut moved: Option<Url> = None;
+        let mut by = String::new();
         loop {
             let url = moved.as_ref().unwrap_or(first);
             let pending = self
@@ -2021,7 +2287,11 @@ impl Client {
                     &mut source,
                     trailers,
                 )
-                .await?;
+                .await
+                .map_err(|e| match hops {
+                    0 => e,
+                    _ => e.redirected(&by),
+                })?;
             let status = pending.head.status;
             // A streamed body cannot be sent a second time.
             if max == 0 || streamed || !matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -2077,10 +2347,78 @@ impl Client {
             // The redirect's own body is read and dropped, so that its
             // connection can serve the next request.
             pending.read_whole(config).await?;
+            by = url.to_string();
             moved = Some(next);
             hops += 1;
         }
     }
+}
+
+/// Checks what a request on `route` needs under the capability grants in
+/// force: the origin, and the proxy it goes through. A proxy connects on the
+/// request's behalf to the host the request names, so that host is what the
+/// request reaches, whoever makes the TCP connection. For every request, as
+/// the connection it goes on may have been opened by work that was not under
+/// them.
+fn granted(route: &Route) -> Result<(), Error> {
+    let origin = &route.origin;
+    check_name(&origin.host, origin.port).map_err(|e| conn::connect_error(origin, e))?;
+    match &route.proxy {
+        None => Ok(()),
+        Some(proxy) => {
+            check_name(&proxy.host, proxy.port).map_err(|e| conn::proxy_error(proxy, origin, e))
+        }
+    }
+}
+
+/// Whether a request on `route` may use a connection that was open already,
+/// to the address `to`: the host it was opened to may have led there for work
+/// that may go there, as to a service of this machine. If not, that is no
+/// refusal: the request opens another, to an address that its capability
+/// grants give, or learns there that none is. The others keep theirs.
+fn given(route: &Route, to: impl FnOnce() -> io::Result<std::net::SocketAddr>) -> bool {
+    match &route.proxy {
+        None => may_use(&route.origin.host, route.origin.port, to),
+        Some(proxy) => may_use(&proxy.host, proxy.port, to),
+    }
+}
+
+/// Whose connection a request to `origin` is to open, by what the capability
+/// grants in force leave of `all` its addresses. `others`: there is one open
+/// that is not for the request, whatever it finds now.
+#[cfg(feature = "http3")]
+fn only(origin: &url::Origin, port: u16, all: &[std::net::SocketAddr], others: bool) -> Only {
+    let may = |to: &&_| giong::companion::may_lead(&origin.host, port, **to);
+    let mut left: Vec<_> = all.iter().filter(may).copied().collect();
+    if left.len() == all.len() && !others {
+        return None;
+    }
+    left.sort_unstable();
+    Some(left)
+}
+
+#[cfg(feature = "http3")]
+fn h3_failed(origin: &url::Origin, port: u16, e: io::Error) -> Error {
+    Error::io(
+        ErrorKind::Connect,
+        format!(
+            "cannot connect to {origin} over HTTP/3 (does the server speak HTTP/3 on UDP port \
+             {port}, and is UDP allowed on the way?)"
+        ),
+        e,
+    )
+}
+
+#[cfg(feature = "http3")]
+fn h3_too_slow(origin: &url::Origin, port: u16, connect_timeout: Duration) -> Error {
+    Error::new(
+        ErrorKind::Timeout,
+        format!(
+            "connecting to {origin} over HTTP/3 took longer than {connect_timeout:?}; check that \
+             the server speaks HTTP/3 on UDP port {port} and that UDP is allowed on the way, or \
+             raise ClientBuilder::connect_timeout"
+        ),
+    )
 }
 
 /// How long a connection attempt runs alone before the next address starts
@@ -2628,32 +2966,32 @@ fn reveal_headers(
 ) -> Result<Vec<(String, String)>, Error> {
     // The host the server reads the request as for: a `Host` header set
     // for another would steer a secret bound to this one elsewhere on the
-    // same server.
-    let named = headers
+    // same server. All of them, as it is the server that chooses one.
+    let set = headers
         .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case("host"))
-        .map_or(&*url.host, |(_, v)| host_of(v));
-    let named = named.strip_suffix('.').unwrap_or(named);
-    if let Some(peer) = conn.peer() {
-        if !named.eq_ignore_ascii_case(peer.host()) {
-            return Err(Error::request(format!(
-                "{what}: the request names the host {named:?} but its connection goes to {:?}; \
-                 a secret header is sent only to the host it is bound to",
-                peer.host()
-            )));
+        .filter(|(n, _)| n.eq_ignore_ascii_case("host"));
+    let mut named: Vec<_> = set.map(|(_, v)| host_of(v)).collect();
+    if named.is_empty() {
+        named.push(&url.host);
+    }
+    if let (Some(peer), Some((name, secret))) = (conn.peer(), secrets.first()) {
+        for host in named {
+            let host = host.strip_suffix('.').unwrap_or(host);
+            if !host.eq_ignore_ascii_case(peer.host()) {
+                let why = format!(
+                    "the request names the host {host:?} but its connection goes to {:?}",
+                    peer.host()
+                );
+                let fix = "leave out the Host header, or name in it the host of the URL";
+                return Err(not_revealed(what, name, secret.withheld(&why, fix)));
+            }
         }
     }
     let mut all = headers.to_vec();
     for (name, secret) in secrets {
         let value = secret
             .reveal_to(conn, |bytes| std::str::from_utf8(bytes).map(str::to_owned))
-            .map_err(|e| {
-                Error::io(
-                    ErrorKind::Request,
-                    format!("{what}: the secret for the {name} header was not revealed"),
-                    e,
-                )
-            })?
+            .map_err(|e| not_revealed(what, name, e))?
             .map_err(|_| {
                 Error::request(format!(
                     "{what}: the secret {:?} for the {name} header is not UTF-8",
@@ -2671,15 +3009,31 @@ fn reveal_headers(
     Ok(all)
 }
 
+/// The error of a request whose secret for the header `name` was refused.
+#[cfg(feature = "unstable-grants")]
+fn not_revealed(what: &str, name: &str, e: io::Error) -> Error {
+    Error::io(
+        ErrorKind::Request,
+        format!("{what}: the secret for the {name} header was not revealed"),
+        e,
+    )
+}
+
 /// The host of a `Host` header's value: without the port, and an IPv6
-/// address without its brackets.
+/// address without its brackets. All of the value if it is not one host.
 #[cfg(feature = "unstable-grants")]
 fn host_of(value: &str) -> &str {
     let value = value.trim();
-    if let Some(rest) = value.strip_prefix('[') {
-        return rest.split(']').next().unwrap_or(rest);
-    }
-    value.rsplit_once(':').map_or(value, |(h, _)| h)
+    let digits = |port: &str| port.bytes().all(|b| b.is_ascii_digit());
+    let (host, port) = match value.strip_prefix('[').and_then(|v| v.split_once(']')) {
+        Some((host, "")) => return host,
+        Some((host, rest)) => (host, rest.strip_prefix(':')),
+        None => match value.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => return value,
+        },
+    };
+    port.filter(|port| digits(port)).map_or(value, |_| host)
 }
 
 fn encode_request(
@@ -2820,9 +3174,15 @@ impl RequestBuilder {
     /// request names that host (no `Host` header naming another); otherwise
     /// `send` fails with an error whose source is `GIONG-E0054`.
     ///
+    /// The client keeps the connections it opens for work under a grant with
+    /// secrets apart from its others, which do not say where they go:
+    /// [`max_connections_per_host`](ClientBuilder::max_connections_per_host)
+    /// holds for each of the two.
+    ///
     /// Such a request goes over HTTP/1.1 or HTTP/2, not HTTP/3 (whose
-    /// connections do not say where they go yet), and not through a proxy
-    /// (the connection then goes to the proxy). A redirect to another
+    /// connections do not say where they go yet). Through a proxy it is
+    /// refused, before anything is sent: whatever the secret is bound to, it
+    /// is the proxy that would get it. A redirect to another
     /// origin drops the header, as it drops `Authorization`.
     #[cfg(feature = "unstable-grants")]
     pub fn header_secret(mut self, name: &str, secret: giong::grant::SecretRef) -> Self {
@@ -3115,9 +3475,13 @@ fn body_closed() -> Error {
 /// The error of a request whose time is up, which may have been spent in line
 /// while the connections of others could not be opened.
 fn timed_out(client: &Client, method: &str, url: &Url, timeout: Duration) -> Error {
-    let hosts = client.shared.hosts.borrow();
-    let pool = hosts.get(&client.route(url));
-    let why = if pool.is_some_and(pool::is_out_of_reach) {
+    let pools = client.pools(&client.route(url));
+    let is_closed = |pool: &pool::Shared| pool.borrow().counts().0 == 0;
+    let why = if pools.iter().any(pool::is_out_of_reach)
+        && pools
+            .iter()
+            .all(|p| pool::is_out_of_reach(p) || is_closed(p))
+    {
         format!(
             ": no connection to {} is open, and the last attempt to open one failed; check that \
              the server is reachable from here. If it",
@@ -3481,6 +3845,48 @@ impl fmt::Debug for StreamingResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A task that waits for a request is as large as this future: its answer
+    /// is in there once beside the one that `execute` makes, and not twice.
+    #[test]
+    fn a_request_has_room_for_one_answer() {
+        let client = Client::new();
+        let url = Url::parse("http://example.com/").unwrap();
+        let (mut body, mut source) = (None, None);
+        let once = client.execute(
+            "GET",
+            &url,
+            &[],
+            #[cfg(feature = "unstable-grants")]
+            &[],
+            &mut body,
+            &mut source,
+            false,
+        );
+        let run = client.run(
+            "GET",
+            &url,
+            Vec::new(),
+            #[cfg(feature = "unstable-grants")]
+            Vec::new(),
+            None,
+            None,
+            false,
+        );
+        let more = size_of_val(&run) - size_of_val(&once);
+        let answer = size_of::<Pending>();
+        assert!(more < 2 * answer, "{more} bytes, an answer has {answer}");
+    }
+
+    /// Who waits for the answers to PINGs does not hold the route, which only
+    /// says which connections are asked.
+    #[test]
+    fn a_ping_does_not_keep_the_route() {
+        let client = Client::new();
+        let ping = client.ping_idle_http2("http://example.com/", Duration::from_secs(1));
+        let size = size_of_val(&ping);
+        assert!(size < 250, "{size}");
+    }
 
     #[test]
     fn requests_are_encoded_with_host_agent_and_length() {

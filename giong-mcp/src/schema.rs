@@ -552,11 +552,14 @@ pub(crate) fn grants() -> Value {
                     "label": text(),
                     "audit": { "type": "boolean" },
                     "rules": array(text()),
+                    "secrets": array(text()),
                     "allowed": int(),
                     "refused": int(),
                     "audited": int(),
                 }),
-                &["label", "audit", "rules", "allowed", "refused", "audited"],
+                &[
+                    "label", "audit", "rules", "secrets", "allowed", "refused", "audited",
+                ],
             )),
             "decisions": array(object(
                 json!({
@@ -565,8 +568,9 @@ pub(crate) fn grants() -> Value {
                     "effect": text(),
                     "target": text(),
                     "verdict": { "type": "string", "enum": ["refused", "audited", "allowed"] },
+                    "rule": { "type": ["string", "null"] },
                 }),
-                &["unix_ms", "grant", "effect", "target", "verdict"],
+                &["unix_ms", "grant", "effect", "target", "verdict", "rule"],
             )),
             "note": text(),
         }),

@@ -76,7 +76,7 @@ pub(super) enum To<'a> {
     /// The peer that a datagram socket is connected to.
     Peer(&'a Lookouts),
     /// The datagram socket with this address.
-    Addr(&'a SockAddr, &'a Lookouts),
+    Addr(&'a Peer, &'a Lookouts),
 }
 
 /// Sends the bytes of `buf` on `fd`, with the descriptors `fds` (may be
@@ -134,6 +134,7 @@ pub(super) async fn send<B: IoBuf>(
         (*m).hdr.msg_iov = ptr::addr_of_mut!((*m).iov);
         (*m).hdr.msg_iovlen = 1;
         if let To::Addr(to, _) = to {
+            let to = to.addr();
             // A `SockAddr` holds `len()` valid bytes, which fit in
             // `sockaddr_storage`.
             ptr::copy_nonoverlapping(
@@ -164,12 +165,16 @@ pub(super) async fn send<B: IoBuf>(
         To::Peer(lookouts) => (DATAGRAM, Some((lookouts, None))),
         To::Addr(to, lookouts) => (DATAGRAM, Some((lookouts, Some(to)))),
     };
+    let file = match to {
+        To::Addr(to, _) => to.file.clone(),
+        _ => PeerFile::default(),
+    };
     let io = send_io(fd, &out, flags);
     // SAFETY: the header and what it points at are in `out` (a `KernelBox`),
     // `control` (a `Vec`'s heap buffer) and `buf` (an `IoBuf`), all owned by
-    // the operation; the descriptors the control data names are `dups`,
-    // owned by it too.
-    let (res, _, parts) = unsafe { Op::new(io, (buf, control, dups, out)) }.await;
+    // the operation; the descriptors the control data names are `dups`, and
+    // the one the address may name is `file`'s, owned by it too.
+    let (res, _, parts) = unsafe { Op::new(io, (buf, control, dups, out, file)) }.await;
     if let Some((lookouts, to)) = room {
         if res == -libc::EAGAIN {
             // SAFETY: as above; with `DATAGRAM` it waits for no room.
@@ -177,12 +182,12 @@ pub(super) async fn send<B: IoBuf>(
                 let io = send_io(fd, &parts.3, DATAGRAM);
                 room::send(fd, lookouts, to, io, parts)
             };
-            let (res, (buf, ..)) = sent.await;
-            return (sent_bytes(res), buf);
+            let (res, (buf, .., file)) = sent.await;
+            return (sent_bytes(res).map_err(|e| file.explain(e)), buf);
         }
         lookouts.close_idle();
     }
-    (sent_bytes(res), parts.0)
+    (sent_bytes(res).map_err(|e| parts.4.explain(e)), parts.0)
 }
 
 fn send_io(fd: RawFd, out: &KernelBox<Outgoing>, flags: i32) -> Io {
@@ -429,6 +434,126 @@ pub(crate) fn sock_addr(addr: &SocketAddr) -> io::Result<SockAddr> {
         io::ErrorKind::InvalidInput,
         "an unnamed Unix socket address cannot be bound, connected or sent to",
     ))
+}
+
+/// The address of a Unix socket to connect or send to.
+#[derive(Clone)]
+pub(crate) struct Peer {
+    addr: SockAddr,
+    file: PeerFile,
+}
+
+/// Under a capability grant, the socket file of a [`Peer`], which its address
+/// names by this descriptor of it, and the path that was given for it. Kept
+/// until the kernel is done with the address: the number could mean another
+/// file by then. It has no size without the feature.
+#[derive(Clone, Default)]
+struct PeerFile(
+    #[cfg(feature = "unstable-grants")] Option<std::sync::Arc<(OwnedFd, std::path::PathBuf)>>,
+);
+
+impl From<SockAddr> for Peer {
+    fn from(addr: SockAddr) -> Self {
+        Self {
+            addr,
+            file: PeerFile::default(),
+        }
+    }
+}
+
+impl From<std::net::SocketAddr> for Peer {
+    fn from(addr: std::net::SocketAddr) -> Self {
+        SockAddr::from(addr).into()
+    }
+}
+
+impl Peer {
+    /// The socket at `plain`, an absolute path that a capability grant names,
+    /// reached without following links: what is then connected to is the
+    /// file found here, whatever takes its place meanwhile. `given` is the
+    /// path work gave for it.
+    #[cfg(feature = "unstable-grants")]
+    pub(crate) fn beneath(plain: &std::path::Path, given: &std::path::Path) -> io::Result<Self> {
+        let file = crate::fs::open_socket(plain, given)?;
+        Ok(Self {
+            addr: SockAddr::unix(proc_path(&file))?,
+            file: PeerFile(Some(std::sync::Arc::new((file, given.to_path_buf())))),
+        })
+    }
+
+    pub(crate) fn addr(&self) -> &SockAddr {
+        &self.addr
+    }
+
+    /// They have the same address. Under a grant: they are the same file, by
+    /// whatever descriptors.
+    pub(super) fn is(&self, other: &Self) -> bool {
+        #[cfg(feature = "unstable-grants")]
+        if self.file.0.is_some() || other.file.0.is_some() {
+            let which = |peer: &Self| crate::fs::which(&peer.file.0.as_deref()?.0).ok();
+            return which(self).is_some_and(|file| which(other) == Some(file));
+        }
+        let bytes = |addr: &SockAddr| {
+            // SAFETY: a `SockAddr` holds `len()` bytes from `as_ptr()` on.
+            unsafe { std::slice::from_raw_parts(addr.as_ptr().cast::<u8>(), addr.len() as usize) }
+        };
+        bytes(&self.addr) == bytes(&other.addr)
+    }
+
+    /// `err`, of a connect to this. Says what is missing when the kernel did
+    /// not find the open socket by its descriptor.
+    pub(crate) fn explain(&self, err: io::Error) -> io::Error {
+        self.file.explain(err)
+    }
+}
+
+impl PeerFile {
+    /// See [`Peer::explain`].
+    fn explain(&self, err: io::Error) -> io::Error {
+        #[cfg(feature = "unstable-grants")]
+        if let Some((file, given)) = self.0.as_deref() {
+            let there = || proc_path(file).symlink_metadata().is_ok();
+            if err.kind() == io::ErrorKind::NotFound && !there() {
+                return no_proc("connect to", given);
+            }
+        }
+        err
+    }
+}
+
+/// Where the kernel names the open files of the thread that asks. Not
+/// `/proc/self/fd`, which is the main thread's: another can have a table of its
+/// own (`unshare(CLONE_FILES)`), and the main one can have ended.
+#[cfg(target_os = "linux")]
+const OPEN_FILES: &str = "/proc/thread-self/fd";
+
+/// A path to the open file `fd` of this thread.
+#[cfg(feature = "unstable-grants")]
+pub(crate) fn proc_path(fd: &OwnedFd) -> std::path::PathBuf {
+    std::path::Path::new(OPEN_FILES).join(fd.as_raw_fd().to_string())
+}
+
+/// `path` is the address of a socket that was bound under a grant: it names a
+/// directory by a descriptor of the thread that bound it, and says nothing to
+/// anyone else.
+#[cfg(target_os = "linux")]
+pub(crate) fn bound_by_descriptor(path: &std::path::Path) -> bool {
+    path.starts_with(OPEN_FILES)
+}
+
+/// Under a capability grant a Unix socket is reached by a descriptor, which
+/// takes `/proc`: the refusal without it. `path` is the one that was given.
+#[cfg(feature = "unstable-grants")]
+#[cold]
+pub(crate) fn no_proc(what: &'static str, path: &std::path::Path) -> io::Error {
+    crate::grant::refused_after_all(
+        what,
+        path,
+        "giong names the Unix sockets of granted work by descriptors in /proc/thread-self/fd, \
+         which is not there",
+        "mount /proc where this process runs (containers and chroots without it are the usual \
+         reason)",
+    )
 }
 
 /// The credentials of the process at the other end of a Unix socket, as the

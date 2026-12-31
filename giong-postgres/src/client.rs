@@ -14,6 +14,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use giong::companion::MadeUnder;
+
 use crate::config::Config;
 use crate::connect::{self, ReadBuf, Startup, Stream};
 use crate::error::{DbError, Error, ErrorKind};
@@ -198,6 +200,9 @@ struct Conn {
     head_since: Cell<Option<giong::time::Instant>>,
     config: Config,
     key: Option<(i32, i32)>,
+    /// The capability grants it was opened under. Whoever may use the
+    /// connection may cancel what it runs.
+    grants: MadeUnder,
     /// Several tasks send statements on this connection at once (it is among
     /// a pool's shared connections): none of them may leave a transaction
     /// open, which would take in the statements of the others.
@@ -488,11 +493,15 @@ impl Wakers {
     /// Adds `waker` unless it would wake a task already here.
     fn register(&mut self, waker: &Waker) {
         match &self.first {
-            None => self.first = Some(waker.clone()),
-            Some(w) if w.will_wake(waker) => {}
+            None => self.first = Some(giong::companion::kept_waker(waker)),
+            Some(w) if giong::companion::wakes_same(w, waker) => {}
             Some(_) => {
-                if !self.more.iter().any(|w| w.will_wake(waker)) {
-                    self.more.push(waker.clone());
+                if !self
+                    .more
+                    .iter()
+                    .any(|w| giong::companion::wakes_same(w, waker))
+                {
+                    self.more.push(giong::companion::kept_waker(waker));
                 }
             }
         }
@@ -708,6 +717,7 @@ impl Client {
             stream,
             config,
             key,
+            grants: MadeUnder::new(),
             shared: Cell::new(false),
             idle_wakers: RefCell::new(Vec::new()),
             requests: Cell::new(0),
@@ -967,6 +977,7 @@ impl Client {
         CancelToken {
             config: self.conn.config.without_password(),
             key: self.conn.key,
+            grants: self.conn.grants.clone(),
             lease: self.conn.lease.borrow().clone(),
         }
     }
@@ -1028,8 +1039,11 @@ impl Client {
     /// Wakes `waker` once nothing is in flight, or the connection fails.
     pub(crate) fn wake_when_idle(&self, waker: &Waker) {
         let mut wakers = self.conn.idle_wakers.borrow_mut();
-        if !wakers.iter().any(|w| w.will_wake(waker)) {
-            wakers.push(waker.clone());
+        if !wakers
+            .iter()
+            .any(|w| giong::companion::wakes_same(w, waker))
+        {
+            wakers.push(giong::companion::kept_waker(waker));
         }
     }
 
@@ -1333,7 +1347,7 @@ impl Conn {
         sync.inner.borrow_mut().abandoned = true;
         st.queue.push_back(sync);
         if let Some(w) = st.writer.take() {
-            w.wake();
+            crate::wake(w);
         }
     }
 
@@ -1740,7 +1754,7 @@ impl Conn {
             if st.broken.is_some() {
                 return Poll::Ready(());
             }
-            st.writer = Some(cx.waker().clone());
+            st.writer = Some(giong::companion::kept_waker(cx.waker()));
             Poll::Pending
         });
         if giong::time::timeout(LAST_WORDS, over).await.is_err() {
@@ -2416,7 +2430,8 @@ impl Conn {
                 self.paused.set(false);
                 return Poll::Ready(());
             }
-            self.paused_reader.set(Some(cx.waker().clone()));
+            self.paused_reader
+                .set(Some(giong::companion::kept_waker(cx.waker())));
             Poll::Pending
         })
         .await;
@@ -2471,7 +2486,7 @@ impl Client {
         if let Some(e) = &self.conn.state.borrow().broken {
             return Poll::Ready(Next::Closed(e.clone()));
         }
-        inbox.waker = Some(cx.waker().clone());
+        inbox.waker = Some(giong::companion::kept_waker(cx.waker()));
         Poll::Pending
     }
 }
@@ -2661,7 +2676,7 @@ async fn write_loop(conn: Rc<Conn>) {
             if st.closing {
                 return Poll::Ready(None);
             }
-            st.writer = Some(cx.waker().clone());
+            st.writer = Some(giong::companion::kept_waker(cx.waker()));
             Poll::Pending
         })
         .await;
@@ -2818,6 +2833,8 @@ pub struct CancelToken {
     /// need.
     config: Config,
     key: Option<(i32, i32)>,
+    /// Those the connection was opened under.
+    grants: MadeUnder,
     /// Set for a token taken from a pooled connection: ended when the
     /// connection goes back to the pool.
     lease: Option<Arc<Lease>>,
@@ -2892,8 +2909,9 @@ impl CancelToken {
                  between), so it cannot be cancelled",
             )
         })?;
+        let cancel = self.grants.run(connect::cancel(&self.config, key));
         let Some(lease) = &self.lease else {
-            return connect::cancel(&self.config, key).await;
+            return cancel.await;
         };
         // Counted until the answer comes: a connection that goes back to the
         // pool meanwhile is closed rather than lent to a task whose
@@ -2902,7 +2920,7 @@ impl CancelToken {
         if !lease.start_cancel() {
             return Err(gone());
         }
-        let sent = connect::cancel(&self.config, key).await;
+        let sent = cancel.await;
         lease.finish_cancel();
         sent
     }

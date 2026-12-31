@@ -128,6 +128,8 @@ struct Inner {
     /// [`Destination`](giong::grant::Destination)).
     #[cfg(feature = "unstable-grants")]
     peer: Option<giong::grant::Peer>,
+    /// The address it goes to (see `Conn::peer_addr`).
+    to: giong::companion::OpenTo,
 }
 
 #[cfg(feature = "unstable-grants")]
@@ -171,9 +173,15 @@ impl Connection {
             notify,
             #[cfg(feature = "unstable-grants")]
             peer: giong::grant::Destination::peer(&socket).cloned(),
+            to: giong::companion::OpenTo::new(|| socket.tcp().peer_addr()),
         });
         let driver = drive(socket, inner.clone(), settings);
         (Self { inner }, driver)
+    }
+
+    /// The address it goes to: the origin's, or the proxy's.
+    pub(crate) fn peer_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        self.inner.to.addr()
     }
 
     /// Whether another request can be sent on it now.
@@ -291,7 +299,7 @@ impl Ping {
         if let Some(dead) = &st.dead {
             return Poll::Ready(Err(dead.clone()));
         }
-        p.waker = Some(cx.waker().clone());
+        p.waker = Some(giong::companion::kept_waker(cx.waker()));
         Poll::Pending
     }
 }
@@ -350,7 +358,7 @@ impl Stream {
             if let Some(e) = &s.error {
                 return Poll::Ready(Err(e.clone()));
             }
-            s.waker = Some(cx.waker().clone());
+            s.waker = Some(giong::companion::kept_waker(cx.waker()));
             Poll::Pending
         })
         .await;
@@ -444,7 +452,7 @@ impl Stream {
                 trailers = s.trailers.take();
                 return Poll::Ready(Ok(false));
             }
-            s.waker = Some(cx.waker().clone());
+            s.waker = Some(giong::companion::kept_waker(cx.waker()));
             Poll::Pending
         })
         .await;
@@ -2026,7 +2034,7 @@ async fn drive(socket: Socket, inner: Rc<Inner>, settings: Settings) {
                     st.poked = false;
                     return Poll::Ready(Wake::Poked);
                 }
-                st.driver = Some(cx.waker().clone());
+                st.driver = Some(giong::companion::kept_waker(cx.waker()));
             }
             if alarm.poll_deadline(deadline, cx).is_ready() {
                 return Poll::Ready(Wake::Timer);

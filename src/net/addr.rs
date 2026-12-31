@@ -69,13 +69,16 @@ resolved!(
     (Ipv6Addr, u16)
 );
 
+/// `host` without the brackets an IPv6 address may be written in.
+pub(crate) fn unbracket(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 /// A host and a port: resolved at once if the host is an IP address.
 fn host_port(host: &str, port: u16) -> Target<'_> {
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-    match bare.parse::<IpAddr>() {
+    match unbracket(host).parse::<IpAddr>() {
         Ok(ip) => Target::Resolved(vec![SocketAddr::new(ip, port)]),
         Err(_) => Target::Host(host, port),
     }
@@ -199,6 +202,21 @@ pub(crate) fn resolved<A: ToSocketAddrs>(addr: &A, what: &str) -> io::Result<Vec
 /// # }).unwrap();
 /// ```
 ///
+#[cfg_attr(
+    feature = "unstable-grants",
+    doc = r"
+# Under a capability grant
+
+Under a [grant](crate::grant) a rule has to give the name, with this port,
+before anything is looked up. Of the answers those that the rule does not lead
+to are left out, private and special addresses mostly, and it fails when none
+is left. The work may then connect to the others by address, on this port, for
+a while: look the name up again before each new connection. An address that is
+given in the place of a name is returned as it is, whether or not a rule gives
+it: ask [`check`](crate::grant::check) before you connect to it by yourself.
+"
+)]
+///
 /// Cancel safe: it changes nothing.
 pub async fn lookup_host<A: ToSocketAddrs>(addr: A) -> io::Result<Vec<SocketAddr>> {
     match addr.target()? {
@@ -221,29 +239,44 @@ pub async fn lookup_host<A: ToSocketAddrs>(addr: A) -> io::Result<Vec<SocketAddr
 }
 
 /// [`lookup_granted`] for a connect by name: checked in one walk of the
-/// grant chain (`grant::check_name`), with nothing remembered for a later
-/// connect by address. Also says whether a grant in force has secrets.
+/// grant chain (`grant::name_ticket`), with nothing remembered for a later
+/// connect by address.
 #[cfg(feature = "unstable-grants")]
 #[inline(never)]
-pub(crate) async fn lookup_granted_for_connect(
-    host: &str,
-    port: u16,
-) -> io::Result<(Vec<SocketAddr>, bool)> {
-    let Some(ticket) = crate::grant::check_name(host, port)? else {
-        // An address, or a chain deeper than 64: rare, kept out of this
-        // future.
+pub(crate) async fn lookup_granted_for_connect(host: &str, port: u16) -> io::Result<Granted> {
+    let Some(ticket) = crate::grant::name_ticket(host, port)? else {
+        // An address: rare, kept out of this future.
         let addrs = Box::pin(lookup_granted(host, port, false)).await?;
-        return Ok((addrs, crate::grant::has_secrets()));
+        return Ok(Granted {
+            addrs,
+            secrets: crate::grant::has_secrets(),
+            left_out: false,
+        });
     };
     let resolver = dns::system_resolver().await?;
     // The lookup's own queries run outside the grant: the name was checked.
-    let ips = crate::grant::Suspended(resolver.lookup_ip(host)).await?;
-    let ips = ticket.admit(host, ips)?;
-    let addrs = ips
-        .into_iter()
-        .map(|ip| SocketAddr::new(ip, port))
-        .collect();
-    Ok((addrs, ticket.secrets))
+    let ips = crate::grant::Under::none(resolver.lookup_ip(host)).await?;
+    let found = ips.len();
+    let ips = ticket.admit(host, port, ips)?;
+    Ok(Granted {
+        left_out: ips.len() < found,
+        addrs: ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect(),
+        secrets: ticket.secrets,
+    })
+}
+
+/// What [`lookup_granted_for_connect`] found.
+#[cfg(feature = "unstable-grants")]
+pub(crate) struct Granted {
+    /// The addresses that the grants in force let the name lead to.
+    pub(crate) addrs: Vec<SocketAddr>,
+    /// Whether one of those grants has secrets.
+    pub(crate) secrets: bool,
+    /// Whether the name leads to other addresses as well.
+    pub(crate) left_out: bool,
 }
 
 /// [`lookup_host`] of a name under a capability grant: the name and port are
@@ -257,12 +290,9 @@ pub(crate) async fn lookup_granted(
     port: u16,
     keep_in_set: bool,
 ) -> io::Result<Vec<SocketAddr>> {
-    crate::grant::check(&crate::grant::Effect::Resolve {
-        host,
-        port: Some(port),
-    })?;
+    crate::grant::check_name(host, port)?;
     let resolver = dns::system_resolver().await?;
-    let ips = crate::grant::Suspended(resolver.lookup_ip(host)).await?;
+    let ips = crate::grant::Under::none(resolver.lookup_ip(host)).await?;
     let ips = crate::grant::admit_resolved(host, Some(port), ips, keep_in_set)?;
     Ok(ips
         .into_iter()

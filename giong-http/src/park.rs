@@ -842,6 +842,7 @@ impl<S: Parkable> Parking<S> {
     /// Moves the entries other threads woke to `ready`, and makes sure the
     /// next of them wakes the sweeper, whose task `waker` is.
     #[cfg(all(feature = "rescue", target_os = "linux"))]
+    #[allow(clippy::disallowed_methods)] // the server's own tasks
     fn take_remote(&self, waker: &Waker) {
         let Some(remote) = &self.remote else {
             return;
@@ -891,9 +892,10 @@ impl<S: Parkable> Parking<S> {
         if self.handed_all.get() && self.inner.borrow().parked == 0 {
             return Poll::Ready(true);
         }
+        // The accept loop is polled by the program's own code.
         let replace = match self.shutdown_waiter.take() {
-            Some(w) if w.will_wake(waker) => w,
-            _ => waker.clone(),
+            Some(w) if giong::companion::wakes_same(&w, waker) => w,
+            _ => giong::companion::kept_waker(waker),
         };
         self.shutdown_waiter.set(Some(replace));
         Poll::Pending
@@ -1059,6 +1061,7 @@ fn free<S>(inner: &mut Inner<S>, idx: u32) {
 /// gives the parked tasks' memory back after a burst. Ends once nothing is
 /// parked and either the runtime is shutting down or the accept loop's
 /// slots are gone (this task then holds the last reference).
+#[allow(clippy::disallowed_methods)] // the server's own tasks
 fn sweep<S: Parkable>(parking: Rc<Parking<S>>) -> impl Future<Output = ()> {
     /// Drops the parked connections if the task is dropped before it ends
     /// (at the runtime's teardown).
@@ -1208,6 +1211,7 @@ async fn hand_over<S: Parkable>(rc: &Rc<Parking<S>>) -> Result<(), ()> {
 }
 
 #[cfg(all(feature = "unstable-handoff", target_os = "linux"))]
+#[allow(clippy::disallowed_methods)] // the server's own tasks
 async fn hand_over_to<S: Parkable>(
     rc: &Rc<Parking<S>>,
     cfg: &handoff::Config,

@@ -1,0 +1,36 @@
+1 connect host localhost port 80
+2 connect host localhost port 80
+3 connect host api.example.com port 443
+4 connect host a port 1
+5 connect host 1.example port 65535
+6 connect host _sip._tcp.example.com any port
+7 connect host xn--vit-jk4b.example port 443
+8 connect beneath internal any port
+9 connect beneath a.b port 7
+10 connect_private beneath svc.cluster.local port 8080
+11 connect_private host localhost port 5432
+12 connect net 10.0.0.7 prefix 32 port 5432
+13 connect net 10.0.0.7 prefix 32 port 5432
+14 connect net 127.0.0.1 prefix 32 any port
+15 connect net 169.254.169.254 prefix 32 port 80
+16 connect net 0.0.0.1 prefix 32 port 80
+17 connect net 255.255.255.255 prefix 32 port 9
+18 connect net 8.0.0.0 prefix 7 port 53
+19 connect net 100.64.0.0 prefix 10 any port
+20 connect net 192.0.2.6 prefix 31 port 1
+21 connect net ::1 prefix 128 port 443
+22 connect net fd00::7 prefix 128 port 443
+23 connect net fd00:: prefix 8 port 443
+24 connect net 2000:: prefix 3 port 443
+25 connect net 2001:db8:: prefix 127 port 443
+26 connect net 64:ff9b::a00:7 prefix 128 port 5432
+27 connect net 64:ff9b:1::a00:7 prefix 128 port 5432
+28 connect net 2002:a00:7::1 prefix 128 port 5432
+29 connect net ::7f00:1 prefix 128 port 80
+30 connect net ::fffe:0:0 prefix 95 port 80
+31 connect net fe80::1 prefix 128 port 80
+32 listen 127.0.0.1 port 0
+33 listen 0.0.0.0 port 80
+34 listen :: port 65535
+35 listen ::1 port 0
+36 listen 255.0.0.1 port 1

@@ -213,6 +213,10 @@ impl Acme {
     /// certificate from ACME, the terms were not agreed to, or the state
     /// directory cannot be used. That the authority cannot be reached is no
     /// error here: it is tried again, and [`Renewer::status`] tells.
+    ///
+    /// Under a capability grant (`unstable-grants`), which holds for all the
+    /// certificates' later work too, [`Code::GrantDenied`] if it has no rule
+    /// to write in the state directory.
     pub fn start(self, runtime: &Handle) -> io::Result<Renewer> {
         let external = match &self.external {
             None => None,
@@ -245,6 +249,9 @@ impl Acme {
         }
         let store = Store::new(self.state_dir.clone());
         let in_dir = |e: io::Error| {
+            if giong::grant::is_refusal(&e) {
+                return e;
+            }
             config(
                 format!(
                     "the state directory {} cannot be used: {e}",

@@ -322,7 +322,7 @@ impl Retries {
             return false;
         }
         match &mut wait.waker {
-            Some(w) if w.will_wake(waker) => {}
+            Some(w) if w.wakes_same(waker) => {}
             w => *w = Some(KeptWaker::new(waker)),
         }
         true

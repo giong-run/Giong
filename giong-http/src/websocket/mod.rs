@@ -573,6 +573,11 @@ where
         Ok(agreed) => agreed,
         Err(refusal) => return refusal,
     };
+    // The server runs it, or drops it unused, in a task that has nothing to
+    // do with the handler's: under the capability grants that are in force
+    // here.
+    let grants = giong::companion::MadeUnder::new();
+    let mut on_open = giong::companion::Kept::under(Some(on_open), grants.clone());
     let mut resp = Response::switching_protocols();
     if let Some(p) = &agreed.protocol {
         resp = resp.header("Sec-WebSocket-Protocol", p);
@@ -585,7 +590,10 @@ where
         settings: config.settings(),
         protocol: agreed.protocol,
         deflate: agreed.deflate,
-        on_open: Box::new(move |ws| Box::pin(on_open(ws))),
+        on_open: Box::new(move |ws| {
+            let open = on_open.with(|f| (f.take().expect("a connection opens once"))(ws));
+            Box::pin(grants.run(open))
+        }),
     })
 }
 
