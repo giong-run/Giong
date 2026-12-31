@@ -8,6 +8,410 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.45] - 2026-12-31
+
+### Added
+
+- **giong**: `grant::check`, `grant::Effect` and `grant::is_refusal` are in every build, so that a
+  library asks a capability grant before an effect of its own without a feature that somebody could
+  forget. Without `grants` they allow everything and cost nothing. `is_refusal` finds the refusal of
+  a grant in any error that passes on its source, whatever crate wrapped it.
+- **docs**: [how to limit what a piece of work may do](docs/guides/grants.md): plug-ins, a grant for
+  each request, durable workflows, finding the rules, and what to avoid.
+- **giong** (`unstable-grants`): a refusal, `grant::Decision` (`rule`) and giong-mcp's `grants` tool
+  have the rule that is missing, as a line that `GrantBuilder::rules` takes.
+- **giong-grpc** (`unstable-grants` of giong): a call that a capability grant refuses fails with the
+  status `INTERNAL`, whose `error_code()` is `GIONG-E0053`, and not with `UNAVAILABLE`, which asks for
+  another try. `giong::grant::is_refusal` finds the refusal in the `Status`.
+- **giong-durable** (`unstable-grants` of giong): `giong::grant::is_refusal` finds the refusal of a
+  grant in the error of a journal. What a step or a workflow failed with is kept as text, and is no
+  refusal for it, the first time as after a crash.
+- **giong** (`unstable-grants`): `GrantBuilder` is `Debug`: its label and its rules, and of a secret the
+  name.
+- **giong** (`unstable-grants`): rules of a capability grant as text.
+  `Grant::builder("plugin:weather").rules(&text)` reads a manifest with one rule a line
+  (`connect api.weather.example:443`, `files "/srv/my docs" read-write`), several texts and rules in
+  code add up, and `Grant::rules` writes the same text. A path with a space, a `#` or anything but
+  visible ASCII in it is in quotes. What giong does not understand is an error with its line and
+  never skipped, and so is a word more than 16 columns to the right of the one before it, which
+  whoever reads the file may not see. A grant has at most 1024 rules.
+- **giong** (`unstable-grants`): `GrantBuilder::connect_private`, for a name that may lead into a
+  private network (`"db.internal:5432"`, `"*.svc.cluster.local:8080"`).
+- **giong** (`unstable-grants`): the error `GIONG-E0059` (`Code::GrantInvalid`) for a rule that a
+  grant does not take. It names the label, the line, the rule and one reason, and says what to
+  write. A directory that is not there is one too. Both were `GIONG-E0004`.
+- **giong** (`unstable-grants`): `Grant::secrets`, the names of a grant's secrets and where they may
+  go. giong-mcp's `grants` tool has them in a field of their own.
+- **giong**: capability grants are stable, behind the feature `grants` (off by default and compiled
+  out). `Grant::builder("plugin:weather").connect("api.weather.example:443").build()?` says what a
+  piece of work may reach, and `grant.scope(|| work()).await` runs it under that: hosts and
+  addresses, ports to listen on, directories, Unix sockets and programs, and nothing else.
+  docs/STABILITY.md has what is promised for the rest of 1.x, and docs/guides/grants.md how to use
+  them. Secrets, the journal of refusals, the counts and the effect manifest of the process stay
+  behind `unstable-grants`, which turns `grants` on. Take the companion crates of the same release or
+  newer ones: an older one builds with this giong and does not ask the grant everywhere.
+
+### Changed
+
+- **giong** (`unstable-grants`): `Effect` is opaque and `check` takes it by value:
+  `check(Effect::connect(addr))`, and so `connect_unix`, `listen`, `read`, `write` and `run`, which
+  takes the `std::process::Command` as it will be started. A name is no effect any more: look it up
+  with `giong::net::lookup_host` and ask about the address. The error of a refusal has a source.
+- **giong-http**, **giong-mcp**, **giong-tls**: the checks of a capability grant are in every build.
+  The client's requests, the address of the MCP server and the engines of the launch helper were
+  checked only with the crate's own `unstable-grants`, which is for secrets alone now, and in
+  giong-mcp for the `grants` tool.
+- **giong** (`unstable-grants`): code outside a grant that awaits a task under it gets the
+  message of its panic, not a payload of another type. Under a grant, a `..` in the path of
+  `Builder::record` and of a file that a companion crate opens is taken by the path's text, as in
+  `giong::fs`.
+- **giong** (`unstable-grants`): under a grant, removing or renaming the granted directory
+  itself is refused (it changes the directory it is in), and so is `fs::metadata` of a symbolic
+  link; Unix sockets with an abstract address are refused.
+- **giong** (`unstable-grants`): `GrantBuilder::run` takes the absolute path of a program that exists.
+  A name was looked up in `PATH` when the program was started; the error has the path it leads to.
+- **giong** (`unstable-grants`): a grant with a rule that says something else than it gives does not
+  build: a read-only directory, a socket or a program beneath a read-write directory, and a file in the
+  place of a directory. The error names all such lines and what to write instead.
+- **giong** (`unstable-grants`): the lines that an audit grant writes to stderr are
+  `{"giong":"grant-audit","grant":"..","rule":"..","for":".."}`, one for each rule that is missing, with
+  the first effect that needed it, or `"rule":null` with `"why"` where there is none. They had the
+  effect and its target alone. A path through a symbolic link beneath a granted directory has a line
+  now. A connect to an address that the work looked up has none, as the rule for the name gives it.
+  After 1024 lines one more says that there are others.
+- **giong** (`unstable-grants`): `Access` has no order (`PartialOrd`, `Ord`).
+- **giong-http**: an error after a redirect names the URL whose answer sent the request there
+  (`cannot connect to http://10.0.0.7:80 (redirected there by https://shop.example/cart): ..`). One
+  that a capability grant refused says so once, with one link, and no longer asks whether the
+  server is up.
+- **giong** (`unstable-grants`): on Windows `GrantBuilder::build` refuses `files` and `connect_unix`,
+  until the tests that try to get around such a rule have passed there. Open the file outside the grant,
+  and give the work the `File`.
+- **giong-redis** (`unstable-grants` of giong): where grants alone keep a client from the sentinels, or
+  from the primary they name, it says so at once. It asked again until the connect timeout was over.
+- **giong** (`unstable-grants`): a name granted with `connect` does not lead into a private network
+  (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`), in no form of such
+  an address (NAT64, 6to4) and not through a redirect or as a proxy of giong-http's client: whoever
+  answers for the name chooses the address. Write `connect_private` for a name of your own, which the
+  refusal says.
+- **giong** (`unstable-grants`): a range is given to `connect` (`"10.0.0.0/8:5432"`,
+  `"[fd00::/8]:443"`), and `connect_net` is gone. A range that touches loopback, link-local, multicast
+  or reserved addresses does not build, so there is no `0.0.0.0/0`, and one around a cloud's metadata
+  service does not give that, in the kernel's filter of a sealed process either. These are reached by a
+  rule for the one address.
+- **giong** (`unstable-grants`): `GrantBuilder::unix` is `connect_unix`. `listen` takes port 0 for any
+  free port, and no `*`. `Grant::rules` gives one text and no list, and `Grant::parse` is gone:
+  `GrantBuilder::rules` reads it. The path of `files` and `connect_unix` is absolute, without `.`,
+  `..`, an empty name or a slash at its end, so that `base.join("")` does not grant all of `base`.
+  A label is not empty.
+- **giong** (`unstable-grants`): the refusal of an effect says the missing rule as a line of the text.
+  For link-local addresses and metadata services it says none.
+- **giong** (`unstable-grants`): a learning run (`GIONG_EFFECTS_LEARN`) writes that text, with
+  `connect_private` for a name that led into a private network. Paths that no line could say before are
+  in it, in quotes.
+- **giong-cli**: `giong sandbox check` reads the new text. Files with `unix` or `connect_net` lines are
+  refused with the line and what it is now: make the learned file again.
+- **giong** (`unstable-grants`): work comes under a capability grant with `Grant::scope`, which takes a
+  function: `grant.scope(|| work()).await`. It calls the function at once and polls its future under
+  the grant. `Scope::grant` is gone: it took a future, so that a task started where the future is
+  made (`giong::spawn(..)` in the place of `work`) ran outside the grant, and nothing said so. For
+  tasks that are to end with the work, run a `task::Scope` inside: `grant.scope(|| scope.run(..))`.
+  A future that is awaited under other grants than those it was made under has to be allowed an
+  effect by all of them.
+- **giong** (`unstable-grants`): `grant::current` is gone. It gave one grant where several can be in
+  force, and work that was run under that one was without the others. Keep the `Grant` you built for
+  its counts and rules.
+- **giong**: without `unstable-grants` a grant keeps no counts and no journal. The refusal itself
+  (`GIONG-E0053`) and the lines of an audit grant are the same with both features.
+
+### Fixed
+
+- **giong-gateway**: where the system's ephemeral ports begin below 20001
+  (`net.ipv4.ip_local_port_range = 1024 65535`, as on many busy servers, and in gVisor), the gateway
+  had a single port for all engines with `{port}` in their command, and refused to be built with a
+  second one: "no free port on 127.0.0.1 between 20000 and 20001". There are now at least a thousand,
+  outside that range where it leaves as many.
+- **giong**: on Linux an open under a capability grant, for a path with `..` in it, could fail with
+  "Resource temporarily unavailable" (`EAGAIN`) while other programs on the machine renamed files all
+  the time. The kernel asks for another try then, and giong gave up after 16. It tries 128 times now.
+  `fs::Root` refuses a path with `..` and never had this fault.
+- **giong-gateway** (`unstable-grants` of giong): a request that a capability grant keeps from an
+  engine no longer counts as a failure of the engine: every caller of the model got `GIONG-E4402` for a
+  second, and up to 30 as it went on. A request goes to the engines that it may ask, waits for them
+  as if there were no others, and is refused where it may ask none. An engine that the gateway starts
+  itself is started, watched and asked for its health under the grants that the gateway was made
+  under, and is not started for a request that may not ask it. `giong::grant::is_refusal` finds the
+  refusal in an `Error`, and a run of `Jobs` stops at one instead of giving jobs up; it puts none in
+  a batch of a provider that it may not ask. The gateway's own clients are told that there was a
+  refusal, and not what the grant allows.
+- **giong-gateway**: a request whose engine failed goes to another one that is open again also where
+  others wait in the queue, once these have theirs. It got the failure.
+- **giong-http** (`client`, `unstable-grants` of giong): where a grant leaves a request only some of the
+  addresses of a server that speaks HTTP/2, a connection being opened to those no longer holds up
+  requests that may go to the others too, and ends with the last request that waits for it.
+- **giong-web** (`unstable-grants` of giong): the exporter of `middleware::Otlp` sends under the grants
+  that the middleware was made under. It sent under those of the first request on each worker, and
+  every span of that worker was lost where these had no rule for the collector.
+- **giong-quic** (`unstable-grants` of giong): `Endpoint::server` on port 0 needs the rule to listen,
+  as a `TcpListener` does and as it did on every other port. Without one the server was made and
+  answered nobody, and a grant in audit mode did not say that the rule was missing.
+- **giong-postgres** (`unstable-grants`): with fallback hosts or a `target_session_attrs`, an error
+  where a grant refused every host is a refusal: `is_refusal` finds it, `is_transient()` is `false`
+  and a pool does not keep it for others.
+- **giong-redis** (`sentinel`, `unstable-grants`): a primary that the grant refuses is that error, at
+  once, where the sentinels name no other and all of them were heard. It was asked for again until the
+  connect timeout, and the error then was that time was up. And one that is not to have the
+  `password_secret` no longer ends the search while another sentinel names the right one.
+- **giong-redis** (`sentinel`): the error of a search that ran out of time names a server that took
+  the connection and did not answer. It said of the sentinel that named it "not asked yet".
+- **giong-postgres**, **giong-mysql**, **giong-redis** (`unstable-grants`): the error of a refused
+  connect has the code and the page once, and does not ask whether the server is running.
+- **giong** (`unstable-grants`): work that starts itself again under its grant, over and over, does
+  not make each check longer, nor end the process with a stack overflow after some ten thousand
+  rounds. A grant that is in force already is not added again.
+- **giong** (`unstable-grants`): a waker or a buffer of granted work that panics where giong calls
+  or drops it ends nobody else's work.
+- **giong** (`unstable-grants`): the addresses of granted names that a grant remembers are no longer
+  forgotten all at once at the 1025th. One that a connection uses stays, also that of an idle
+  HTTP/3 connection of giong-http's client, which ran into its timeout after some 2000 others.
+- **giong** (`unstable-grants`): an audit grant no longer panics when stderr is closed. It logs a
+  granted name that leads to a loopback or another special address, which the same grant refuses
+  without `audit`.
+- **giong-http** (`unstable-grants`): a request with `header_secret` works in a client that was
+  used outside the grant before, also by a request that was taken from one scope to another. With
+  `http3`, a client made under a grant that names its server works for others too, where it ran
+  into its connect timeout.
+- **giong-mysql** (`unstable-grants`): `CancelToken::cancel` works under a grant for the server's
+  name, also with a `password_secret`. There and in **giong-postgres**, a cancel request goes out
+  under the grants of the connection, as for the connections of a pool.
+- **giong-redis** (`cluster`, `unstable-grants`): a command for a node that the grant refuses fails
+  at once. The `Cluster` tried the node six times, waiting in between, and each try took a line of
+  the journal. A command without a key goes to a node that the grant allows.
+- **giong-quic**, **giong-http** (`unstable-grants`, `http3`): a QUIC or HTTP/3 server works under a
+  grant with the rule to listen, as one over TCP does. What it sent to its clients was refused as a
+  connect to them.
+- **giong** (`unstable-grants`): each `GIONG-E0053` names the grant that refused, is counted, and
+  is in the journal, also that of a Unix socket which giong cannot reach without `/proc`. What no
+  rule can allow (an abstract Unix address, a `PATH` of the command's own, the seal) no longer
+  comes with the advice to add a rule.
+- **giong** (`unstable-grants`): whether a path with `..` is allowed no longer depends on the order
+  of a grant's file rules.
+- **giong** (`unstable-grants`): a Unix socket is bound and reached by a relative path also when
+  the working directory's own path is too long for a socket's address. A path with two slashes
+  after a granted directory is no longer refused, and `Builder::effects` covers opens beneath a
+  `Root` by where the root is. An address that the work's own lookup returned is allowed as the
+  host of a request too, not only for a connect.
+- **giong** (`unstable-grants`): `UnixListener::bind` and `UnixDatagram::bind` at a path that ends in
+  `.` or `..` fail, as they do without a grant. They made a socket in that directory, under the
+  directory's own name, and told an address that it did not have.
+- **giong** (`unstable-grants`): a grant with more than sixteen rules for one name, each with a
+  port of its own, allows the connects to all of them, not the first sixteen.
+- **giong** (`unstable-grants`): the rule that a `GIONG-E0053` advises is one that a grant can have:
+  with `*` where the port is not known, brackets around an IPv6 address, and an absolute directory
+  also for a relative path.
+- **giong-http**, **giong-postgres**, **giong-mysql**, **giong-redis** (`unstable-grants`): an error
+  behind which there is a refusal says so. `giong_code()` is `GIONG-E0053` (or `E0054`) and
+  `is_transient()` is `false`, and giong-web answers it with `500`, not with a `503` that asks the
+  client to come back.
+- **giong-http** (`http3`, `unstable-grants`): a server that offers HTTP/3 on a port that the grant
+  of a request does not allow is asked over TCP. Each request to it failed, or left a refusal in
+  the journal.
+- **giong-durable** (with giong's `unstable-grants`): a step that a grant refuses fails at once. It
+  was tried five times, with the waits between them. And a journal in a file is rewritten under the
+  grants it was opened under, not under those of the task whose entry made it long enough, which
+  could not write there: the journal then grew on.
+- **giong** (`unstable-grants`): `net::activated_sockets` called by work under a grant, where the
+  service manager passed no socket, does not use up the one call that a service has.
+- **giong-http**, **giong-postgres**: an error to which a hint or the place it came from was added could
+  lose its source but for the text of it. It keeps the source itself, so `raw_os_error()` is there, and
+  `giong::grant::is_refusal` finds a grant in it.
+- **giong-http** (`http3`): a request that goes over HTTP/3 because the server offers it
+  (`ClientBuilder::http3`) goes over TCP when its connection closes under it, or the server rejects
+  it, and no new one can be opened. It failed with `GIONG-E1102` or `GIONG-E1103`, although the
+  server answered over TCP: a server that stopped its HTTP/3 failed the requests that were on the
+  way.
+
+### Security
+
+- **giong-quic** (`unstable-grants` of giong): the bytes given to `SendStream::write_chunk`, which
+  the endpoint keeps until the peer has them, are dropped under the grant of the work that wrote
+  them. The owner of such a `Bytes` ran its destructor in the endpoint's driver, with the rights
+  of whoever made the endpoint; one that panicked there also ended the endpoint for everybody.
+  And the code in a `ClientConfig` or a `ServerConfig` (with `unstable-rustls`: a certificate
+  verifier or resolver, a session store, a crypto provider), which the driver calls for the
+  handshake and for every packet, runs under the grants that the configuration was made under.
+- **giong-quic** (`unstable-grants` of giong): `Endpoint::connect` and `connect_early` need the
+  grant of the work that calls them for the address. With an endpoint made outside its grant, work
+  could connect to any. Where the grants that the endpoint itself was made under have no rule for
+  the address, they fail at once with that refusal; they waited for the idle timeout, 30 seconds.
+- **giong-tls** (`unstable-grants`): the launch helper of a sealed giong-gateway refuses, as
+  `giong::process::Command` does, an engine whose environment sets a variable to a new value, which
+  can make a granted program run another. It needs the grant to listen on an engine's address too,
+  which it takes for a moment to see that nobody else has it.
+
+- **giong-mcp** (`unstable-grants`): a server started by work under a grant answers under that grant.
+  It showed the grants, the rules and the refusals of all other work, and could turn on profiling for
+  the whole service. Its tools `profile` and `slow_requests` answer with an error that says so.
+- **giong** (`unstable-grants`): ways out of a capability grant are closed. Granted
+  work could leave its grant through `Budget::spawn`; through a destructor, or a closure that
+  never ran; through a child of a scope around it; through `Runtime::run` on a lane thread;
+  through a symbolic link, with `fs::metadata`, `remove_file`, `create_dir`, `rename` and
+  `UnixListener::bind`; through the destructor of a result nobody took, or of what a panic
+  carries, also one in another destructor; through the port of an address rule, which did not
+  count for a name that led to that address; through a waker of the work's own, called by a timer,
+  the driver or a channel; through a `Root` opened by a relative path before a change of
+  directory; through `..`, on epoll where a seccomp profile hides `openat2`; through a grant in
+  audit mode of its own; through a `Resolver` with a hosts text or name servers of its own; and
+  through the `PATH` or the working directory of a granted `Command`, in which its program was
+  looked up. Every operation by path is now made beneath the granted directory's descriptor without
+  following links, on Linux and macOS,
+  and `giong::fs` checks grants on Windows, where it did not. `net::activated_sockets`,
+  `Builder::record`, `replay` and `Recording::open`, and `GrantBuilder::files` under another grant
+  need the grant for what they take or open. A grant built under another one, and a recording, are
+  opened beneath the outer grant's directory; `UnixListener::bind` leaves no socket file outside
+  when a directory on the way is replaced by a link meanwhile; and on Linux a link moved onto the
+  path of a granted Unix socket is not followed. A granted name cannot lead to the metadata services
+  of Alibaba Cloud and Azure, nor to those of Google Cloud, Oracle Cloud, Scaleway and Akamai Cloud over
+  IPv6 or to the EKS Pod Identity Agent, nor to an address of `192.0.0.0/24` (that of Oracle Compute Classic
+  is there), nor to a special address written inside an IPv6 one (NAT64, 6to4,
+  IPv4-translated).
+- **giong** (`unstable-grants`): more of them. A connect by name that was polled in one granted
+  scope first and in another then could reach a loopback or metadata address that the name led to.
+  A change of the working directory by another thread, between two looks at a relative path, let a
+  connect go to a Unix socket that no rule names, and `fs::Root::new` give a root with the rights
+  of another directory. `Builder::effects`, `Builder::sandbox` and `sandbox::seal`, called by
+  granted work in a runtime of its own, could settle a weaker sandbox for the whole process: the
+  first and the last are refused now, and the second is for that runtime's threads alone.
+- **giong** (`unstable-grants`): where the working directory of the process has been removed, a
+  relative path is refused by every grant around the work. A grant in audit mode inside another was
+  the only one asked, and let it through.
+- **giong** (`unstable-grants`): an `observe::Source` that work under a grant registered is asked,
+  and dropped, under that grant. `observe::snapshot`, which giong-mcp calls on every worker, ran
+  its code with the rights of the caller, whom a panic in it reached too.
+- **giong** (`unstable-grants`): `observe::take_profile` and `take_requests` give work under a grant
+  nothing, and its `Handle::set_profiling` and `set_request_tracing` change nothing. It could take
+  what the workers gather from whoever watches the service, and turn that off.
+- **giong** (`unstable-grants`): a function that work under a grant has run by the seal of the
+  process (`sandbox::before_seal`, hidden, new in 1.6.39) runs under that grant. It ran with the
+  rights of the service, before the sandbox was closed; one that panicked made the seal fail, and
+  one that asked for another was waited for without an end.
+- **giong** (`unstable-grants`): a directory that has two paths (a bind mount, a volume that is mounted
+  twice, one that was renamed since) is one to a grant. Work with a grant for one of them could put a
+  link on the way of a Unix socket that other work bound by the other, so that the socket was made
+  outside every granted directory. On Linux it is made in the open directory now, always: its peers
+  see an address like `/proc/thread-self/fd/7/app.sock`, and a datagram socket that expects answers has
+  to be bound outside the grant (`UnixDatagram::send_to_addr` and `connect_addr` refuse such an address,
+  which names a descriptor of the thread that bound it). A rule for a socket, a program or a read-only directory inside a
+  read-write one is refused also where it is inside by another path, and for a program that is
+  mounted as a single file from there.
+- **giong** (`unstable-grants`): the effect manifest of one runtime gives no other runtime of the
+  process more than that one's own sandbox does. On epoll, a runtime with `FileAccess::None` could
+  open whatever the manifest allows, by giong's own functions.
+- **giong** (`unstable-grants`): `sandbox::seal()` in a runtime whose sandbox allows less than that of
+  the first one with the effect manifest leaves the process what its own allows. Outside the
+  manifest's directories Landlock and seccomp kept to the sandbox of the first one, so a
+  `FileAccess::None` service that sealed itself could still read every file.
+- **giong** (`unstable-grants`): `sandbox::seal()` by a runtime without the effect manifest lets the
+  process open what the manifest of another one allows, on kernels where Landlock keeps files. The
+  seccomp filter was that of the sealing runtime alone, so the files of the manifest were refused.
+- **giong** (`unstable-grants`): before the seal, `fs::rename` asks the effect manifest of
+  `Builder::effects` about both ends. It asked about the source alone, so that a file outside the
+  manifest's directories could be replaced.
+- **giong** (`unstable-grants`): the journal is one to rely on. A refusal by the kernel (a link
+  planted in a granted directory that leads out of it) is counted and written down like any other,
+  and no longer counted as allowed; so are an address left out because a name must not lead there,
+  and, in the counts, a secret refused. Work under a grant cannot write entries under the label of
+  another grant (the label of one it builds says where: `service/tenant:42/its own`), use up the
+  lines that others' audits may write to stderr, write more than 1024 of them itself, or read the
+  refusals of other work by running under a grant that both are under.
+- **giong** (`unstable-grants`): `GrantStats::refused` counts every refusal of work under the grant,
+  also by another grant in force. Work that ran under a grant of its own, which refused it as often
+  as it liked and was gone afterwards, showed none on the grant it was given.
+- **giong** (`unstable-grants`): work under a grant is not told what exists outside it, or where
+  a link leads: a refusal and its journal entry name a path as it was given, in the same words
+  whatever is there. It sees only its own part of the journal of refusals and the grants it runs
+  under (`grant::recent_decisions`, `grant::live`), and `grant::decisions` takes nothing out of
+  the journal while a grant is in force.
+- **giong-http** (`unstable-grants`): the client checks the grant for every request, also one
+  that goes out on a connection it kept, and for each hop of a redirect. Through a proxy it
+  checks the host of the request as well as the proxy, which used to be all: **a grant that
+  allows only the proxy no longer allows what is behind it**. A kept connection that leads to a
+  loopback or another special address is not used for a granted name, nor is one over HTTP/3 to a
+  port that is not granted; the request opens one of its own, to an address that is. A secret header does not go out with a second `Host` header that names
+  another host, nor through a proxy: one bound to the host the proxy runs on went to the proxy, or
+  through a tunnel to another port of that host.
+- **giong-http** (`unstable-grants`, `websocket`): what `websocket::upgrade` runs on the connection
+  keeps the grants of the handler that called it.
+- **giong-tls**, **giong-postgres**, **giong-mysql**, **giong-redis**, **giong-mcp**
+  (`unstable-grants`): a key file for `Certificates::from_pem_isolated`, a file named in a
+  database URL, and the address of the MCP server need the grant of the code that names them.
+  The file read, and the directory a socket file is made in, are the ones that were checked,
+  whatever takes their place meanwhile.
+- **giong-mcp** (Unix): the mode `0600` that the server gives its socket goes to that file alone. Work
+  that may write in the directory could put a link in its place in time, and then the file that the
+  link leads to got the mode.
+- **giong-postgres**, **giong-mysql**, **giong-redis** (`unstable-grants`): a pool (and a Redis
+  `Cluster`) opens its connections under the grants it was made under, not under those of the
+  task that needs one. A pool handed to granted code works there, and a refusal is no longer
+  given to other tasks that use the pool.
+- **giong-http** (`unstable-grants`, `http3`): what a grant refuses one request over HTTP/3 is
+  not given to other requests to that host, nor is a failure to connect where the grant leaves
+  out an address of it, which kept the others from HTTP/3 for five minutes. The client's QUIC
+  endpoint works under the grants the client was made under, not under those of the first request.
+- **giong-compat** (`unstable-grants` of giong): the waker of granted work that a `Compat` stream
+  keeps is called and dropped under the grant.
+- **giong** (`unstable-grants`): a target of any length does not stay in the journal. Of one longer
+  than 1 KiB, or of such a label, it keeps the first KiB and the length: a thousand refused hosts
+  of a megabyte each were a gigabyte.
+- **giong** (`unstable-grants`): an IPv6 range holds no IPv4 address. One written as
+  `::ffff:127.0.0.1` was in `::/0`, in giong's check and in the filter of a sealed process.
+- **giong** (`unstable-grants`): before the seal, a Unix socket is bound only where the effect
+  manifest of `Builder::effects` lets the service write.
+- **giong** (`unstable-grants`): a learning run (`GIONG_EFFECTS_LEARN`) writes no line of a manifest
+  that somebody else chose. The path of a request with a line break in it added rules of its own.
+  What no line can say is left out, and stderr has a word about it.
+- **giong** (`unstable-grants`): what a grant refuses that several pieces of work share is in the
+  journal with the labels of the grants around it, and says so whose work it was.
+- **giong-http** (`acme`, `unstable-grants`): `Acme::start` needs the grant to write in the state
+  directory, which it then reads and writes under the grants it was started under. Work under any
+  grant could have it make directories and files anywhere, and serve the certificate, with its key,
+  of another service.
+- **giong-durable** (with giong's `unstable-grants`): `FileJournal::open` needs the grant for the
+  file.
+- **giong-postgres** (`unstable-grants`): the connection that giong-durable renews its lease on
+  while the pool is full is opened under the grants of the pool, not those of the caller.
+- **giong-quic** (`unstable-grants` of giong): datagrams that carry an address nobody has, sent to
+  a server under a grant, no longer make it forget where its clients are, which it then could not
+  answer.
+- **giong** (`unstable-grants`): a command under a capability grant cannot set a variable to a new
+  value. It could set `LD_PRELOAD`, `BASH_ENV`, `GIT_SSH_COMMAND` or the like, and a rule for one
+  program was one for every program. It may leave variables out.
+- **giong** (`unstable-grants`): `GrantBuilder::files` refuses `/`, `/proc`, `/sys`, `/dev` (but
+  `/dev/shm`) and a directory on a file system of the kernel, or with one mounted in it (proc, sysfs,
+  cgroups, the devices), whose files give the memory and the environment of the process, the disks and
+  the settings of the machine; `GrantBuilder::run` a program, and `connect_unix` a socket, that the same
+  grant lets the work replace.
+- **giong** (`unstable-grants`): `GrantBuilder::run` refuses a path that leads through `/proc`, `/sys` or
+  `/dev`, links followed. A rule for `/proc/self/fd/7` was one for every program that the work could
+  open. Name the program itself: for the one that is running, what `std::env::current_exe()` gives.
+- **giong** (`unstable-grants`): no path under a grant goes through a symbolic link, the path of a rule
+  neither. `files` and `connect_unix` followed the links that were there when the grant was built,
+  which work under another grant could have left. The error says where the link leads.
+- **giong** (`unstable-grants`): `grant::check` says `Ok` for a path only where the system goes to the
+  granted file: the path is absolute, without `..`, and no part of it is a symbolic link, and the
+  directory is still the one that the grant was built for. It compared the path as text. To change the
+  granted directory itself is refused, so a caller that removes `root.join(name)` does not lose `root`
+  by an empty name.
+- **giong** (`unstable-grants`): two grants in force with a rule for one path allow nothing there when
+  another directory took its place after the first of them was built. The work went on in the directory
+  of one of them, which the other had never held.
+- **giong** (`unstable-grants`): a refusal is one line in which every character can be seen, and of a
+  long target or of many rules it has the start. A path or a host name with a line break or an escape
+  character in it, which somebody sent, wrote lines of its own to the log and the terminal. A name with
+  a space in it is in double quotes, so that it does not read as the advice of the refusal.
+- **giong** (`unstable-grants`): a file is not created with the set-user-ID or set-group-ID bit under
+  a grant.
+
 ## [1.6.44] - 2026-12-30
 
 ### Changed
@@ -9668,7 +10072,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.44...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.45...HEAD
+[1.6.45]: https://github.com/giong-run/Giong/compare/v1.6.44...v1.6.45
 [1.6.44]: https://github.com/giong-run/Giong/compare/v1.6.43...v1.6.44
 [1.6.43]: https://github.com/giong-run/Giong/compare/v1.6.42...v1.6.43
 [1.6.42]: https://github.com/giong-run/Giong/compare/v1.6.41...v1.6.42
