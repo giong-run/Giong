@@ -36,7 +36,7 @@ harness = false
 # A server under a capability grant; the crate has no feature for them.
 [[test]]
 name = "grants"
-required-features = ["giong/unstable-grants"]
+required-features = ["giong/grants"]
 
 [lints.rust]
 # Set by `cargo fuzz` (see fuzz/).

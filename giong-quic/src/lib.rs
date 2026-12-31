@@ -101,7 +101,7 @@ impl Endpoint {
     /// Binds a server endpoint to `addr` on this worker. Bind one on every
     /// worker (for instance in `Runtime::run`) to use every core.
     ///
-    /// Under a capability grant (giong's `unstable-grants`) it needs the rule
+    /// Under a capability grant (giong's `grants`) it needs the rule
     /// to listen on `addr`, for port 0 too, as a `TcpListener` does, and no
     /// other to answer its clients. Without it this fails with `GIONG-E0053`.
     pub fn server(addr: SocketAddr, config: ServerConfig) -> io::Result<Self> {
@@ -156,7 +156,7 @@ impl Endpoint {
     /// Connects to `to`, checking its certificate against `server_name`.
     /// Fails with `GIONG-E3602`.
     ///
-    /// Under a capability grant (giong's `unstable-grants`) the caller needs
+    /// Under a capability grant (giong's `grants`) the caller needs
     /// a rule for `to`, whoever made the endpoint. So does the grant that the
     /// endpoint was made under, if there was one: it sends under that, for
     /// everybody who uses it. Where one of the two is missing this fails with

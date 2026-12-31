@@ -67,7 +67,7 @@ pub struct ResolverConfig {
     /// The servers or the hosts entries were chosen by code under a
     /// capability grant: what the resolver answers is that code's word, not
     /// the system's (see `Resolver::lookup_ip_granted`).
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     under_grant: bool,
 }
 
@@ -84,7 +84,7 @@ impl Default for ResolverConfig {
             attempts: 2,
             rotate: false,
             hosts: Vec::new(),
-            #[cfg(feature = "unstable-grants")]
+            #[cfg(feature = "grants")]
             under_grant: crate::grant::active(),
         }
     }
@@ -114,7 +114,7 @@ impl ResolverConfig {
             let hosts = read_optional("/etc/hosts")?;
             #[allow(unused_mut)]
             let mut cfg = Self::parse(&resolv, &hosts);
-            #[cfg(feature = "unstable-grants")]
+            #[cfg(feature = "grants")]
             {
                 cfg.under_grant = false;
             }
@@ -138,7 +138,7 @@ impl ResolverConfig {
         if servers.is_empty() {
             cfg.nameservers.clear();
         }
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         {
             cfg.under_grant = false;
         }
@@ -206,7 +206,7 @@ impl ResolverConfig {
     /// listen on port 53, as in `SocketAddr::from(([10, 0, 0, 2], 53))`.
     pub fn nameservers(mut self, servers: impl IntoIterator<Item = SocketAddr>) -> Self {
         self.nameservers = servers.into_iter().collect();
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         {
             self.under_grant |= crate::grant::active();
         }
@@ -526,7 +526,7 @@ impl Resolver {
     pub async fn lookup_ip(&self, host: &str) -> io::Result<Vec<IpAddr>> {
         // Under a capability grant: boxed, so that this future stays the
         // size it is without the feature.
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         if crate::grant::active() {
             return Box::pin(self.lookup_ip_granted(host)).await;
         }
@@ -598,7 +598,7 @@ impl Resolver {
     /// the resolution set (an address it names needs an address rule), and
     /// a query to a server is a datagram the code sends there: an address
     /// rule must allow it.
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     async fn lookup_ip_granted(&self, host: &str) -> io::Result<Vec<IpAddr>> {
         crate::grant::ask(&crate::grant::Asked::Resolve { host, port: None })?;
         let cfg = &self.inner.cfg;
@@ -1720,7 +1720,7 @@ mod tests {
 
     /// Nor those of work under a capability grant, which look the name up
     /// outside it.
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     #[test]
     #[cfg_attr(miri, ignore = "Miri has no sockets")]
     fn lookups_given_up_under_a_grant_do_not_pile_up() {
@@ -1985,7 +1985,7 @@ mod tests {
     /// A connect by name is checked before the lookup and its addresses after
     /// it, and work may take the future from one scope to another between the
     /// two: the grants that allowed the name are asked about them.
-    #[cfg(all(unix, feature = "unstable-grants"))]
+    #[cfg(all(unix, feature = "grants"))]
     #[test]
     fn a_connect_finished_in_another_scope_reaches_no_special_address() {
         use crate::grant::Grant;
@@ -2052,7 +2052,7 @@ mod tests {
     /// The name servers are asked by a task, which runs outside the grant of
     /// whoever looks a name up. Also where every thread is under one: in a
     /// runtime that work under a grant started.
-    #[cfg(all(unix, feature = "unstable-grants"))]
+    #[cfg(all(unix, feature = "grants"))]
     #[test]
     fn a_runtime_started_under_a_grant_asks_its_name_servers() {
         use crate::grant::Grant;

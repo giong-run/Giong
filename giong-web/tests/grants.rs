@@ -1,4 +1,4 @@
-//! A handler under a capability grant (giong's `unstable-grants`; this crate
+//! A handler under a capability grant (giong's `grants`; this crate
 //! has no feature for it).
 
 use giong::grant::{is_refusal, Grant};

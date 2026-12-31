@@ -9,7 +9,7 @@
 //! the sender of a datagram is easily made up, and a program that answers on
 //! a [`UdpSocket`](super::UdpSocket) itself needs the rule for connecting.
 //!
-//! Without the feature `unstable-grants` all of this is the address alone.
+//! Without the feature `grants` all of this is the address alone.
 
 use std::net::SocketAddr;
 
@@ -20,7 +20,7 @@ pub struct Heard {
     addr: SocketAddr,
     /// It came to a socket that may listen under the grants it was bound
     /// under.
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     pub(super) asked: bool,
 }
 
@@ -28,7 +28,7 @@ impl Heard {
     pub(super) fn new(addr: SocketAddr, _asked: bool) -> Self {
         Self {
             addr,
-            #[cfg(feature = "unstable-grants")]
+            #[cfg(feature = "grants")]
             asked: _asked,
         }
     }
@@ -58,11 +58,11 @@ pub struct HeardFrom {
     /// Where the connection was: the last few, as a client may move to
     /// another address, and the one before is still probed then. Among them
     /// always the last one it has answered from.
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     paths: Vec<SocketAddr>,
     /// The last few others. A client that looks whether it can move to an
     /// address is answered there.
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     others: Vec<SocketAddr>,
 }
 
@@ -78,7 +78,7 @@ impl HeardFrom {
         _from: Heard,
         _peer: impl FnOnce() -> (Option<SocketAddr>, Option<SocketAddr>),
     ) {
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         if _from.asked {
             let (at, proven) = _peer();
             let known = match at == Some(_from.addr) {
@@ -99,14 +99,14 @@ impl HeardFrom {
     /// `to`, for an answer if a datagram came from there.
     #[inline]
     pub fn answer(&self, to: SocketAddr) -> Heard {
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         return Heard::new(to, self.paths.contains(&to) || self.others.contains(&to));
-        #[cfg(not(feature = "unstable-grants"))]
+        #[cfg(not(feature = "grants"))]
         to.into()
     }
 }
 
-#[cfg(all(test, feature = "unstable-grants"))]
+#[cfg(all(test, feature = "grants"))]
 mod tests {
     use super::*;
     use crate::error::{code, Code};

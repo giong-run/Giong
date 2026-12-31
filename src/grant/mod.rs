@@ -1,9 +1,7 @@
 //! Capability grants: limit what a piece of work may do to the world.
 //!
-//! **This is a draft.** Until grants are stable, everything here may change in
-//! a minor release, also what is in every build: [`check`], [`Effect`] and
-//! [`is_refusal`] (`docs/STABILITY.md`). The documentation of a build without
-//! `unstable-grants` does not show them.
+//! Grants need giong's feature `grants`. What this promises for the rest of
+//! 1.x is in `docs/STABILITY.md`.
 //!
 //! # In every build
 //!
@@ -11,17 +9,16 @@
 //! [`check`] before it. It does so in every build, and has no feature for it:
 //! one that somebody forgets to turn on would leave the effect unchecked, and
 //! nothing would say so. Only the program that builds grants turns on giong's
-//! `unstable-grants`. Without that feature there are no grants: [`check`]
+//! `grants`. Without that feature there are no grants: [`check`]
 //! allows everything and leaves no code behind, and no error is a refusal.
 #![cfg_attr(
-    feature = "unstable-grants",
+    feature = "grants",
     doc = r#"
 # Grants
 
 A [`Grant`] is the set of effects a piece of work may have: the hosts it
 may connect to, the directories it may read or change, the programs it
-may start, the addresses it may listen on, the secrets it may use and
-where. [`Grant::scope`] calls work under it, and it holds for everything
+may start, the addresses it may listen on. [`Grant::scope`] calls work under it, and it holds for everything
 that does: every task it starts (with [`spawn`](crate::spawn), a
 [`Scope`](crate::task::Scope), a [`TaskGroup`](crate::task::TaskGroup), a
 [`Budget`](crate::budget::Budget), a lane,
@@ -125,11 +122,11 @@ through one that is not said to lead there.
 
 An IPv6 address may stand for an IPv4 one. `::ffff:10.0.0.7` *is*
 `10.0.0.7`, and a rule names it so. An address of NAT64 (`64:ff9b::/96`,
-and `64:ff9b:1::/48` by its last 32 bits) or 6to4 (`2002::/16`) is special
-or private if the IPv4 address in it is; no range gives one. This list of
-prefixes may grow. A NAT64 gateway that uses a prefix of your own network,
-or one shorter than 96 bits, makes addresses that look like any other: giong
-cannot tell what they stand for.
+and `64:ff9b:1::/48` by its last 32 bits), 6to4 (`2002::/16`) or an older
+translator (`::ffff:0:0:0/96`) is special or private if the IPv4 address in
+it is; no range gives one. This list of prefixes may grow. A NAT64 gateway
+that uses a prefix of your own network, or one shorter than 96 bits, makes
+addresses that look like any other: giong cannot tell what they stand for.
 
 # Rules as text
 
@@ -191,6 +188,25 @@ does not lead through `/proc` or `/dev`: there the work could open any other.
 What the program does then is not checked, so read what that rule asks of the
 others. A command may leave variables out, and not set one to a new value.
 
+# Refusals
+
+A refusal is an error that names the missing rule, as a line for
+[`GrantBuilder::rules`]. **What the work tried is not what it needs**: its
+input chose the target, so a person reads the rule before it goes into a
+grant. [`GrantBuilder::audit`] finds the rules of work that is not under a
+grant yet.
+
+`docs/guides/grants.md` puts all this together: plug-ins, a request
+handler, pools, how to find the rules, and what to avoid.
+"#
+)]
+#![cfg_attr(
+    feature = "unstable-grants",
+    doc = r#"
+**What follows needs giong's `unstable-grants`, and may change in a minor
+release.** So does [`Builder::effects`](crate::Builder::effects), which
+gives the rules of a grant to the kernel.
+
 # Secrets
 
 A [`Secret`] is bound to destinations by the code that builds the grant.
@@ -206,13 +222,7 @@ ports that speak TLS.
 A refusal, and an effect that a grant in audit mode lets through, is kept
 in a log of the last 1024 ([`decisions`]), with the grant's label, the
 effect, the target, the verdict and the rule that would have allowed it.
-Allowed effects are only counted ([`Grant::stats`]). A refusal is an error
-that names the missing rule too, as a line for [`GrantBuilder::rules`].
-**What the work tried is not what it needs**: its input chose the target, so
-a person reads the rule before it goes into a grant.
-
-`docs/guides/grants.md` puts all this together: plug-ins, a request
-handler, pools, how to find the rules, and what to avoid.
+Allowed effects are only counted ([`Grant::stats`]).
 "#
 )]
 
@@ -221,33 +231,41 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::process::Command;
 
-#[cfg(feature = "unstable-grants")]
+// Secrets, the journal, the counts and the rules for the kernel are compiled
+// with the rest, and out of reach without `unstable-grants`.
+#[cfg(feature = "grants")]
+#[cfg_attr(not(feature = "unstable-grants"), allow(dead_code))]
 pub(crate) mod chain;
-#[cfg(all(unix, feature = "unstable-grants"))]
+#[cfg(all(unix, feature = "grants"))]
 mod mounts;
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
+#[cfg_attr(not(feature = "unstable-grants"), allow(dead_code))]
 pub(crate) mod net;
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 mod paths;
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 mod scope;
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 pub(crate) mod text;
-#[cfg(not(feature = "unstable-grants"))]
+#[cfg(not(feature = "grants"))]
 pub(crate) mod without;
 
 #[cfg(feature = "unstable-grants")]
 pub use chain::{
-    decisions, live, recent_decisions, secret, Access, Decision, Destination, Grant, GrantBuilder,
-    GrantStats, Peer, Secret, SecretRef, Verdict,
+    decisions, live, recent_decisions, secret, Decision, Destination, GrantStats, Peer, Secret,
+    SecretRef, Verdict,
 };
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
+pub use chain::{Access, Grant, GrantBuilder};
+#[cfg(feature = "grants")]
 pub use scope::GrantScope;
 // For giong itself. What companion crates use too is in `giong::companion`.
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 pub(crate) use chain::*;
+#[cfg(any(feature = "unstable-grants", all(windows, feature = "grants")))]
+pub(crate) use paths::link_on;
 #[cfg(feature = "unstable-grants")]
-pub(crate) use paths::{link_on, replaceable};
+pub(crate) use paths::replaceable;
 
 /// An effect that code has by itself and not through giong, for [`check`].
 ///
@@ -258,15 +276,12 @@ pub(crate) use paths::{link_on, replaceable};
 /// let write = Effect::write("/srv/cache/weather/today");
 /// # drop((connect, write));
 /// ```
-///
-/// Part of a draft: see the [module](self).
-#[cfg_attr(not(feature = "unstable-grants"), doc(hidden))]
 // Without the feature nobody looks into it.
-#[cfg_attr(not(feature = "unstable-grants"), allow(dead_code))]
+#[cfg_attr(not(feature = "grants"), allow(dead_code))]
 #[derive(Debug)]
 pub struct Effect<'a>(Kind<'a>);
 
-#[cfg_attr(not(feature = "unstable-grants"), allow(dead_code))]
+#[cfg_attr(not(feature = "grants"), allow(dead_code))]
 #[derive(Debug)]
 enum Kind<'a> {
     Connect(SocketAddr),
@@ -331,7 +346,7 @@ impl<'a> Effect<'a> {
 /// Whether every grant in force allows `effect`.
 ///
 /// `Ok` when each does, when there is none, and in a build of giong without
-/// `unstable-grants`. Otherwise an error with
+/// the feature `grants`. Otherwise an error with
 /// [`GIONG-E0053`](crate::error::Code::GrantDenied) that names the grant and
 /// the rule that would allow the effect, where there is one; [`is_refusal`]
 /// knows it. A path that the rules give and that cannot be looked at, since a
@@ -386,12 +401,9 @@ impl<'a> Effect<'a> {
 /// # Err(std::io::ErrorKind::NotConnected.into())
 /// # }
 /// ```
-///
-/// Part of a draft: see the [module](self).
-#[cfg_attr(not(feature = "unstable-grants"), doc(hidden))]
 #[inline]
 pub fn check(effect: Effect<'_>) -> io::Result<()> {
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     if active() {
         return chain::check_effect(effect);
     }
@@ -408,7 +420,7 @@ pub fn check(effect: Effect<'_>) -> io::Result<()> {
 /// no [`std::error::Error`], so ask about its cause:
 /// `error.source().is_some_and(|cause| is_refusal(cause))`. A
 /// `PermissionDenied` of the system is none, and in a build of giong without
-/// `unstable-grants` nothing is.
+/// the feature `grants` nothing is.
 ///
 /// ```
 /// use giong::grant::{check, is_refusal, Effect};
@@ -420,9 +432,6 @@ pub fn check(effect: Effect<'_>) -> io::Result<()> {
 /// }
 /// assert!(!is_refusal(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
 /// ```
-///
-/// Part of a draft: see the [module](self).
-#[cfg_attr(not(feature = "unstable-grants"), doc(hidden))]
 #[inline]
 pub fn is_refusal(error: &(dyn std::error::Error + 'static)) -> bool {
     crate::companion::refusal_code(error).is_some()

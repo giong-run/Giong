@@ -60,7 +60,7 @@ tokio-util = { version = "0.7.1", default-features = false, features = ["codec"]
 
 [[test]]
 name = "grants"
-required-features = ["tokio", "giong/unstable-grants"]
+required-features = ["tokio", "giong/grants"]
 
 [package.metadata.docs.rs]
 all-features = true

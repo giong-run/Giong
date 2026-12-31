@@ -296,7 +296,7 @@ mod tests {
         is::<Error>();
     }
 
-    /// Without giong's `unstable-grants` nothing is refused, and an error is
+    /// Without giong's `grants` nothing is refused, and an error is
     /// no larger for it.
     #[test]
     fn an_error_has_room_for_a_refusal_only_where_there_are_grants() {

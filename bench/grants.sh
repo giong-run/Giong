@@ -5,7 +5,7 @@
 #   bench/grants.sh                   wall time and instruction counts
 #   OFF=1 bench/grants.sh             also the plain modes built without the
 #                                     grants feature (giong without
-#                                     `unstable-grants`), to show the feature
+#                                     `grants`), to show the feature
 #                                     costs nothing when compiled out
 #   ROUNDS=0 bench/grants.sh          instruction counts only, for a machine
 #                                     that has other work

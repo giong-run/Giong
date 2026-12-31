@@ -275,7 +275,7 @@ codes! {
     SandboxConflict = 52, InvalidInput, "another sandbox is already applied";
     /// An effect (a connection, a resolution, an operation by path, a
     /// listening socket, a process) outside the capability grant of the
-    /// work that asked for it (`giong::grant`, `unstable-grants`). Nothing
+    /// work that asked for it (`giong::grant`, feature `grants`). Nothing
     /// happened; the message names the grant and the rule that would allow
     /// it.
     GrantDenied = 53, PermissionDenied, "the grant refused the effect";
@@ -302,10 +302,9 @@ codes! {
     /// go on. The connection was closed.
     HandoffState = 58, InvalidData, "a connection's hand-over state is not usable";
     /// A rule of a capability grant is not taken where the grant is built
-    /// (`giong::grant`, `unstable-grants`): it is malformed, would never
+    /// (`giong::grant`, feature `grants`): it is malformed, would never
     /// match, or would give something else than it says. The message names
     /// the grant, the rule and its line, and what to write.
-    #[cfg_attr(not(feature = "unstable-grants"), doc(hidden))]
     GrantInvalid = 59, InvalidInput, "a rule of the grant is not valid";
 
     // ------------------------------------------------------------ Windows
@@ -1158,7 +1157,7 @@ pub(crate) fn raise(
 ) -> io::Error {
     let e = Error::new(code, message, fix);
     // What `grant::is_refusal` looks for.
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     if matches!(code, Code::GrantDenied | Code::SecretDenied) {
         return e.with_source(crate::grant::Refusal(code)).into();
     }

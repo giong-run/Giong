@@ -381,7 +381,7 @@ impl ClientBuilder {
     /// How many connections to one origin may be open at once (default 16,
     /// at least 1). Requests beyond that wait for one to be free.
     ///
-    /// Work under a capability grant (giong's `unstable-grants`) uses an open
+    /// Work under a capability grant (giong's `grants`) uses an open
     /// connection only if the grant gives the address it goes to. Where it
     /// does not, the work's requests open connections of their own, and this
     /// many of those as well.

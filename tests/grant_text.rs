@@ -1,16 +1,18 @@
-//! The rules of a grant as people write them (`unstable-grants`): each error
+//! The rules of a grant as people write them (`grants`): each error
 //! with its line and with something to write that works, texts that add up, and
 //! where names lead that somebody else answers for. How any path or rule reads
 //! back is tested in src/grant/text.rs and src/grant/net.rs, with the texts of
 //! tests/manifests/, which giong-cli reads too.
-#![cfg(feature = "unstable-grants")]
+#![cfg(feature = "grants")]
 
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 
 use giong::error::{self, Code};
-use giong::grant::{self, Access, Effect, Grant, Secret};
+#[cfg(feature = "unstable-grants")]
+use giong::grant::Secret;
+use giong::grant::{self, Access, Effect, Grant};
 use giong::net::{Resolver, ResolverConfig};
 
 #[cfg(target_os = "linux")]
@@ -445,6 +447,7 @@ fn every_mistake_says_what_to_write() {
 /// What code gives to the builder is told the same, without a line.
 #[test]
 fn a_mistake_in_code_is_told_as_in_a_text() {
+    #[cfg(feature = "unstable-grants")]
     let secret = Secret::new("KEY", "never shown");
     let builder = || Grant::builder("t").connect("a.example:1");
     for (grant, want) in [
@@ -470,6 +473,7 @@ fn a_mistake_in_code_is_told_as_in_a_text() {
              number from 1 to 65535, without a sign or a zero before it, or `*` for any port: \
              `connect a.example:443`",
         ),
+        #[cfg(feature = "unstable-grants")]
         (
             builder().secret(&secret, "10.0.0.7:443"),
             "`secret KEY to 10.0.0.7:443`: a secret is bound to a host name, which the \
@@ -568,14 +572,15 @@ fn texts_add_up() {
 
 /// Addresses that a name may lead to: those that every rule for it gives,
 /// those that `connect_private` gives, and those that none does.
-const ORDINARY: [&str; 4] = [
+const ORDINARY: [&str; 5] = [
     "192.0.2.7",
     "2001:db8::7",
     // As a DNS64 leads there, for a network without IPv4.
     "64:ff9b::192.0.2.7",
     "2002:c000:207::1",
+    "::ffff:0:c000:207",
 ];
-const PRIVATE: [&str; 11] = [
+const PRIVATE: [&str; 12] = [
     "10.0.0.7",
     "172.16.0.1",
     "172.31.255.255",
@@ -587,8 +592,9 @@ const PRIVATE: [&str; 11] = [
     "64:ff9b:1::10.0.0.7",
     "2002:a00:7::1",
     "2002:c0a8:101::",
+    "::ffff:0:a00:7",
 ];
-const SPECIAL: [&str; 23] = [
+const SPECIAL: [&str; 25] = [
     "127.0.0.1",
     "127.1.2.3",
     "0.0.0.0",
@@ -611,6 +617,8 @@ const SPECIAL: [&str; 23] = [
     "64:ff9b::127.0.0.1",
     "64:ff9b:1::169.254.169.254",
     "2002:7f00:1::1",
+    "::ffff:0:7f00:1",
+    "::ffff:0:a9fe:a9fe",
     "::127.0.0.1",
 ];
 
@@ -804,6 +812,7 @@ fn a_name_the_system_answers_for_leads_where_its_rule_says() {
 }
 
 /// A learning run writes the rule that a name needs for where it led.
+#[cfg(feature = "unstable-grants")]
 #[cfg(target_os = "linux")]
 #[test]
 fn a_learning_run_says_which_names_led_into_a_private_network() {

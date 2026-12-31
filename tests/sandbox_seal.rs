@@ -106,9 +106,9 @@ fn child() {
         "later_manifest_that_writes" => case_later_manifest(true),
         #[cfg(feature = "unstable-grants")]
         "granted_manifest" => case_granted("manifest"),
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         "granted_seal" => case_granted("seal"),
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         "granted_threads" => case_granted("threads"),
         other => panic!("unknown case {other}"),
     }
@@ -1449,7 +1449,7 @@ fn case_unix_bind() {
 /// Work under a capability grant is the first to give a runtime a sandbox,
 /// one that forbids nothing: a runtime of its own, on a blocking thread. The
 /// service, which comes after it, has to get the sandbox it asks for.
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 fn case_granted(first: &'static str) {
     use giong::grant::Grant;
     let grant = |label: &str| Grant::builder(label).build().unwrap();
@@ -1460,6 +1460,7 @@ fn case_granted(first: &'static str) {
         };
         let runtime = giong::Builder::new().sandbox(every.files(FileAccess::ReadWrite));
         match first {
+            #[cfg(feature = "unstable-grants")]
             "manifest" => runtime.effects(grant("own")).block_on(async { Ok(()) }),
             _ => runtime.block_on(async {
                 if first == "seal" {
@@ -1473,13 +1474,19 @@ fn case_granted(first: &'static str) {
     };
     let tried = giong::block_on(grant("library").scope(|| async {
         let tried = giong::spawn_blocking(lax).await.unwrap();
-        Ok::<_, std::io::Error>((tried, giong::grant::recent_decisions()))
+        #[cfg(feature = "unstable-grants")]
+        let said = giong::grant::recent_decisions();
+        #[cfg(not(feature = "unstable-grants"))]
+        let said = ();
+        Ok::<_, std::io::Error>((tried, said))
     }));
 
     let service = std::thread::spawn(|| {
-        giong::Builder::new()
-            .sandbox(Sandbox::best_effort().files(FileAccess::None))
-            .effects(Grant::builder("service").build().unwrap())
+        let runtime = giong::Builder::new();
+        let runtime = runtime.sandbox(Sandbox::best_effort().files(FileAccess::None));
+        #[cfg(feature = "unstable-grants")]
+        let runtime = runtime.effects(Grant::builder("service").build().unwrap());
+        runtime
             .block_on(async {
                 let e = giong::fs::read("/etc/hostname").await.unwrap_err();
                 assert_eq!(error::code(&e), Some(Code::SandboxDenied), "{e}");
@@ -1496,24 +1503,33 @@ fn case_granted(first: &'static str) {
     // What the process has one of, the work was refused; a sandbox for its
     // own runtime is its own business.
     let (tried, said) = tried.unwrap();
-    let said: Vec<_> = said.iter().map(|d| (d.effect, &*d.target)).collect();
-    if first == "threads" {
-        assert_eq!((tried, &said[..]), (Ok(()), &[][..]));
+    let refused = first != "threads";
+    let expected = if refused {
+        Err(Some(Code::GrantDenied))
     } else {
-        assert_eq!(tried, Err(Some(Code::GrantDenied)));
-        let what = [
-            "the effect manifest of the process",
-            "the seal of the process",
-        ];
-        let what = what[usize::from(first == "seal")];
-        assert_eq!(said, [("settle", what)]);
+        Ok(())
+    };
+    assert_eq!(tried, expected);
+    #[cfg(not(feature = "unstable-grants"))]
+    let () = said;
+    #[cfg(feature = "unstable-grants")]
+    {
+        let said: Vec<_> = said.iter().map(|d| (d.effect, &*d.target)).collect();
+        let what = match first {
+            "manifest" => &[("settle", "the effect manifest of the process")][..],
+            "seal" => &[("settle", "the seal of the process")],
+            _ => &[],
+        };
+        assert_eq!(said, what);
     }
 }
 
 #[test]
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 fn work_under_a_grant_does_not_choose_the_sandbox_of_the_process() {
-    for case in ["granted_manifest", "granted_seal", "granted_threads"] {
+    #[cfg(feature = "unstable-grants")]
+    run_case("granted_manifest", &[]);
+    for case in ["granted_seal", "granted_threads"] {
         run_case(case, &[]);
     }
 }

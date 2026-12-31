@@ -1013,7 +1013,7 @@ DOC_PAGES = [
     ("guides/ship", "Ship a service", "docs/guides/ship.md", "Guides",
      "Measure the change, build an image without Docker, and the few settings production needs."),
     ("guides/grants", "Limit what a piece of work may do", "docs/guides/grants.md", "Guides",
-     "Capability grants, a draft behind `unstable-grants`: which hosts, files and programs a plug-in, "
+     "Capability grants, behind the feature `grants`: which hosts, files and programs a plug-in, "
      "a tool or a request handler may use, how to find the rules, and what a grant does not see."),
     ("guides/gateway", "Serve local models to agents", "docs/guides/gateway.md", "Guides",
      "giong-gateway in front of llama.cpp, Ollama, MLX, vLLM, SGLang and the providers' own APIs: one "

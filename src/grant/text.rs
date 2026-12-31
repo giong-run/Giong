@@ -52,6 +52,7 @@ pub(crate) enum Rule {
     Files(PathBuf, Access),
     Run(PathBuf),
     /// Not in a text: that would have to hold the secret.
+    #[cfg_attr(not(feature = "unstable-grants"), allow(dead_code))]
     Secret(Secret, String),
 }
 

@@ -42,7 +42,7 @@ fn activated_child() {
 
 /// The same under a capability grant, which has to allow listening on what
 /// was inherited.
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 #[test]
 fn activated_child_under_a_grant() {
     use giong::grant::Grant;
@@ -77,7 +77,7 @@ fn activated_child_under_a_grant() {
 
 /// What an earlier process bound under a grant and handed on: its address names
 /// a descriptor of that one.
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 #[test]
 fn activated_child_with_a_unix_socket() {
     use giong::grant::{Access, Grant};
@@ -101,7 +101,7 @@ fn activated_child_with_a_unix_socket() {
     });
 }
 
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 #[test]
 fn a_socket_bound_under_a_grant_is_taken_outside_one() {
     use giong::grant::{Access, Grant};
@@ -147,7 +147,7 @@ fn listeners_come_from_the_service_manager() {
     serves("activated_child");
 }
 
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 #[test]
 fn a_grant_covers_the_sockets_of_the_service_manager() {
     serves("activated_child_under_a_grant");
@@ -214,7 +214,7 @@ fn without_a_service_manager_there_are_none() {
     let look = || giong::net::activated_sockets().map(|sockets| sockets.len());
     // Work under a grant that finds none takes none, and the service still
     // gets its answer.
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     {
         let grant = giong::grant::Grant::builder("nothing").build().unwrap();
         let inside = giong::block_on(grant.scope(|| async { look() }));

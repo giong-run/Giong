@@ -121,7 +121,7 @@
 //! `GIONG-E4101` to `GIONG-E4110` ([`Status::error_code`]), and say in
 //! their message what happened and how to fix it; statuses from a handler
 //! or from another implementation are passed on as they are. A call that a
-//! capability grant refuses (giong's `unstable-grants`) is `INTERNAL` with
+//! capability grant refuses (giong's `grants`) is `INTERNAL` with
 //! `GIONG-E0053`, and `giong::grant::is_refusal` finds that in the status.
 //!
 //! ## Health and reflection

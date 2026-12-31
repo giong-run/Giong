@@ -218,7 +218,15 @@ jobs:
           cargo test -p giong-postgres -p giong-redis --no-default-features --doc
       # Capability grants turned on in giong alone: a companion crate asks them
       # without its own feature, which is for secrets.
-      - run: cargo test -p giong-http --features client,tls,http3,giong/unstable-grants --test client_grants
+      - run: cargo test -p giong-http --features client,tls,http3,giong/grants --test client_grants
+      # What is promised of them is there, and holds, without the part that is
+      # not (`unstable-grants`), which every other job builds too.
+      - run: cargo clippy -p giong --all-targets --features grants -- -D warnings
+      - run: cargo doc -p giong --no-deps --features grants
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: sudo prlimit --pid $$ --memlock=unlimited:unlimited && cargo test -p giong --features grants --lib --test 'grant*' --test 'sandbox*' --test activation
+      - run: cargo test -p giong-quic -p giong-grpc -p giong-web -p giong-mcp-server -p giong-compat -p giong-gateway --features giong/grants,giong-compat/tokio --test grants
 
   # The release build of every test binary, once for the whole run: fat LTO
   # makes it the slowest step by far, and the jobs `test`, `fallback`, `docker`
@@ -1220,8 +1228,8 @@ jobs:
         run: cargo install --locked cargo-semver-checks --version 0.51.0
       - run: scripts/semver.sh
       # The companion crates of older releases with this giong: what they use of
-      # it that is hidden, the check above does not see. Checks nothing before
-      # capability grants are stable (the script says from which release on).
+      # it that is hidden, the check above does not see. From the first release
+      # on that has giong's feature `grants`.
       - run: scripts/companions.sh
 
   # Speed and memory thresholds: instructions per operation on the hot paths

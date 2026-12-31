@@ -23,6 +23,11 @@
 //! GIONG_SOAK_SECS=3600 cargo test --release --test soak -- --ignored --nocapture
 //! ```
 //!
+//! With `GIONG_SOAK_GRANT=1` and the feature `grants` every worker, each
+//! client and each connection served runs under a capability grant that
+//! allows what the soak does, so that the grants are entered and left, and
+//! their wakers made and dropped, as often as a connection is.
+//!
 //! Under `GIONG_SANDBOX=read-only` the file traffic reads instead of writing,
 //! and checks that the sandbox refuses a create now and then.
 
@@ -1645,6 +1650,60 @@ fn soak() {
 /// ended.
 type Run = (Arc<Counters>, Vec<(u64, u64)>, Vec<(usize, String, bool)>);
 
+/// `work` under a grant for what the soak does in `dir`, where
+/// `GIONG_SOAK_GRANT` is set.
+#[cfg(feature = "grants")]
+#[derive(Clone)]
+struct Granted(Option<giong::grant::Grant>);
+
+#[cfg(feature = "grants")]
+impl Granted {
+    fn new(dir: &std::path::Path, addr: SocketAddr) -> Self {
+        use giong::grant::{Access, Grant};
+        Self(std::env::var_os("GIONG_SOAK_GRANT").map(|_| {
+            let grant = Grant::builder("soak")
+                .connect("127.0.0.1:*")
+                .listen(&addr.to_string())
+                .listen("127.0.0.1:0");
+            // Windows has no rule for files.
+            #[cfg(unix)]
+            let grant = grant.files(dir, Access::ReadWrite);
+            let _ = (dir, Access::ReadOnly);
+            grant.build().unwrap()
+        }))
+    }
+
+    /// Fails unless what no rule names is refused, where there is a grant.
+    fn check(&self) {
+        let other = TcpListener::bind("127.0.0.2:0");
+        assert!(self.0.is_none() || other.is_err(), "not under the grant");
+    }
+
+    async fn run<F: std::future::Future>(self, work: impl FnOnce() -> F) -> F::Output {
+        match self.0 {
+            Some(grant) => grant.scope(work).await,
+            None => work().await,
+        }
+    }
+}
+
+#[cfg(not(feature = "grants"))]
+#[derive(Clone)]
+struct Granted;
+
+#[cfg(not(feature = "grants"))]
+impl Granted {
+    fn new(_: &std::path::Path, _: SocketAddr) -> Self {
+        Self
+    }
+
+    fn check(&self) {}
+
+    async fn run<F: std::future::Future>(self, work: impl FnOnce() -> F) -> F::Output {
+        work().await
+    }
+}
+
 /// The soak's traffic on `workers` workers for `secs` seconds.
 fn run(workers: usize, secs: u64) -> Run {
     // A free port for every worker's listener (SO_REUSEPORT), and one UDP
@@ -1663,6 +1722,10 @@ fn run(workers: usize, secs: u64) -> Run {
     ));
     let dir = std::env::temp_dir().join(format!("giong-soak-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    // As a rule names it: without symbolic links on the way.
+    #[cfg(unix)]
+    let dir = dir.canonicalize().unwrap();
+    let granted = Granted::new(&dir, addr);
 
     let counters = Arc::new(Counters::default());
     let samples = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
@@ -1726,7 +1789,8 @@ fn run(workers: usize, secs: u64) -> Run {
                 let (counters, idle, dir) = (counters.clone(), idle.clone(), dir.clone());
                 let udp_socket = udp_sockets.lock().unwrap()[worker].take().unwrap();
                 let udp_peers = udp_peers.clone();
-                async move {
+                let granted = granted.clone();
+                granted.clone().run(move || async move {
                     let listener = if worker % 2 == 0 {
                         TcpListener::bind_balanced(addr)
                     } else {
@@ -1734,7 +1798,7 @@ fn run(workers: usize, secs: u64) -> Run {
                     }
                     .expect("bind");
                     let acceptor = giong::spawn({
-                        let counters = counters.clone();
+                        let (counters, granted) = (counters.clone(), granted.clone());
                         async move {
                             loop {
                                 // Clients on other workers may still be
@@ -1743,7 +1807,9 @@ fn run(workers: usize, secs: u64) -> Run {
                                     + Duration::from_secs(2);
                                 match timeout(left, listener.accept()).await {
                                     Ok(Ok(stream)) => {
-                                        giong::spawn(serve(stream, deadline, counters.clone()));
+                                        let counters = counters.clone();
+                                        let served = move || serve(stream, deadline, counters);
+                                        giong::spawn(granted.clone().run(served));
                                     }
                                     Ok(Err(err)) => counters.unexpected("accept", err),
                                     Err(_) => return,
@@ -1751,6 +1817,7 @@ fn run(workers: usize, secs: u64) -> Run {
                             }
                         }
                     });
+                    granted.check();
                     // Let every worker's listener come up first.
                     sleep(Duration::from_millis(100)).await;
 
@@ -1758,7 +1825,9 @@ fn run(workers: usize, secs: u64) -> Run {
                     let clients = clients();
                     for i in 0..clients {
                         let rng = Rng::new((worker * clients + i) as u64 + 1);
-                        tasks.push(giong::spawn(client(addr, deadline, rng, counters.clone())));
+                        let counters = counters.clone();
+                        let client = move || client(addr, deadline, rng, counters);
+                        tasks.push(giong::spawn(granted.clone().run(client)));
                     }
                     let udp_socket = UdpSocket::from_std(udp_socket);
                     tasks.push(giong::spawn(udp(
@@ -1784,6 +1853,8 @@ fn run(workers: usize, secs: u64) -> Run {
                     }
                     acceptor.await.expect("acceptor");
 
+                    granted.check();
+
                     // Server tasks see their clients go away; give the last
                     // closes and cancellations a moment to complete.
                     let settle = Instant::now() + Duration::from_secs(5);
@@ -1804,7 +1875,7 @@ fn run(workers: usize, secs: u64) -> Run {
                             break;
                         }
                     }
-                }
+                })
             })
             .unwrap();
     }

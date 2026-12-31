@@ -247,10 +247,8 @@ pub struct Grant {
 }
 
 impl Grant {
-    /// Starts a grant. `label` names it in refusals and in the [journal]
-    /// (`"tool:web_fetch"`, `"tenant:42"`).
-    ///
-    /// [journal]: decisions
+    /// Starts a grant. `label` names it in refusals and in the lines of an
+    /// [`audit`](GrantBuilder::audit) (`"tool:web_fetch"`, `"tenant:42"`).
     pub fn builder(label: impl Into<String>) -> GrantBuilder {
         GrantBuilder {
             label: label.into(),
@@ -260,15 +258,6 @@ impl Grant {
         }
     }
 
-    /// The label given to [`builder`](Self::builder). That of a grant built
-    /// by work under others says so: `"tenant:42/its own"` was built, and
-    /// named, under `"tenant:42"`, and `"service/tenant:42/its own"` with
-    /// `"service"` around that. (Grants in audit mode are not named, as they
-    /// refuse nothing, and of more than eight only the oldest.)
-    pub fn label(&self) -> &str {
-        &self.rules.label
-    }
-
     /// The grant every task of a learning run runs under: no rules, in
     /// audit mode, and recording what it lets through (see
     /// `sandbox::effects`).
@@ -276,6 +265,18 @@ impl Grant {
         let mut b = Grant::builder("learn").audit();
         b.learn = true;
         b.build().expect("a grant without rules builds")
+    }
+}
+
+#[cfg(feature = "unstable-grants")]
+impl Grant {
+    /// The label given to [`builder`](Self::builder). That of a grant built
+    /// by work under others says so: `"tenant:42/its own"` was built, and
+    /// named, under `"tenant:42"`, and `"service/tenant:42/its own"` with
+    /// `"service"` around that. (Grants in audit mode are not named, as they
+    /// refuse nothing, and of more than eight only the oldest.)
+    pub fn label(&self) -> &str {
+        &self.rules.label
     }
 
     /// `true` for a grant built with [`GrantBuilder::audit`].
@@ -325,6 +326,14 @@ pub fn live() -> Vec<Grant> {
 }
 
 impl Rules {
+    /// Counts an effect that every grant allowed, for [`Grant::stats`].
+    #[inline]
+    fn count_allowed(&self) {
+        if cfg!(feature = "unstable-grants") {
+            self.allowed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn resolved(&self) -> MutexGuard<'_, Resolved> {
         self.resolved.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -387,6 +396,7 @@ impl Grant {
 
     /// The secrets the grant lets work use, each with one place it may go to:
     /// `KEY to api.example.com:443`. Never their bytes.
+    #[cfg(feature = "unstable-grants")]
     pub fn secrets(&self) -> Vec<String> {
         let secrets = self.rules.secrets.iter();
         let bound = secrets.flat_map(|s| s.to.iter().map(|to| (s.secret.name(), to)));
@@ -772,13 +782,14 @@ impl GrantBuilder {
     ///
     /// Name a port that speaks TLS: nothing here asks for it, and over a
     /// plain connection the secret can be read on the way.
+    #[cfg(feature = "unstable-grants")]
     pub fn secret(self, secret: &Secret, to: &str) -> Self {
         self.with(Rule::Secret(secret.clone(), to.to_owned()))
     }
 
     /// This grant refuses nothing. What it would refuse is written to stderr,
-    /// one line of JSON for each rule that is missing, and kept in the
-    /// [journal](decisions) as audited. Other grants around the work still
+    /// one line of JSON for each rule that is missing (and kept in the journal
+    /// of `unstable-grants` as audited). Other grants around the work still
     /// refuse. For finding the rules, not for production.
     ///
     /// ```json
@@ -925,10 +936,10 @@ fn label_under<'g>(around: impl Iterator<Item = &'g Grant>, label: &str) -> Stri
     let mut all = String::new();
     for g in around {
         // The label of one built under those before starts with theirs.
-        if g.label().starts_with(&all) {
+        if g.rules.label.starts_with(&all) {
             all.clear();
         }
-        all.push_str(g.label());
+        all.push_str(&g.rules.label);
         all.push('/');
     }
     all.push_str(label);
@@ -1443,7 +1454,7 @@ impl SecretRef {
                         Code::SecretDenied,
                         format!(
                             "grant {:?} does not let the secret {name:?} go to {}",
-                            n.grant.label(),
+                            n.grant.rules.label,
                             text::cut_name(&to)
                         ),
                         format!(
@@ -1454,11 +1465,7 @@ impl SecretRef {
                 }
             }
         }
-        self.chain
-            .grant
-            .rules
-            .allowed
-            .fetch_add(1, Ordering::Relaxed);
+        self.chain.grant.rules.count_allowed();
         Ok(f(&self.secret.inner.bytes))
     }
 }
@@ -1501,7 +1508,10 @@ pub fn secret(name: &str) -> io::Result<SecretRef> {
                 log(&n.grant, "use secret", name, Verdict::Refused, None);
                 return Err(error(
                     Code::SecretDenied,
-                    format!("grant {:?} has no secret named {said:?}", n.grant.label()),
+                    format!(
+                        "grant {:?} has no secret named {said:?}",
+                        n.grant.rules.label
+                    ),
                     "add it where the grant is built: .secret(&secret, \"host:port\"); a grant \
                      inside another can only use the secrets both have",
                 ));
@@ -2406,7 +2416,7 @@ fn decide(now: &Node, effect: &Asked<'_>, allowed: impl Fn(&Rules) -> bool) -> i
             refused(&n.grant, effect)?;
         }
     }
-    now.grant.rules.allowed.fetch_add(1, Ordering::Relaxed);
+    now.grant.rules.count_allowed();
     Ok(())
 }
 
@@ -2415,6 +2425,7 @@ fn decide(now: &Node, effect: &Asked<'_>, allowed: impl Fn(&Rules) -> bool) -> i
 #[cold]
 #[inline(never)]
 fn refused(grant: &Grant, effect: &Asked<'_>) -> io::Result<()> {
+    #[cfg(feature = "unstable-grants")]
     if grant.rules.learn {
         grant.rules.audited.fetch_add(1, Ordering::Relaxed);
         crate::sandbox::effects::learned(effect);
@@ -2431,7 +2442,7 @@ fn refused(grant: &Grant, effect: &Asked<'_>) -> io::Result<()> {
     let described = describe(&grant.rules, effect);
     let fix = hint(effect, &target, missing);
     Err(refusal_by(
-        grant.label(),
+        &grant.rules.label,
         effect.kind(),
         Target::Name(&target),
         &described,
@@ -2689,6 +2700,7 @@ pub(crate) fn admit_resolved(
         }
         for n in chain(now) {
             let r = &n.grant.rules;
+            #[cfg(feature = "unstable-grants")]
             if r.learn {
                 crate::sandbox::effects::learned_resolution(host, port, &ips);
             }
@@ -2921,7 +2933,7 @@ fn lead_refused(grant: &Grant, host: &str, ip: IpAddr, port: Option<u16>) -> io:
              this is how a forged request gets at a machine's credentials"
         ),
     };
-    let label = grant.label();
+    let label = &grant.rules.label;
     error(
         Code::GrantDenied,
         format!("grant {label:?} refused to connect to {host}: it leads to {ip}, {kind}"),
@@ -2962,7 +2974,7 @@ pub(crate) fn name_ticket(host: &str, port: u16) -> io::Result<Option<NameTicket
         secrets |= !r.secrets.is_empty();
         learn |= r.learn;
     }
-    now.grant.rules.allowed.fetch_add(1, Ordering::Relaxed);
+    now.grant.rules.count_allowed();
     Ok(Some(NameTicket {
         chain: now,
         secrets,
@@ -3047,7 +3059,7 @@ impl Resolved {
 }
 
 /// `true` when a grant in force has secrets: only then does a connection
-/// made by name keep its destination (a [`Peer`]), which costs an
+/// made by name keep its destination (a `Peer`), which costs an
 /// allocation per connection. For giong-http, whose pool keeps those
 /// connections apart.
 pub fn has_secrets() -> bool {
@@ -3117,7 +3129,7 @@ pub(crate) fn refuse(
     fix: &'static str,
 ) -> io::Result<()> {
     unruled(what, target, why, fix)?;
-    with_chain(|now| now.grant.rules.allowed.fetch_add(1, Ordering::Relaxed));
+    with_chain(|now| now.grant.rules.count_allowed());
     Ok(())
 }
 
@@ -3135,7 +3147,7 @@ fn unruled(what: &'static str, target: Target<'_>, why: &str, fix: &'static str)
                 audited(grant, what, target.plain(), Err(why));
             } else {
                 log(grant, what, target.plain(), Verdict::Refused, None);
-                return Err(refusal_by(grant.label(), what, target, why, fix));
+                return Err(refusal_by(&grant.rules.label, what, target, why, fix));
             }
         }
         Ok(())
@@ -3355,7 +3367,7 @@ pub(crate) fn refused_after_all(
         }
         let grant = &chain(now).find(|n| !n.grant.rules.audit)?.grant;
         log(grant, what, &target, Verdict::Refused, None);
-        Some(grant.label().to_owned())
+        Some(grant.rules.label.clone())
     };
     // There is always one: under none that refuses anything nothing is held
     // beneath a directory.
@@ -3930,7 +3942,7 @@ fn place_fast<'c>(now: &'c Node, p: &[u8], write: bool) -> Option<(&'c FileRule,
     if start >= p.len() {
         return None;
     }
-    now.grant.rules.allowed.fetch_add(1, Ordering::Relaxed);
+    now.grant.rules.count_allowed();
     Some((rule, start))
 }
 
@@ -4348,6 +4360,9 @@ fn audited(grant: &Grant, effect: &'static str, target: &str, missing: Result<St
 /// writes it down with the `rule` that would have. A refusal counts for each
 /// grant in force that refuses anything (see [`GrantStats::refused`]).
 fn log(grant: &Grant, effect: &'static str, target: &str, verdict: Verdict, rule: Option<String>) {
+    if cfg!(not(feature = "unstable-grants")) {
+        return; // without it nobody can read either
+    }
     let rules = &grant.rules;
     let count = |r: &Rules| {
         let audited = verdict == Verdict::Audited;
@@ -4543,6 +4558,7 @@ mod tests {
             "64:ff9b::10.0.0.7",
             "64:ff9b:1::10.0.0.7",
             "2002:a00:7::1",
+            "::ffff:0:a00:7",
         ] {
             assert!(!leads(plain, ip) && leads(private, ip), "{ip}");
         }
@@ -4561,6 +4577,7 @@ mod tests {
             "64:ff9b::127.0.0.1",
             "64:ff9b:1::169.254.169.254",
             "2002:7f00:1::1",
+            "::ffff:0:7f00:1",
             "::127.0.0.1",
         ] {
             assert!(!leads(plain, ip) && !leads(private, ip), "{ip}");
@@ -4590,6 +4607,7 @@ mod tests {
 
     /// A name that leads to an address of this machine beside others gets
     /// the others, and the journal says what was left out.
+    #[cfg(feature = "unstable-grants")]
     #[test]
     fn a_special_address_among_others_is_in_the_journal() {
         let g = Grant::builder("mixed").connect("rebind.example:443");
@@ -4610,9 +4628,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn rules_read_back() {
+        // A directory of its own: the build may be somewhere beneath the
+        // temporary one, and what may be written is no program of a rule.
         let dir = std::env::temp_dir().canonicalize().unwrap();
+        let dir = dir.join(format!("giong-rules-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
         let program = std::env::current_exe().unwrap().canonicalize().unwrap();
         let text = |access| text::files(&dir, access);
+        let secret = Rule::Secret(Secret::new("KEY", "x"), "api.example.com:443".into());
         let g = Grant::builder("x")
             .connect("API.example.com.:443")
             .connect("*.example.org:*")
@@ -4624,7 +4647,7 @@ mod tests {
             .listen("[::]:0")
             .files(&dir, Access::ReadWrite)
             .run(&program)
-            .secret(&Secret::new("KEY", "x"), "api.example.com:443");
+            .with(secret);
         let g = g.build().unwrap();
         let all = g.rules();
         assert_eq!(
@@ -4637,6 +4660,7 @@ mod tests {
                 text::word(&program)
             )
         );
+        #[cfg(feature = "unstable-grants")]
         assert_eq!(g.secrets(), ["KEY to api.example.com:443"]);
         let again = built(&format!("# a comment\r\n\n{all}")).unwrap();
         assert_eq!(again.rules(), all);
@@ -4645,6 +4669,7 @@ mod tests {
         let more = more.connect("c.example:1").build().unwrap().rules();
         assert!(more.contains("connect b.example:1\n") && more.contains("connect c.example:1\n"));
         assert!(all.lines().all(|line| more.lines().any(|l| l == line)));
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     /// Each task that starts the next under one more grant adds one to the
@@ -4667,7 +4692,11 @@ mod tests {
     fn a_grant_is_beside_itself_once() {
         let build = |label: &str| Grant::builder(label).build().unwrap();
         let labels = || {
-            let labels = |now: &Node| chain(now).map(|n| n.grant.label().to_owned()).collect();
+            let labels = |now: &Node| {
+                chain(now)
+                    .map(|n| n.grant.rules.label.to_string())
+                    .collect()
+            };
             with_chain(labels).unwrap_or_else(Vec::new)
         };
         let chain_of = |grants: [&Grant; 2]| {

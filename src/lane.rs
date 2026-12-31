@@ -375,7 +375,7 @@ where
     // starts tasks (`spawn_on`, `spawn_balanced`), which would otherwise
     // run with no grant at all. Its destructor does too, when it is
     // dropped without having run.
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     let f = crate::grant::Untaken::new(f);
     let job: Job = Box::new(move || {
         let slot = &pending.0;
@@ -387,9 +387,9 @@ where
             // Aborted: the handle already resolved.
             return;
         }
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         let (f, grant) = f.take();
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         let _grant = grant.as_ref().map(crate::grant::enter);
         let result = panic::catch_unwind(AssertUnwindSafe(f)).map_err(JoinError::Panic);
         slot.complete(result);

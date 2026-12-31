@@ -1,8 +1,8 @@
-//! How work comes under a capability grant (`unstable-grants`):
+//! How work comes under a capability grant (`grants`):
 //! `Grant::scope`, from the call of the work to the drop of what is left of
 //! it. What a grant refuses is in tests/grant.rs, and that no work gets rid
 //! of one in tests/grant_escape.rs.
-#![cfg(feature = "unstable-grants")]
+#![cfg(feature = "grants")]
 
 use std::cell::RefCell;
 use std::fmt::Debug;
@@ -14,9 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 
 use giong::fs::File;
-use giong::grant::{
-    check, is_refusal, live, Access, Effect, Grant, GrantBuilder, GrantScope, Secret,
-};
+use giong::grant::{check, is_refusal, Access, Effect, Grant, GrantBuilder, GrantScope};
+#[cfg(feature = "unstable-grants")]
+use giong::grant::{live, Secret};
 use giong::net::{TcpListener, TcpStream};
 
 /// A grant that allows connecting to the `ports` of loopback.
@@ -190,6 +190,7 @@ fn the_grants_around_the_call_and_around_the_poll_hold() {
 /// Also where it was in force around already, and where the grants around the
 /// poll are in another order: what the work sees of its grants does not depend
 /// on where it is awaited.
+#[cfg(feature = "unstable-grants")]
 #[test]
 fn the_grant_of_a_scope_is_the_innermost() {
     let (a, b) = (ports(&[1, 2]), ports(&[2, 3]));
@@ -397,16 +398,19 @@ fn the_types_can_do_what_they_are_said_to() {
     scope::<GrantScope<std::future::Ready<()>>>();
 
     // A builder shows its rules, and of a secret the name.
-    let key = Secret::new("KEY", "never shown");
     let builder = Grant::builder("x")
         .connect("example.com:443")
-        .rules("listen 127.0.0.1:80\nnonsense here")
-        .secret(&key, "example.com:443");
-    assert_eq!(
-        format!("{builder:?}"),
-        "GrantBuilder { label: \"x\", audit: false, rules: [\"connect example.com:443\", \
-         \"listen 127.0.0.1:80\", \"nonsense here\", \"secret KEY to example.com:443\"], .. }"
-    );
+        .rules("listen 127.0.0.1:80\nnonsense here");
+    let shown = "GrantBuilder { label: \"x\", audit: false, rules: [\"connect example.com:443\", \
+                 \"listen 127.0.0.1:80\", \"nonsense here\"";
+    assert_eq!(format!("{builder:?}"), format!("{shown}], .. }}"));
+    #[cfg(feature = "unstable-grants")]
+    {
+        let key = Secret::new("KEY", "never shown");
+        let builder = builder.secret(&key, "example.com:443");
+        let secret = "\"secret KEY to example.com:443\"";
+        assert_eq!(format!("{builder:?}"), format!("{shown}, {secret}], .. }}"));
+    }
 }
 
 /// Whether the future can be sent and moved is decided by that of the work

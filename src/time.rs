@@ -1006,7 +1006,7 @@ mod tests {
 
     /// The waker of a send that pauses is code of the work that sends: it is
     /// called, and dropped, under that work's grants.
-    #[cfg(all(target_os = "linux", feature = "unstable-grants"))]
+    #[cfg(all(target_os = "linux", feature = "grants"))]
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not run a grant's system calls")]
     fn a_waker_after_a_pause_has_the_grant() {

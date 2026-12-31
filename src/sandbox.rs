@@ -609,7 +609,7 @@ fn keep_files(sandbox: &Sandbox) {
 pub async fn seal() -> io::Result<Report> {
     // The first sandbox to seal with is the one the process gets, and an
     // audit one forbids nothing.
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     crate::grant::refuse_settling("the seal of the process")?;
     let Some(sandbox) = crate::runtime::with_worker(|w| w.sandbox().map(|s| s.sandbox)) else {
         return Err(Error::new(
@@ -995,33 +995,37 @@ fn check_path(need: Need, what: &'static str, path: &CStr, made: bool) -> io::Re
 /// (binding a Unix socket). A sandbox by itself does not refuse that before
 /// the seal, where the kernel does; an effect manifest names the directories
 /// the process may change, and is asked.
-#[cfg(all(unix, feature = "unstable-grants"))]
+#[cfg(all(unix, feature = "grants"))]
+#[cfg_attr(not(feature = "unstable-grants"), allow(unused_variables))]
 pub(crate) fn check_made(what: &'static str, path: &std::path::Path) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    if effects::get().is_none() {
-        return Ok(());
+    #[cfg(feature = "unstable-grants")]
+    if effects::get().is_some() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        return check_path(Need::Write, what, &path, true);
     }
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-    check_path(Need::Write, what, &path, true)
+    Ok(())
 }
 
 /// [`check`] of `name` beneath the open directory at `dir`. An effect
 /// manifest is asked about where that is: a relative path would be taken
 /// from the process's own directory.
-#[cfg(all(unix, feature = "unstable-grants"))]
+#[cfg(all(unix, feature = "grants"))]
+#[cfg_attr(not(feature = "unstable-grants"), allow(unused_variables))]
 pub(crate) fn check_beneath(
     need: Need,
     what: &'static str,
     dir: &std::path::Path,
     name: &CStr,
 ) -> io::Result<()> {
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    if effects::get().is_none() {
-        return check(need, what, name);
+    #[cfg(feature = "unstable-grants")]
+    if effects::get().is_some() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let path = dir.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+        let path = std::ffi::CString::new(path.into_os_string().into_vec())?;
+        return check(need, what, &path);
     }
-    let path = dir.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
-    let path = std::ffi::CString::new(path.into_os_string().into_vec())?;
-    check(need, what, &path)
+    check(need, what, name)
 }
 
 fn needed_access(need: Need) -> FileAccess {
@@ -1131,9 +1135,9 @@ pub(crate) fn apply_thread(sandbox: &Sandbox) -> io::Result<Vec<LayerReport>> {
     let (get, set) = (Ordering::Acquire, Ordering::AcqRel);
     // Work under a grant may start a runtime with a sandbox of its own, for
     // that runtime's threads: what the process gets is not its to choose.
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     let own = crate::grant::enforced();
-    #[cfg(not(feature = "unstable-grants"))]
+    #[cfg(not(feature = "grants"))]
     let own = false;
     let settled = match THREAD_POLICY.load(get) {
         0 if own => Ok(0),

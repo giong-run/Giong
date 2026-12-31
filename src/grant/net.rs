@@ -112,8 +112,9 @@ const PRIVATE: [Block; 6] = [
 /// Where every address stands for an IPv4 one (see [`carried`]): no range
 /// lies in them, and none around them gives them. This list may grow in any
 /// release.
-pub(crate) const CARRIERS: [Block; 4] = [
+pub(crate) const CARRIERS: [Block; 5] = [
     (v6(0, 0, 0, 0xffff, 0, 0), 96),
+    (IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, 0, 0)), 96),
     (v6(0x64, 0xff9b, 0, 0, 0, 0), 96),
     (v6(0x64, 0xff9b, 1, 0, 0, 0), 48),
     (v6(0x2002, 0, 0, 0, 0, 0), 16),
@@ -170,7 +171,9 @@ pub(crate) fn canonical(ip: IpAddr) -> IpAddr {
 /// - `64:ff9b::a.b.c.d`, which a NAT64 gateway translates to it (RFC 6052),
 ///   and `64:ff9b:1::/48` by its last 32 bits, for gateways of a network's
 ///   own (RFC 8215);
-/// - `2002:aabb:ccdd::/48` (6to4, RFC 3056), sent to it in a tunnel.
+/// - `2002:aabb:ccdd::/48` (6to4, RFC 3056), sent to it in a tunnel;
+/// - `::ffff:0:a.b.c.d` (IPv4-translated, RFC 2765), which translators of
+///   before RFC 6145 send on to it.
 ///
 /// (`::a.b.c.d`, IPv4-compatible, is special as a whole: Linux with the
 /// `sit0` tunnel device up gives itself such an address for each IPv4 address
@@ -182,6 +185,7 @@ fn carried(ip: IpAddr) -> Option<IpAddr> {
     let v4 = |a: u16, b: u16| Some(Ipv4Addr::from(u32::from(a) << 16 | u32::from(b)).into());
     match ip.segments() {
         [0, 0, 0, 0, 0, 0xffff, a, b]
+        | [0, 0, 0, 0, 0xffff, 0, a, b]
         | [0x64, 0xff9b, 0, 0, 0, 0, a, b]
         | [0x64, 0xff9b, 1, _, _, _, a, b]
         | [0x2002, a, b, ..] => v4(a, b),
@@ -993,6 +997,8 @@ mod tests {
             "[64:ff9b:1::/96]:5432",
             "[2002::/16]:1",
             "[2002:a00::/24]:1",
+            "[::ffff:0:0:0/96]:1",
+            "[::ffff:0:a00:0/104]:1",
         ] {
             assert!(read(t).is_err(), "{t:?}: {:?}", read(t));
             // By a name into a private network, nothing more.
@@ -1110,6 +1116,8 @@ mod tests {
             "2002:7f00:1::1",
             "2002:a9fe:a9fe::1",
             "2002:a83f:8110::",
+            "::ffff:0:7f00:1",
+            "::ffff:0:a9fe:a9fe",
             "64:ff9b::192.0.0.192",
             // Of the form that Linux gives itself with a tunnel device.
             "::127.0.0.1",
@@ -1141,6 +1149,7 @@ mod tests {
             "64:ff9b:1::192.168.0.1",
             "2002:a00:1::1",
             "2002:ac10::",
+            "::ffff:0:a00:1",
         ] {
             assert!(is_private(ip(s)) && !is_special(ip(s)), "{s}");
             assert!(!is_ordinary(ip(s)), "{s}");
@@ -1174,6 +1183,8 @@ mod tests {
             "64:ff9b::8.8.8.8",
             "64:ff9b:2::a00:1",
             "2002:808:808::1",
+            "::ffff:0:808:808",
+            "::ffff:1:a00:1",
             "2003:a00:1::1",
             "::1:0:0",
             "::fffe:127.0.0.1",
@@ -1184,6 +1195,7 @@ mod tests {
             "64:ff9b::8.8.8.8",
             "64:ff9b:1::8.8.8.8",
             "2002:808:808::1",
+            "::ffff:0:808:808",
             "::ffff:8.8.8.8",
         ] {
             assert!(out_of_ranges(ip(s)), "{s}");

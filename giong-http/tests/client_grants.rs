@@ -1,7 +1,7 @@
-//! Capability grants (`unstable-grants`) and the client: which requests a
+//! Capability grants (giong's `grants`) and the client: which requests a
 //! grant lets out, over which connections, and a grant's secret in a header,
 //! which goes only to the origin it is bound to. All but the last is so in
-//! every build: giong has grants (`giong/unstable-grants`), and this crate
+//! every build: giong has grants (`giong/grants`), and this crate
 //! asks them without a feature of its own.
 
 use std::io;
@@ -16,6 +16,13 @@ use giong_http::client::{Client, ErrorKind};
 #[cfg(target_os = "linux")]
 #[path = "../../tests/common/inside.rs"]
 mod inside;
+
+/// How often the grant refused something, which is counted with
+/// `unstable-grants` alone.
+fn assert_refusals(_grant: &Grant, _times: u64) {
+    #[cfg(feature = "unstable-grants")]
+    assert_eq!(_grant.stats().refused, _times);
+}
 
 /// Answers each request with the `Authorization` header it carried, or
 /// `none`.
@@ -697,7 +704,7 @@ fn a_kept_connection_to_another_address_of_a_name_is_no_refusal() {
             };
             tenant.scope(work).await.unwrap();
             // The address that the one lookup left out, and nothing else.
-            assert_eq!(tenant.stats().refused, 1);
+            assert_refusals(&tenant, 1);
             assert_eq!(ask().await.unwrap(), "inside");
             assert_eq!(client.connections(&url), (2, 2));
         }
@@ -798,7 +805,7 @@ fn a_connection_to_some_of_the_addresses_holds_up_no_one_who_may_go_to_all() {
         assert!(started.elapsed() < connect_timeout / 2);
         // The tenant's still share theirs: one, and another in a pool of their
         // own since there is a connection that is not for them.
-        assert_eq!(tenant.stats().refused, 2);
+        assert_refusals(&tenant, 2);
         for one in held.into_iter().chain([late]) {
             assert!(!one.is_finished());
             one.abort();
@@ -879,7 +886,7 @@ fn a_request_taken_into_a_grant_has_the_error_of_its_connection() {
         assert!(second.as_mut().poll(&mut cx).is_pending());
         let error = tenant.scope(|| second).await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Connect, "{error}");
-        assert_eq!(tenant.stats().refused, 1);
+        assert_refusals(&tenant, 1);
     });
 }
 
@@ -982,7 +989,7 @@ fn a_secret_header_does_not_go_through_a_proxy() {
             }
         };
         hosts.scope(|| work).await;
-        assert_eq!(hosts.stats().refused, 3);
+        assert_refusals(&hosts, 3);
     });
 }
 
@@ -1381,7 +1388,7 @@ mod http3 {
             // Others use it, also when it is there.
             assert_eq!(ask().await, format!("HTTP/3 on {h3}"));
             g.scope(work).await.unwrap();
-            assert_eq!(g.stats().refused, 0);
+            assert_refusals(&g, 0);
         });
     }
 
@@ -1478,7 +1485,7 @@ mod http3 {
                 Ok::<_, io::Error>(())
             };
             g.scope(work).await.unwrap();
-            assert_eq!(g.stats().refused, 0);
+            assert_refusals(&g, 0);
         });
     }
 
@@ -1540,7 +1547,7 @@ mod http3 {
                 };
                 tenant.scope(work).await.unwrap();
                 // They shared one, whose lookup left an address out.
-                assert_eq!(tenant.stats().refused, 1);
+                assert_refusals(&tenant, 1);
                 assert_eq!(ask(&client, &url).await, "inside");
             });
         }

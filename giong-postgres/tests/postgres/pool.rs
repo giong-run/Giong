@@ -2257,7 +2257,7 @@ fn a_migration_locking_two_tables_is_not_rolled_back_by_a_batch() {
 /// it. A port only let go would be handed to the next test that binds one,
 /// and its server would answer. On macOS it is let go all the same: there a
 /// bound socket that does not listen drops the connect and refuses nothing.
-fn closed_port() -> (Option<socket2::Socket>, u16) {
+pub(crate) fn closed_port() -> (Option<socket2::Socket>, u16) {
     use socket2::{Domain, Socket, Type};
     let sock = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
     sock.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())

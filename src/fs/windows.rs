@@ -269,7 +269,7 @@ impl OpenOptions {
     pub async fn open<P: AsRef<Path>>(&self, path: P) -> io::Result<File> {
         self.check()?;
         let path = owned_path(path.as_ref())?;
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         if crate::grant::active() {
             if let Some(file) = Box::pin(granted::open(self, &path)).await? {
                 return Ok(File::from_std_opened(file, self.writes()));
@@ -878,15 +878,15 @@ impl Root {
     pub async fn new<P: AsRef<Path>>(dir: P) -> io::Result<Self> {
         let path = owned_path(dir.as_ref())?;
         let at = path.clone();
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         let place = granted::place(&path, Reach::List, "open")?;
         let (dir, full) = blocking(move || {
-            #[cfg(feature = "unstable-grants")]
+            #[cfg(feature = "grants")]
             let dir = match &place {
                 Some(place) => place.walk(&at, Want::Root)?,
                 None => open_directory(&at, 0)?,
             };
-            #[cfg(not(feature = "unstable-grants"))]
+            #[cfg(not(feature = "grants"))]
             let dir = open_directory(&at, 0)?;
             let full = final_path(&dir)?;
             Ok((dir, full))
@@ -995,7 +995,7 @@ impl Root {
             }
         }
         // Where the root is, not the path it was opened by.
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         if crate::grant::active() {
             let (reach, what) = match &want {
                 Want::File(options) => options.reach(),
@@ -1165,9 +1165,9 @@ fn outside(root: &Path, path: &Path, why: &str) -> io::Error {
     )
 }
 
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 use crate::grant::Reach;
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 pub(crate) use granted::{entry_place, granted_entry, granted_file, open_granted, Place};
 
 /// Operations by path under a capability grant ([`crate::grant`]): made
@@ -1175,7 +1175,7 @@ pub(crate) use granted::{entry_place, granted_entry, granted_file, open_granted,
 /// without following links and held until the operation is done, as
 /// [`Root`] opens. So a link or a junction in the granted tree, or one put
 /// there meanwhile, does not lead out of it.
-#[cfg(feature = "unstable-grants")]
+#[cfg(feature = "grants")]
 mod granted {
     use super::*;
     use crate::grant::Beneath;
@@ -1395,7 +1395,7 @@ impl Metadata {
 /// Cancel safe: if the future is dropped, nothing changes.
 pub async fn metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
     let path = owned_path(path.as_ref())?;
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     if let Some(place) = granted::place(&path, Reach::Read, "read the metadata of")? {
         return blocking(move || {
             let file = place.walk(&path, Want::Metadata)?;
@@ -1412,7 +1412,7 @@ pub async fn metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
 /// Cancel safe: if the future is dropped, nothing changes.
 pub async fn symlink_metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
     let path = owned_path(path.as_ref())?;
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     if let Some(place) = granted::place(&path, Reach::Look, "read the metadata of")? {
         return blocking(move || {
             place.entry(&path, |at| {
@@ -1604,7 +1604,7 @@ fn is_device_path(path: &Path) -> bool {
 /// and calling again then fails with `NotFound`.
 pub async fn remove_file<P: AsRef<Path>>(path: P) -> io::Result<()> {
     let path = owned_path(path.as_ref())?;
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     if let Some(place) = granted::place(&path, Reach::Entry, "remove")? {
         return blocking(move || place.entry(&path, |at| std::fs::remove_file(at))).await;
     }
@@ -1616,7 +1616,7 @@ pub async fn remove_file<P: AsRef<Path>>(path: P) -> io::Result<()> {
 /// Not cancel safe, like [`remove_file`].
 pub async fn remove_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
     let path = owned_path(path.as_ref())?;
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     if let Some(place) = granted::place(&path, Reach::Entry, "remove")? {
         return blocking(move || place.entry(&path, |at| std::fs::remove_dir(at))).await;
     }
@@ -1629,7 +1629,7 @@ pub async fn remove_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
 /// created, and calling again then fails with `AlreadyExists`.
 pub async fn create_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
     let path = owned_path(path.as_ref())?;
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     if let Some(place) = granted::place(&path, Reach::Write, "create the directory")? {
         return blocking(move || place.entry(&path, |at| std::fs::create_dir(at))).await;
     }
@@ -1642,7 +1642,7 @@ pub async fn create_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
 /// calling again then fails with `NotFound`.
 pub async fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<()> {
     let (from, to) = (owned_path(from.as_ref())?, owned_path(to.as_ref())?);
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     if crate::grant::active() {
         let ends = (
             granted::place(&from, Reach::Entry, "rename")?,
@@ -1727,10 +1727,10 @@ const DIR_BATCH: usize = 128;
 pub async fn read_dir<P: AsRef<Path>>(path: P) -> io::Result<ReadDir> {
     let path: Arc<Path> = Arc::from(owned_path(path.as_ref())?);
     let dir = path.clone();
-    #[cfg(feature = "unstable-grants")]
+    #[cfg(feature = "grants")]
     let place = granted::place(&path, Reach::List, "open")?;
     let listing = blocking(move || {
-        #[cfg(feature = "unstable-grants")]
+        #[cfg(feature = "grants")]
         if let Some(place) = &place {
             // Held while the listing starts at its real path.
             let held = place.walk(&dir, Want::Root)?;

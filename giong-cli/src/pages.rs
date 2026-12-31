@@ -626,7 +626,7 @@ Another runtime of this process already started with a sandbox that allows a dif
 "#),
     (53, r#"# GIONG-E0053: the grant refused the effect
 
-Raised when work that runs under a capability grant (`Grant::scope`, feature `unstable-grants`) asks giong for an effect the grant does not allow: networking (resolving a name; connecting, binding and sending with TCP, UDP and Unix sockets; taking inherited sockets), files and directories, starting a process, and the sandbox of the process (`sandbox::seal`, `Builder::effects`). The companion crates raise it for effects of their own (giong-http's client for every request, giong-quic for a connection, a certificate file named in a database URL), and `giong::grant::check` for any effect it is asked about. In code: `giong::error::Code::GrantDenied`. The error's kind is `PermissionDenied`.
+Raised when work that runs under a capability grant (`Grant::scope`, feature `grants`) asks giong for an effect the grant does not allow: networking (resolving a name; connecting, binding and sending with TCP, UDP and Unix sockets; taking inherited sockets), files and directories, starting a process, and the sandbox of the process (`sandbox::seal`, `Builder::effects`). The companion crates raise it for effects of their own (giong-http's client for every request, giong-quic for a connection, a certificate file named in a database URL), and `giong::grant::check` for any effect it is asked about. In code: `giong::error::Code::GrantDenied`. The error's kind is `PermissionDenied`.
 
 ## What happened
 
@@ -799,7 +799,7 @@ The client of that connection sees it close and connects again.
 "#),
     (59, r#"# GIONG-E0059: a rule of the grant is not valid
 
-Raised by `GrantBuilder::build` (`giong::grant`, feature `unstable-grants`), before any work runs under the grant. In code: `giong::error::Code::GrantInvalid`. The error's kind is `InvalidInput`.
+Raised by `GrantBuilder::build` (`giong::grant`, feature `grants`), before any work runs under the grant. In code: `giong::error::Code::GrantInvalid`. The error's kind is `InvalidInput`.
 
 ## What happened
 

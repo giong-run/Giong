@@ -1,9 +1,9 @@
-//! Capability grants (`unstable-grants`): each effect allowed and refused,
+//! Capability grants (`grants`): each effect allowed and refused,
 //! narrowing, names that lead to loopback, symbolic links out of a granted
 //! directory, secrets, audit mode, the journal. How work comes under a grant
 //! is in tests/grant_scope.rs, and that none gets rid of it in
 //! tests/grant_escape.rs.
-#![cfg(feature = "unstable-grants")]
+#![cfg(feature = "grants")]
 
 use std::io;
 use std::net::SocketAddr;
@@ -12,7 +12,9 @@ use std::path::PathBuf;
 
 use giong::companion::{check_name, check_open, KnownAddr};
 use giong::error::{self, Code};
-use giong::grant::{self, Access, Effect, Grant, GrantScope, Secret, Verdict};
+use giong::grant::{self, Access, Effect, Grant, GrantScope};
+#[cfg(feature = "unstable-grants")]
+use giong::grant::{Secret, Verdict};
 use giong::net::{Resolver, ResolverConfig, TcpListener, TcpStream, UdpSocket};
 
 fn code(e: &io::Error) -> Option<Code> {
@@ -41,6 +43,7 @@ fn check_program(name: &str) -> io::Result<()> {
 
 /// Taken by the tests that read the journal: `grant::decisions` empties
 /// it, so two such tests at once would take each other's decisions.
+#[cfg(feature = "unstable-grants")]
 static JOURNAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// A listener on loopback and its port.
@@ -654,6 +657,7 @@ fn processes_need_a_rule() {
     });
 }
 
+#[cfg(feature = "unstable-grants")]
 #[test]
 fn secrets_go_only_where_they_are_bound() {
     giong::block_on(async {
@@ -704,6 +708,7 @@ fn secrets_go_only_where_they_are_bound() {
     });
 }
 
+#[cfg(feature = "unstable-grants")]
 #[test]
 fn audit_mode_refuses_nothing_and_journals_it() {
     let _journal = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -754,6 +759,7 @@ fn bad_rules_fail_to_build() {
     }
 }
 
+#[cfg(feature = "unstable-grants")]
 #[test]
 fn live_grants_list_their_rules_and_decisions_can_be_read_without_taking_them() {
     let _journal = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -805,6 +811,7 @@ fn live_grants_list_their_rules_and_decisions_can_be_read_without_taking_them() 
 
 /// Work under a grant sees what the journal has about itself, and takes
 /// nothing out of it: the refusals are for whoever granted it.
+#[cfg(feature = "unstable-grants")]
 #[test]
 fn granted_work_sees_its_own_part_of_the_journal() {
     let _journal = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -885,6 +892,7 @@ fn granted_work_sees_its_own_part_of_the_journal() {
 
 /// Work under a grant may build grants of its own, and names them as it
 /// likes: what is said of them says inside which grant that was.
+#[cfg(feature = "unstable-grants")]
 #[test]
 fn a_label_chosen_under_a_grant_says_so() {
     let _journal = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -924,6 +932,7 @@ fn a_label_chosen_under_a_grant_says_so() {
 /// The same with a grant around several pieces of work, in whatever order one
 /// of them puts the grants it is under: no label it chooses is that of
 /// another's.
+#[cfg(feature = "unstable-grants")]
 #[test]
 fn a_label_chosen_under_two_grants_says_so() {
     let _journal = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -969,6 +978,7 @@ fn a_label_chosen_under_two_grants_says_so() {
 
 /// A plug-in for everybody builds its grant once, in the work of whoever
 /// called it first. What the others do under it is said to be theirs.
+#[cfg(feature = "unstable-grants")]
 #[test]
 fn a_grant_built_in_the_work_of_another_says_whose_work_it_holds() {
     let _journal = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1001,6 +1011,7 @@ fn a_grant_built_in_the_work_of_another_says_whose_work_it_holds() {
 }
 
 /// Of a name as long as somebody cares to send, the journal keeps the start.
+#[cfg(feature = "unstable-grants")]
 #[test]
 fn the_journal_keeps_the_start_of_a_long_name() {
     let _journal = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1032,11 +1043,13 @@ fn the_journal_keeps_the_start_of_a_long_name() {
 
 /// What the parent of a test in a process of its own sets to the case the
 /// child is to run.
+#[cfg(feature = "unstable-grants")]
 #[cfg(unix)]
 const CASE: &str = "GIONG_GRANT_CASE";
 
 /// The test `test` of this program as a process of its own, with a pipe for
 /// what it writes on stderr.
+#[cfg(feature = "unstable-grants")]
 #[cfg(unix)]
 fn child(test: &str) -> std::process::Child {
     std::process::Command::new(std::env::current_exe().unwrap())
@@ -1052,6 +1065,7 @@ fn child(test: &str) -> std::process::Child {
 }
 
 /// Asks for programs under a grant in audit mode.
+#[cfg(feature = "unstable-grants")]
 #[cfg(unix)]
 async fn audited(label: &str, programs: impl Iterator<Item = String>) -> io::Result<()> {
     let work = async {
@@ -1067,6 +1081,7 @@ async fn audited(label: &str, programs: impl Iterator<Item = String>) -> io::Res
 /// giong names the Unix sockets of granted work by descriptors in `/proc`:
 /// where that is not there, what the grant allows is refused after all, and
 /// that is counted and in the journal as every refusal is.
+#[cfg(feature = "unstable-grants")]
 #[cfg(target_os = "linux")]
 #[test]
 fn a_socket_refused_for_want_of_proc_is_in_the_journal() {
@@ -1108,7 +1123,8 @@ fn a_socket_refused_for_want_of_proc_is_in_the_journal() {
         }
         std::env::set_current_dir("/").unwrap();
         // What is mounted beneath a directory cannot be told either.
-        let e = Grant::builder("late").files("/tmp", Access::ReadOnly);
+        let here = socket.parent().unwrap();
+        let e = Grant::builder("late").files(here, Access::ReadOnly);
         let e = e.build().unwrap_err();
         assert_eq!(code(&e), Some(Code::GrantInvalid), "{e}");
         assert!(e.to_string().contains("Fix: mount /proc"), "{e}");
@@ -1146,6 +1162,7 @@ fn a_socket_refused_for_want_of_proc_is_in_the_journal() {
 /// How many cases of an audit are said on stderr is limited: work under a
 /// grant that audits its own uses up none of what the program's are said by,
 /// however many grants it builds, and in whatever order it puts them.
+#[cfg(feature = "unstable-grants")]
 #[cfg(unix)]
 #[test]
 fn work_under_a_grant_uses_up_only_its_own_lines_on_stderr() {
@@ -1190,6 +1207,7 @@ fn work_under_a_grant_uses_up_only_its_own_lines_on_stderr() {
 }
 
 /// Nobody reads what an audit says on stderr: the work goes on.
+#[cfg(feature = "unstable-grants")]
 #[cfg(unix)]
 #[test]
 fn an_audit_outlives_whoever_reads_its_lines() {

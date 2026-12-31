@@ -332,7 +332,7 @@ mod tests {
         is::<Status>();
     }
 
-    /// Without giong's `unstable-grants` nothing is refused, and a status is
+    /// Without giong's `grants` nothing is refused, and a status is
     /// no larger for it.
     #[test]
     fn a_status_has_room_for_a_refusal_only_where_there_are_grants() {
