@@ -1,0 +1,23 @@
+service,endpoint,now,rewrite_existing_api,with_commit_with,why
+tasks,create_issue,7,3,3,the row count of labels decides the commit
+tasks,change_status,4,3,2,
+tasks,move_issue,4,3,2,
+tasks,add_comment,4,2,2,notify needs comment.id
+tasks,invite_member,3,2,1,
+shop,checkout,9,4,4,redeem decides the commit
+shop,request_refund,4,3,2,commit_after returns no rows
+saas,create_api_key,5,4,3,
+saas,change_plan,5,3,2,
+saas,set_flag,2,2,2,the row count of flag decides the commit
+clinic,replace_opening_hours,4,2,2,the lock's row decides
+clinic,book_appointment,5,3,3,held decides
+clinic,move_appointment,6,4,4,update decides
+clinic,cancel_appointment,5,4,3,commit_after returns no rows
+clinic,accept_offer,6,3,3,accept decides
+clinic,decline_offer,5,3,3,decline decides
+wallet,change_daily_limit,5,3,2,
+wallet,freeze,4,3,2,
+wallet,place_hold,5,3,2,commit_after returns no rows
+wallet,transfer,20,6,6,a chain of balances
+wallet,payout,10,5,4,commit_after returns no rows
+wallet,approve_payout,16,5,4,
