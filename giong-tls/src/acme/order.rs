@@ -219,7 +219,7 @@ pub fn read_certificate(chain_pem: &[u8]) -> io::Result<Issued> {
 
 impl<'a> Reader<'a> {
     /// The next DER value: its tag and its content.
-    fn der(&mut self) -> Option<(u8, Reader<'a>)> {
+    pub(crate) fn der(&mut self) -> Option<(u8, Reader<'a>)> {
         let [tag, len] = *self.take(2)? else {
             return None;
         };
@@ -235,7 +235,7 @@ impl<'a> Reader<'a> {
     }
 
     /// The content of the next DER value, which has to have the tag `tag`.
-    fn expect(&mut self, tag: u8) -> Option<Reader<'a>> {
+    pub(crate) fn expect(&mut self, tag: u8) -> Option<Reader<'a>> {
         self.der().filter(|(t, _)| *t == tag).map(|(_, body)| body)
     }
 }

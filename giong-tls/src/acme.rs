@@ -60,17 +60,17 @@ pub(crate) enum Hello {
 }
 
 /// Reads fields off a byte string; `None` once it is too short.
-struct Reader<'a>(&'a [u8]);
+pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+    pub(crate) fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let (head, rest) = (self.0.get(..n)?, self.0.get(n..)?);
         self.0 = rest;
         Some(head)
     }
 
     /// A field after its length, a number of `width` bytes.
-    fn field(&mut self, width: usize) -> Option<Reader<'a>> {
+    pub(crate) fn field(&mut self, width: usize) -> Option<Reader<'a>> {
         let len = self.take(width)?;
         let len = len.iter().fold(0, |n, b| n << 8 | usize::from(*b));
         self.take(len).map(Reader)
@@ -79,39 +79,57 @@ impl<'a> Reader<'a> {
 
 /// Reads `received`, everything the client has sent so far.
 pub(crate) fn read_hello(received: &[u8]) -> Hello {
-    // The handshake message, out of its records.
+    match client_hello(received) {
+        Message::Incomplete => Hello::Incomplete,
+        Message::Other => Hello::Other,
+        Message::Hello(hello) => checked_name(&hello).map_or(Hello::Other, Hello::Check),
+    }
+}
+
+/// The message a connection starts with.
+pub(crate) enum Message<'a> {
+    /// It goes on in bytes not received yet.
+    Incomplete,
+    /// The body of a ClientHello.
+    Hello(Cow<'a, [u8]>),
+    /// Not a ClientHello, or a longer one than is read here.
+    Other,
+}
+
+/// The ClientHello in `received`, out of its records.
+pub(crate) fn client_hello(received: &[u8]) -> Message<'_> {
     let mut message: Cow<'_, [u8]> = Cow::Borrowed(&[]);
     let mut records = received;
     loop {
         if let Some(header) = message.get(..4) {
             if header[0] != 1 {
-                return Hello::Other;
+                return Message::Other;
             }
             let len =
                 usize::from(header[1]) << 16 | usize::from(header[2]) << 8 | usize::from(header[3]);
             if len > MAX_HELLO {
-                return Hello::Other;
+                return Message::Other;
             }
-            if let Some(body) = message.get(4..4 + len) {
-                return match checked_name(body) {
-                    Some(name) => Hello::Check(name),
-                    None => Hello::Other,
-                };
+            if message.len() >= 4 + len {
+                return Message::Hello(match message {
+                    Cow::Borrowed(message) => Cow::Borrowed(&message[4..4 + len]),
+                    Cow::Owned(message) => Cow::Owned(message[4..4 + len].to_vec()),
+                });
             }
         }
         if records.first().is_some_and(|t| *t != 22) {
-            return Hello::Other;
+            return Message::Other;
         }
         let mut reader = Reader(records);
         let Some(payload) = reader.take(3).and_then(|_| reader.field(2)) else {
             return if received.len() > MAX_HELLO {
-                Hello::Other
+                Message::Other
             } else {
-                Hello::Incomplete
+                Message::Incomplete
             };
         };
         if payload.0.is_empty() {
-            return Hello::Other;
+            return Message::Other;
         }
         records = reader.0;
         if message.is_empty() {
@@ -122,14 +140,20 @@ pub(crate) fn read_hello(received: &[u8]) -> Hello {
     }
 }
 
-/// The name of a ClientHello that offers `acme-tls/1` alone.
-fn checked_name(hello: &[u8]) -> Option<String> {
+/// The extensions of a ClientHello: each its type, then its body after its
+/// length.
+pub(crate) fn extensions(hello: &[u8]) -> Option<Reader<'_>> {
     let mut hello = Reader(hello);
     hello.take(2 + 32)?; // version, random
     hello.field(1)?; // session id
     hello.field(2)?; // cipher suites
     hello.field(1)?; // compression methods
-    let mut extensions = hello.field(2)?;
+    hello.field(2)
+}
+
+/// The name of a ClientHello that offers `acme-tls/1` alone.
+fn checked_name(hello: &[u8]) -> Option<String> {
+    let mut extensions = extensions(hello)?;
     let (mut name, mut check) = (None, false);
     while !extensions.0.is_empty() {
         let kind = extensions.take(2)?;

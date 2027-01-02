@@ -114,6 +114,7 @@ mod received;
 mod records;
 mod self_signed;
 mod sys;
+mod trust_anchors;
 mod user;
 mod vault;
 mod vaulted_secret;
@@ -145,6 +146,7 @@ pub mod fuzzing {
         p384_verify, x25519_fuzz as x25519,
     };
     pub use crate::records::check_records;
+    pub use crate::trust_anchors::check_trust_anchors;
 }
 
 /// What giong's other crates use of giong-tls's own cryptography: ECDSA
@@ -657,11 +659,33 @@ fn hello_goes_on(received: &[u8]) -> bool {
     }
 }
 
-/// The configurations of a [`TlsAcceptor`] built from `certificates`, one of
-/// which answers a client by what its ClientHello says ([`which_config`]).
-type ByHello = [Arc<ServerConfig>; 4];
+/// What a [`TlsAcceptor`] built from `certificates` answers a client with, by
+/// what its ClientHello says.
+#[derive(Clone)]
+struct ByHello {
+    /// One of them for each client ([`which_config`]).
+    configs: [Arc<ServerConfig>; 4],
+    certificates: Certificates,
+}
 
-/// Which of [`ByHello`] answers a client whose ClientHello starts with
+impl ByHello {
+    /// The configuration for a client whose ClientHello starts with `hello`.
+    fn config(&self, hello: &[u8]) -> Arc<ServerConfig> {
+        let config = &self.configs[which_config(hello)];
+        // rustls does not tell a resolver which trust anchors the client
+        // named: one made for this client knows.
+        match self.certificates.resolver_for(hello) {
+            Some(resolver) => {
+                let mut config = ServerConfig::clone(config);
+                config.cert_resolver = resolver;
+                Arc::new(config)
+            }
+            None => config.clone(),
+        }
+    }
+}
+
+/// Which of the configurations of [`ByHello`] answers a client whose ClientHello starts with
 /// `hello`.
 fn which_config(hello: &[u8]) -> usize {
     usize::from(prefers_chacha(hello)) | usize::from(wants_fast_curve(hello)) << 1
@@ -779,12 +803,15 @@ impl TlsAcceptor {
     /// ```
     pub fn with_certificates(certificates: &Certificates) -> io::Result<Self> {
         let verifier = rustls::server::WebPkiClientVerifier::no_client_auth();
-        let by_hello = server_configs(certificates.resolver(), verifier)?.map(Arc::new);
+        let configs = server_configs(certificates.resolver(), verifier)?.map(Arc::new);
         Ok(Self {
             certificates: Some(certificates.clone()),
-            config: by_hello[0].clone(),
-            by_hello: Some(Arc::new(by_hello.clone())),
-            ..Self::with_config(by_hello[0].clone())
+            config: configs[0].clone(),
+            by_hello: Some(Arc::new(ByHello {
+                configs: configs.clone(),
+                certificates: certificates.clone(),
+            })),
+            ..Self::with_config(configs[0].clone())
         })
     }
 
@@ -835,14 +862,17 @@ impl TlsAcceptor {
             builder.allow_unauthenticated()
         };
         let verifier = builder.build().map_err(bad_certificate_data)?;
-        let by_hello = server_configs(certificates.resolver(), verifier)?.map(|mut new| {
+        let configs = server_configs(certificates.resolver(), verifier)?.map(|mut new| {
             // What the other builder methods set: ALPN, and kTLS's secrets.
             new.alpn_protocols = self.config.alpn_protocols.clone();
             new.enable_secret_extraction = self.config.enable_secret_extraction;
             Arc::new(new)
         });
-        self.config = by_hello[0].clone();
-        self.by_hello = Some(Arc::new(by_hello));
+        self.config = configs[0].clone();
+        self.by_hello = Some(Arc::new(ByHello {
+            configs,
+            certificates: certificates.clone(),
+        }));
         Ok(self)
     }
 
@@ -850,7 +880,7 @@ impl TlsAcceptor {
     /// `hello`.
     fn config_for(&self, hello: &[u8]) -> Arc<ServerConfig> {
         match &self.by_hello {
-            Some(by_hello) => by_hello[which_config(hello)].clone(),
+            Some(by_hello) => by_hello.config(hello),
             None => self.config.clone(),
         }
     }
@@ -860,11 +890,11 @@ impl TlsAcceptor {
         let Some(by_hello) = &mut self.by_hello else {
             return change(Arc::make_mut(&mut self.config));
         };
-        let by_hello = Arc::make_mut(by_hello);
-        for config in by_hello.iter_mut() {
+        let configs = &mut Arc::make_mut(by_hello).configs;
+        for config in configs.iter_mut() {
             change(Arc::make_mut(config));
         }
-        self.config = by_hello[0].clone();
+        self.config = configs[0].clone();
     }
 
     /// The protocols to accept through ALPN, most preferred first, for
@@ -3694,9 +3724,9 @@ mod tests {
             .require_client_cert(pem.as_bytes())
             .unwrap();
         for acceptor in [acceptor.clone(), acceptor.alpn(&[b"b", b"a"])] {
-            let by_hello = acceptor.by_hello.as_deref().unwrap();
-            assert!(Arc::ptr_eq(&acceptor.config, &by_hello[0]));
-            for (n, config) in by_hello.iter().enumerate() {
+            let configs = &acceptor.by_hello.as_deref().unwrap().configs;
+            assert!(Arc::ptr_eq(&acceptor.config, &configs[0]));
+            for (n, config) in configs.iter().enumerate() {
                 assert_eq!(config.alpn_protocols, acceptor.config.alpn_protocols);
                 let sessions = &acceptor.config.session_storage;
                 assert!(Arc::ptr_eq(sessions, &config.session_storage), "{n}");

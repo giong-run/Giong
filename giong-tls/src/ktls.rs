@@ -1245,7 +1245,7 @@ pub(crate) enum Outcome {
 /// The server or client connection, before the handshake.
 pub(crate) enum Start {
     /// The configuration, those to choose from by the ClientHello if it
-    /// depends on that (see [`crate::which_config`]), and the certificates
+    /// depends on that (see [`crate::ByHello`]), and the certificates
     /// if an ACME client keeps them (see [`crate::acme`]).
     Server(
         Arc<ServerConfig>,
@@ -1288,7 +1288,7 @@ pub(crate) async fn handshake(
                         while crate::hello_goes_on(&handshake.incoming) {
                             handshake.read(MAX_RECORD).await?;
                         }
-                        by_hello[crate::which_config(&handshake.incoming)].clone()
+                        by_hello.config(&handshake.incoming)
                     }
                     None => config,
                 };
