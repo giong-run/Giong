@@ -57,7 +57,9 @@ deployment notes and the error code index. With neither, read
    with its session reset. Redis: `pool.take()` for `WATCH` and blocking commands.
    Writes that belong together go in one transaction, or an error between them leaves half:
    `let tx = conn.transaction().await?;`, every statement on `tx`, then `tx.commit().await?`
-   (dropped without it, all is rolled back). For a list of rows send one statement, not one per
+   (dropped without it, all is rolled back). In PostgreSQL send the last writes with the
+   commit, in one round trip: `tx.commit_with([(sql1, &[&a]), (sql2, &[&b])]).await?`. Run
+   before it what decides whether to commit. For a list of rows send one statement, not one per
    row: a join, or in PostgreSQL `WHERE id = ANY($1)` with `&ids`.
 10. **giong-web handlers** are `async fn(Req<S>) -> Result<Response, Error>`. Use `?`: a giong
     error becomes the right status (an unreachable database is a `503`), anything else a

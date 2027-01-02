@@ -343,7 +343,8 @@ fn a_reset_that_took_too_long_does_not_name_the_config() {
 
 /// The transactions of [`session`] with `COPY_DROPPED`: two statements at
 /// once behind `BEGIN` in one request, with a `Flush` between them, and a
-/// simple query after it; then a `BEGIN` answered before the first statement.
+/// simple query after it; then a `BEGIN` answered before the first statement;
+/// then `commit_with`, whose second statement has to be prepared.
 fn transactions_seed() -> (u8, Vec<Vec<u8>>) {
     let (_, seed) = session_seed();
     let begun = [message(b'1', b""), message(b'2', b""), done("BEGIN")].concat();
@@ -360,8 +361,19 @@ fn transactions_seed() -> (u8, Vec<Vec<u8>>) {
         [done("ROLLBACK"), ready(b'I')].concat(),
         // The `Flush` after the second BEGIN, then the `Sync` the client
         // sends when it has the answer and no statement.
-        begun,
+        begun.clone(),
         ready(b'T'),
+        updated.clone(),
+        [done("COMMIT"), ready(b'I')].concat(),
+        [begun, updated.clone()].concat(),
+        [
+            message(b'1', b""),
+            parameters(&[]),
+            message(b'n', b""),
+            ready(b'T'),
+        ]
+        .concat(),
+        updated.clone(),
         updated,
         [done("COMMIT"), ready(b'I')].concat(),
     ];
