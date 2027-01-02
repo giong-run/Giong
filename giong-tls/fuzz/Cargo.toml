@@ -110,3 +110,10 @@ path = "fuzz_targets/x25519_reference.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "trust_anchors"
+path = "fuzz_targets/trust_anchors.rs"
+test = false
+doc = false
+bench = false

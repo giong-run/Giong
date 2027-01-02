@@ -172,6 +172,7 @@ jobs:
           { "crate": "giong-tls", "target": "x25519_reference" }
           { "crate": "giong-tls", "target": "p384_reference" }
           { "crate": "giong-tls", "target": "p384_private_key" }
+          { "crate": "giong-tls", "target": "trust_anchors" }
           { "crate": "giong-mcp", "target": "request" }
           { "crate": "giong-mcp-server", "target": "request" }
           { "crate": "giong-quic", "target": "packet" }
