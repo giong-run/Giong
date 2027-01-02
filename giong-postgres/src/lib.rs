@@ -95,7 +95,7 @@ pub mod types;
 
 #[cfg(feature = "stream")]
 pub use client::RowStream;
-pub use client::{CancelToken, Client, Transaction};
+pub use client::{Answer, CancelToken, Client, Transaction};
 #[cfg(feature = "copy")]
 pub use client::{CopyIn, CopyOut};
 pub use config::{AuthMethod, Config, TargetSessionAttrs, Tls};

@@ -8,6 +8,21 @@ version is `0.x`, a minor release (`0.1` → `0.2`) may contain breaking changes
 
 ## [Unreleased]
 
+## [1.6.46] - 2027-01-02
+
+### Added
+
+- **giong-postgres**: `Transaction::commit_with([(sql, params), ..])` runs the last statements
+  of a transaction in order and commits, all in one round trip, and returns an `Answer` with
+  the rows and the row count of each. If one fails, nothing of the transaction stays.
+
+### Fixed
+
+- **giong-postgres**: statements of a transaction awaited at once (with `join!`, say) run in
+  the order they are written, also when the connection has to prepare one of them first.
+  Until now those behind it that were prepared already went ahead of it, so a
+  `SELECT ... FOR UPDATE` could take its lock after the next statement had read.
+
 ## [1.6.45] - 2026-12-31
 
 ### Added
@@ -10072,7 +10087,8 @@ timers and cross-thread messaging. Not production-tested; see the limitations in
 - The declared minimum Rust version (1.80) and the fallback paths for kernel 6.0 have not
   been exercised yet.
 
-[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.45...HEAD
+[Unreleased]: https://github.com/giong-run/Giong/compare/v1.6.46...HEAD
+[1.6.46]: https://github.com/giong-run/Giong/compare/v1.6.45...v1.6.46
 [1.6.45]: https://github.com/giong-run/Giong/compare/v1.6.44...v1.6.45
 [1.6.44]: https://github.com/giong-run/Giong/compare/v1.6.43...v1.6.44
 [1.6.43]: https://github.com/giong-run/Giong/compare/v1.6.42...v1.6.43
