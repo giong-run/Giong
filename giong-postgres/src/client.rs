@@ -231,6 +231,12 @@ struct Conn {
     /// takes more care that no statement of another task runs under it
     /// ([`GUARD`]).
     has_set: Cell<bool>,
+    /// The requests of the open [`Transaction`] that are not sent yet, in the
+    /// order they were asked for ([`Turn`]), each with the waker to call when
+    /// its turn comes.
+    line: RefCell<VecDeque<(u64, Option<Waker>)>>,
+    /// The number of the next place in `line`.
+    next_turn: Cell<u64>,
     /// The state of the [`Transaction`] open on this connection.
     tx: Cell<Tx>,
     /// How many transactions have begun: the number of the newest one.
@@ -276,6 +282,71 @@ enum Tx {
     /// was dropped): it may have run, so committing would commit work the
     /// application believes undone. Nothing more is sent until it ends.
     Abandoned,
+}
+
+/// The place of a request of a [`Transaction`] among those asked for at the
+/// same time (by a `join!`, say), until it is sent. One that has to be
+/// prepared first would otherwise be overtaken by those behind it that are
+/// prepared already, and a lock be taken after what it protects was read.
+struct Turn<'a> {
+    conn: &'a Conn,
+    number: u64,
+}
+
+/// What [`Conn::made_ready`] returns.
+type MadeReady<'a> =
+    Pin<Box<dyn Future<Output = Result<(Rc<Statement>, Option<Turn<'a>>), Error>> + 'a>>;
+
+impl Turn<'_> {
+    /// Waits until every request ahead is sent or given up.
+    ///
+    /// One ahead may never be polled again while this one is awaited (the
+    /// loser of a `select!` kept for later, say). All it can wait for is an
+    /// answer of the server: once none is owed any more, and it was given
+    /// the chance to run, this one goes first.
+    async fn comes(&self) {
+        let mut offered = false;
+        poll_fn(|cx| {
+            let first = {
+                let mut line = self.conn.line.borrow_mut();
+                match line.iter().position(|(n, _)| *n == self.number) {
+                    Some(at @ 1..) => {
+                        line[at].1 = Some(giong::companion::kept_waker(cx.waker()));
+                        false
+                    }
+                    _ => true,
+                }
+            };
+            if first {
+                return Poll::Ready(());
+            }
+            if !self.conn.state.borrow().queue.is_empty() {
+                offered = false;
+                self.conn.wake_when_idle(cx.waker());
+                return Poll::Pending;
+            }
+            if offered {
+                return Poll::Ready(());
+            }
+            offered = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await;
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let next = {
+            let mut line = self.conn.line.borrow_mut();
+            line.retain(|(n, _)| *n != self.number);
+            line.front_mut().and_then(|(_, waker)| waker.take())
+        };
+        if let Some(w) = next {
+            crate::wake(w);
+        }
+    }
 }
 
 struct State {
@@ -727,6 +798,8 @@ impl Client {
             retire: Cell::new(false),
             user_prepared: Cell::new(false),
             has_set: Cell::new(false),
+            line: RefCell::default(),
+            next_turn: Cell::new(0),
             tx: Cell::new(Tx::None),
             tx_number: Cell::new(0),
             ended: Cell::new(None),
@@ -922,11 +995,13 @@ impl Client {
         let _wait = giong::observe::wait(giong::observe::Wait::Query, "postgres");
         self.conn.look_for_set_config(sql);
         let unsent = Unsent(&self.conn);
+        let turn = self.conn.turn(None).await;
         self.conn.begun().await;
         unsent.over();
         let slot = self
             .conn
             .enqueue(Kind::Simple, |out| protocol::query(out, sql))?;
+        drop(turn);
         Wait { slot }.await.map(|_| ())
     }
 
@@ -1038,13 +1113,7 @@ impl Client {
 
     /// Wakes `waker` once nothing is in flight, or the connection fails.
     pub(crate) fn wake_when_idle(&self, waker: &Waker) {
-        let mut wakers = self.conn.idle_wakers.borrow_mut();
-        if !wakers
-            .iter()
-            .any(|w| giong::companion::wakes_same(w, waker))
-        {
-            wakers.push(giong::companion::kept_waker(waker));
-        }
+        self.conn.wake_when_idle(waker);
     }
 
     /// How many requests have been sent on the connection since it opened.
@@ -1189,7 +1258,10 @@ impl Client {
     /// Prepares the statement if needed and sends a Bind and Execute for it.
     /// Until it is done the statement is [`Unsent`].
     async fn send(&self, sql: &str, params: &[&dyn ToSql], batch: bool) -> Result<Rc<Slot>, Error> {
-        let stmt = self.conn.statement(sql).await?;
+        let (stmt, _turn) = match self.conn.ready(sql) {
+            Some(stmt) => (stmt, None),
+            None => self.conn.made_ready(sql).await?,
+        };
         if stmt.params.len() != params.len() {
             return Err(Error::conversion(format!(
                 "the statement has {} parameters but {} values were given",
@@ -1214,10 +1286,7 @@ impl Client {
         };
         let kind = Kind::Execute { stmt: stmt.clone() };
         if self.conn.waits_for_begin() {
-            if cached && self.conn.goes_beside(sql) {
-                return self.conn.enqueue_beside(kind, encode);
-            }
-            self.conn.begin_answered().await;
+            return self.conn.enqueue_beside(kind, encode);
         }
         let slot = if batch
             && cached
@@ -1275,6 +1344,110 @@ impl std::fmt::Debug for Client {
 }
 
 impl Conn {
+    /// The prepared statement for `sql`, if it can be sent right now.
+    #[inline]
+    fn ready(&self, sql: &str) -> Option<Rc<Statement>> {
+        if self.tx.get() != Tx::None && self.holds_back(sql) {
+            return None;
+        }
+        let mut st = self.state.borrow_mut();
+        st.clock += 1;
+        let now = st.clock;
+        match st.cache.get_mut(sql) {
+            Some(Entry::Ready { stmt, used }) => {
+                *used = now;
+                Some(stmt.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a prepared statement of the open transaction has to wait:
+    /// for those asked for before it, or for the answer to `BEGIN`.
+    #[cold]
+    #[inline(never)]
+    fn holds_back(&self, sql: &str) -> bool {
+        !self.line.borrow().is_empty() || (self.waits_for_begin() && !self.goes_beside(sql))
+    }
+
+    /// Waits until the statement for `sql` can be sent ([`ready`](Self::ready)
+    /// says it cannot yet), and prepares it if needed. In a transaction its
+    /// place in the line comes with it, to keep until it is sent.
+    ///
+    /// In an allocation of its own, so that the future of a statement that
+    /// has nothing to wait for stays small.
+    #[cold]
+    #[inline(never)]
+    fn made_ready<'a>(&'a self, sql: &'a str) -> MadeReady<'a> {
+        Box::pin(async move {
+            let turn = self.turn(Some(sql)).await?;
+            let stmt = self.statement(sql).await?;
+            let beside = stmt.conn.is_none() && self.waits_for_begin() && self.goes_beside(sql);
+            if self.waits_for_begin() && !beside {
+                self.begin_answered().await;
+            }
+            Ok((stmt, turn))
+        })
+    }
+
+    /// Waits for the turn of a request of the open transaction: it is kept
+    /// until the value is dropped. `None` outside one, where requests have no
+    /// order to keep. `sql` is the statement to prepare, if it is one.
+    #[inline]
+    async fn turn(&self, sql: Option<&str>) -> Result<Option<Turn<'_>>, Error> {
+        if self.tx.get() == Tx::None {
+            return Ok(None);
+        }
+        let (turn, first) = self.take_place();
+        if !first {
+            // Rare, and kept out of the future of every statement.
+            Box::pin(self.turn_comes(&turn, sql)).await?;
+        }
+        Ok(Some(turn))
+    }
+
+    /// The last place in the line, and whether it is the first too.
+    #[cold]
+    #[inline(never)]
+    fn take_place(&self) -> (Turn<'_>, bool) {
+        let number = self.next_turn.get();
+        self.next_turn.set(number + 1);
+        let mut line = self.line.borrow_mut();
+        line.push_back((number, None));
+        (Turn { conn: self, number }, line.len() == 1)
+    }
+
+    async fn turn_comes(&self, turn: &Turn<'_>, sql: Option<&str>) -> Result<(), Error> {
+        // The same statement ahead, being prepared: if that fails, its error
+        // says more than that the transaction is aborted.
+        let same = sql.and_then(|sql| match self.state.borrow().cache.get(sql) {
+            Some(Entry::Preparing(slot)) if self.is_in_tx(slot) => Some(slot.clone()),
+            _ => None,
+        });
+        if let Some(slot) = same {
+            Wait { slot }.await?;
+        }
+        turn.comes().await;
+        Ok(())
+    }
+
+    /// Whether `slot` was sent in the transaction that is open now.
+    fn is_in_tx(&self, slot: &Slot) -> bool {
+        self.tx.get() != Tx::None
+            && matches!(&slot.in_tx, Some(tx) if tx.number == self.tx_number.get())
+    }
+
+    /// Wakes `waker` once nothing is in flight, or the connection fails.
+    fn wake_when_idle(&self, waker: &Waker) {
+        let mut wakers = self.idle_wakers.borrow_mut();
+        if !wakers
+            .iter()
+            .any(|w| giong::companion::wakes_same(w, waker))
+        {
+            wakers.push(giong::companion::kept_waker(waker));
+        }
+    }
+
     /// Marks the open transaction, if there is one, as abandoned.
     #[cold]
     #[inline(never)]
@@ -1312,8 +1485,10 @@ impl Conn {
     /// Queues the `BEGIN` of a [`Transaction`], in the extended protocol and
     /// with a `Flush` instead of a `Sync` (see [`Tx::Opening`]).
     fn begin(&self) -> Result<(), Error> {
-        // One still set belongs to a `Transaction` that was leaked.
+        // One still set belongs to a `Transaction` that was leaked, and so
+        // does a place in the line.
         self.tx.set(Tx::None);
+        self.line.borrow_mut().clear();
         let slot = self.enqueue(Kind::Simple, |out| {
             protocol::parse(out, "", "BEGIN")?;
             protocol::bind(
@@ -1633,8 +1808,7 @@ impl Conn {
                 }
                 return self.prepare(sql).await;
             };
-            let same_tx = self.tx.get() != Tx::None
-                && matches!(&slot.in_tx, Some(tx) if tx.number == self.tx_number.get());
+            let same_tx = self.is_in_tx(&slot);
             match (Wait { slot }).await {
                 Ok(Response::Statement(stmt)) => return Ok(stmt),
                 Ok(_) => unreachable!("a prepare slot ends with a statement"),
@@ -2710,6 +2884,13 @@ async fn write_loop(conn: Rc<Conn>) {
 /// start. That holds for one that still waited to be sent too (for the answer
 /// to `BEGIN`, or to be prepared). A statement whose answer had arrived before
 /// its future was dropped does not count: its outcome is known.
+///
+/// Statements awaited at once (with `futures::join!`, say) travel together,
+/// in one round trip once the connection has prepared them, and run in the
+/// order their futures were first polled, which for `join!` is the order
+/// written: a `SELECT ... FOR UPDATE` listed first has its lock before the
+/// next one reads. Only one whose future is not polled any more while a later
+/// one is awaited can be overtaken, if it still waited to be sent.
 pub struct Transaction<'a> {
     client: &'a mut Client,
     done: bool,

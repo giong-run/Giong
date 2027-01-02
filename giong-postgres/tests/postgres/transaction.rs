@@ -8,7 +8,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
-use std::pin::pin;
+use std::pin::{pin, Pin};
 use std::rc::Rc;
 use std::task::Poll;
 use std::time::{Duration, SystemTime};
@@ -456,6 +456,93 @@ fn statements_at_once_travel_with_begin_together() {
         assert_eq!(count(&other, "tx_at_once").await, 7);
         other.batch_execute("TRUNCATE tx_at_once").await.unwrap();
         assert_usable(&mut client, &other, "tx_at_once").await;
+    });
+}
+
+/// A statement that has to be prepared first is not overtaken by those behind
+/// it that are prepared already.
+#[test]
+fn statements_at_once_run_in_the_order_asked() {
+    run(|s| async move {
+        let (mut client, _wire, other) = setup(s, "tx_order").await;
+        let log = "CREATE TABLE IF NOT EXISTS tx_log (n serial, who int)";
+        other.batch_execute(log).await.unwrap();
+        let known = "INSERT INTO tx_log (who) VALUES ($1)";
+        for begun in [true, false] {
+            client.execute(known, &[&0i32]).await.unwrap();
+            other.batch_execute("TRUNCATE tx_log").await.unwrap();
+            let new = |who| format!("INSERT INTO tx_log (who) VALUES ({who}) -- {begun}");
+            let (one, three, six) = (new(1), new(3), new(6));
+            let tx = client.transaction().await.unwrap();
+            if begun {
+                tx.query_one("SELECT 1", &[]).await.unwrap();
+            }
+            type Statement<'a> = Pin<Box<dyn Future<Output = Result<(), Error>> + 'a>>;
+            let statements: [Statement<'_>; 6] = [
+                Box::pin(async { tx.execute(&one, &[]).await.map(drop) }),
+                Box::pin(async { tx.execute(known, &[&2i32]).await.map(drop) }),
+                Box::pin(async { tx.execute(&three, &[]).await.map(drop) }),
+                Box::pin(async {
+                    tx.batch_execute("INSERT INTO tx_log (who) VALUES (4)")
+                        .await
+                }),
+                Box::pin(async { tx.execute(known, &[&5i32]).await.map(drop) }),
+                Box::pin(async { tx.execute(&six, &[]).await.map(drop) }),
+            ];
+            for result in all(statements).await {
+                result.unwrap();
+            }
+            tx.commit().await.unwrap();
+            let rows = other.query("SELECT who FROM tx_log ORDER BY n", &[]).await;
+            let who: Vec<i32> = rows.unwrap().iter().map(|r| r.get(0).unwrap()).collect();
+            assert_eq!(who, [1, 2, 3, 4, 5, 6], "begun: {begun}");
+        }
+        assert_usable(&mut client, &other, "tx_order").await;
+    });
+}
+
+/// A statement that nobody polls any more does not hold up those behind it,
+/// and one given up while others wait for it lets them go.
+#[test]
+fn a_statement_left_alone_does_not_block_the_next() {
+    run(|s| async move {
+        let (mut client, _wire, other) = setup(s, "tx_left").await;
+        let insert = "INSERT INTO tx_left VALUES ($1)";
+        for begun in [true, false] {
+            let new = format!("INSERT INTO tx_left VALUES (1) -- {begun}");
+            let tx = client.transaction().await.unwrap();
+            if begun {
+                tx.query_one("SELECT 1", &[]).await.unwrap();
+            }
+            let mut left = Box::pin(tx.execute(&new, &[]));
+            assert!(poll_fn(|cx| Poll::Ready(left.as_mut().poll(cx).is_pending())).await);
+            // `left` only goes on below.
+            assert_eq!(tx.execute(insert, &[&2i32]).await.unwrap(), 1);
+            tx.batch_execute("SELECT 1").await.unwrap();
+            assert_eq!(left.await.unwrap(), 1);
+            tx.commit().await.unwrap();
+        }
+        assert_eq!(count(&other, "tx_left").await, 4);
+
+        let tx = client.transaction().await.unwrap();
+        tx.query_one("SELECT 1", &[]).await.unwrap();
+        let new = "INSERT INTO tx_left VALUES (3) -- given up";
+        let mut given_up = Some(Box::pin(tx.execute(new, &[])));
+        let mut behind = Box::pin(tx.execute(insert, &[&4i32]));
+        poll_fn(|cx| {
+            let ahead = given_up.as_mut().unwrap().as_mut();
+            assert!(ahead.poll(cx).is_pending());
+            assert!(behind.as_mut().poll(cx).is_pending());
+            given_up = None;
+            Poll::Ready(())
+        })
+        .await;
+        drop(given_up);
+        let e = behind.await.unwrap_err();
+        assert!(e.to_string().contains("given up"), "{e}");
+        drop(tx);
+        assert_eq!(count(&other, "tx_left").await, 4);
+        assert_usable(&mut client, &other, "tx_left").await;
     });
 }
 

@@ -238,12 +238,14 @@ impl Client {
         self.conn.look_for_set_config(sql);
         let _wait = giong::observe::wait(giong::observe::Wait::Query, "postgres");
         let unsent = Unsent(&self.conn);
+        let turn = self.conn.turn(None).await;
         self.conn.begun().await;
         unsent.over();
         let state = CopyState::new(Direction::Out);
         let slot = self
             .conn
             .enqueue(Kind::Copy(state.clone()), |out| protocol::query(out, sql))?;
+        drop(turn);
         let mut copy = CopyOut {
             conn: self.conn.clone(),
             slot,
