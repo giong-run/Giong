@@ -3,7 +3,9 @@
 
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
-use std::task::Poll;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
 
 #[cfg(feature = "allocator-api")]
 mod arena;
@@ -56,6 +58,48 @@ async fn all<T, const N: usize>(futures: [impl Future<Output = T>; N]) -> [T; N]
     })
     .await;
     results.map(Option::unwrap)
+}
+
+/// As [`all`], but after the first time each is polled only when it is woken
+/// itself, as in a `FuturesUnordered`, and of those woken together the last
+/// one first.
+async fn each_when_woken<T, const N: usize>(futures: [impl Future<Output = T>; N]) -> [T; N] {
+    struct Flag(AtomicBool, Waker);
+    impl Wake for Flag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+            self.1.wake_by_ref();
+        }
+    }
+    let task = poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
+    let mut futures = futures.map(|f| {
+        let flag = Arc::new(Flag(AtomicBool::new(false), task.clone()));
+        (Box::pin(f), flag, None)
+    });
+    let mut order: Vec<usize> = (0..N).collect();
+    poll_fn(|_| {
+        for at in std::mem::take(&mut order) {
+            let (future, flag, result) = &mut futures[at];
+            let waker = Waker::from(flag.clone());
+            if let Poll::Ready(r) = future.as_mut().poll(&mut Context::from_waker(&waker)) {
+                *result = Some(r);
+            }
+        }
+        let woken = |at: &usize| {
+            let (_, flag, result) = &futures[*at];
+            flag.0.swap(false, Ordering::Relaxed) && result.is_none()
+        };
+        order = (0..N).rev().filter(woken).collect();
+        if !order.is_empty() {
+            task.wake_by_ref();
+        }
+        match futures.iter().all(|(_, _, result)| result.is_some()) {
+            true => Poll::Ready(()),
+            false => Poll::Pending,
+        }
+    })
+    .await;
+    futures.map(|(_, _, result)| result.unwrap())
 }
 
 /// Polls `f` once, and expects it to wait.

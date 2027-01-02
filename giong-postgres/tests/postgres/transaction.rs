@@ -15,10 +15,10 @@ use std::time::{Duration, SystemTime};
 
 use giong::net::{TcpListener, TcpStream, UnixStream};
 use giong::time::{sleep, timeout};
-use giong_postgres::{types::ToSql, Client, Config, Error, ErrorKind, Pool, Tls};
+use giong_postgres::{types::ToSql, Answer, Client, Config, Error, ErrorKind, Pool, Tls};
 
 use crate::server::Server;
-use crate::{all, run, start};
+use crate::{all, each_when_woken, run, start};
 
 #[derive(Default)]
 pub(crate) struct Wire {
@@ -460,44 +460,325 @@ fn statements_at_once_travel_with_begin_together() {
 }
 
 /// A statement that has to be prepared first is not overtaken by those behind
-/// it that are prepared already.
+/// it that are prepared already, whoever is polled first once they are woken.
 #[test]
 fn statements_at_once_run_in_the_order_asked() {
     run(|s| async move {
         let (mut client, _wire, other) = setup(s, "tx_order").await;
-        let log = "CREATE TABLE IF NOT EXISTS tx_log (n serial, who int)";
+        let log = "DROP TABLE IF EXISTS tx_log; CREATE TABLE tx_log (n serial, who int)";
         other.batch_execute(log).await.unwrap();
         let known = "INSERT INTO tx_log (who) VALUES ($1)";
-        for begun in [true, false] {
+        for (case, begun, woken) in [
+            (1, true, false),
+            (2, false, false),
+            (3, true, true),
+            (4, false, true),
+        ] {
             client.execute(known, &[&0i32]).await.unwrap();
             other.batch_execute("TRUNCATE tx_log").await.unwrap();
-            let new = |who| format!("INSERT INTO tx_log (who) VALUES ({who}) -- {begun}");
-            let (one, three, six) = (new(1), new(3), new(6));
+            let new = |who| format!("INSERT INTO tx_log (who) VALUES ({who}) -- {case}");
+            let (one, four, seven) = (new(1), new(4), new(7));
+            let bad = format!("SELECT $1::int -- {case}");
             let tx = client.transaction().await.unwrap();
             if begun {
                 tx.query_one("SELECT 1", &[]).await.unwrap();
             }
             type Statement<'a> = Pin<Box<dyn Future<Output = Result<(), Error>> + 'a>>;
-            let statements: [Statement<'_>; 6] = [
+            let statements: [Statement<'_>; 8] = [
+                // Never sent once it is prepared: nothing is owed then.
+                Box::pin(async { tx.execute(&bad, &[]).await.map(drop) }),
                 Box::pin(async { tx.execute(&one, &[]).await.map(drop) }),
                 Box::pin(async { tx.execute(known, &[&2i32]).await.map(drop) }),
-                Box::pin(async { tx.execute(&three, &[]).await.map(drop) }),
+                Box::pin(async { copied(&tx, 3).await }),
+                Box::pin(async { tx.execute(&four, &[]).await.map(drop) }),
                 Box::pin(async {
-                    tx.batch_execute("INSERT INTO tx_log (who) VALUES (4)")
+                    tx.batch_execute("INSERT INTO tx_log (who) VALUES (5)")
                         .await
                 }),
-                Box::pin(async { tx.execute(known, &[&5i32]).await.map(drop) }),
-                Box::pin(async { tx.execute(&six, &[]).await.map(drop) }),
+                Box::pin(async { tx.execute(known, &[&6i32]).await.map(drop) }),
+                Box::pin(async { tx.execute(&seven, &[]).await.map(drop) }),
             ];
-            for result in all(statements).await {
-                result.unwrap();
+            let results = match woken {
+                true => each_when_woken(statements).await,
+                false => all(statements).await,
+            };
+            for (at, result) in results.into_iter().enumerate() {
+                assert_eq!(result.is_err(), at == 0, "case {case}, {at}: {result:?}");
             }
             tx.commit().await.unwrap();
             let rows = other.query("SELECT who FROM tx_log ORDER BY n", &[]).await;
             let who: Vec<i32> = rows.unwrap().iter().map(|r| r.get(0).unwrap()).collect();
-            assert_eq!(who, [1, 2, 3, 4, 5, 6], "begun: {begun}");
+            assert_eq!(who, [1, 2, 3, 4, 5, 6, 7], "case {case}");
         }
         assert_usable(&mut client, &other, "tx_order").await;
+    });
+}
+
+/// Writes `who` to `tx_log`, with `copy_out` where there is one.
+async fn copied(tx: &Client, who: i32) -> Result<(), Error> {
+    let insert = format!("INSERT INTO tx_log (who) VALUES ({who})");
+    #[cfg(feature = "copy")]
+    {
+        let sql = format!("COPY ({insert} RETURNING who) TO STDOUT");
+        let mut copy = tx.copy_out(&sql).await?;
+        while copy.chunk().await?.is_some() {}
+        Ok(())
+    }
+    #[cfg(not(feature = "copy"))]
+    tx.batch_execute(&insert).await
+}
+
+/// The statements and `COMMIT` in one round trip, `BEGIN` too if nothing ran
+/// before, and each answer with its statement.
+#[test]
+fn commit_with_sends_its_statements_and_the_commit_together() {
+    run(|s| async move {
+        let (mut client, wire, other) = setup(s, "tx_with").await;
+        let insert = "INSERT INTO tx_with VALUES ($1), ($2) RETURNING id";
+        let update = "UPDATE tx_with SET id = id + 10 WHERE id = $1";
+        let read = "SELECT id FROM tx_with ORDER BY id";
+        let ids = |a: &Answer| -> Vec<i32> { a.rows().iter().map(|r| r.get(0).unwrap()).collect() };
+
+        // The first time, each is prepared once those before it are sent, so
+        // that one can use what another makes.
+        let tx = client.transaction().await.unwrap();
+        let [made, used, _, all] = tx
+            .commit_with([
+                ("CREATE TEMPORARY TABLE tx_with_new (id int)", &[]),
+                ("INSERT INTO tx_with_new VALUES (7), (8)", &[]),
+                (insert, &[&1i32, &2i32]),
+                (read, &[]),
+            ])
+            .await
+            .unwrap();
+        assert_eq!((made.rows_affected(), used.rows_affected()), (0, 2));
+        assert_eq!(ids(&all), [1, 2]);
+        let tx = client.transaction().await.unwrap();
+        tx.commit_with([(update, &[&0i32])]).await.unwrap();
+        wire.turns();
+
+        let tx = client.transaction().await.unwrap();
+        let [new, moved, none, all] = tx
+            .commit_with([
+                (insert, &[&3i32, &4i32]),
+                (update, &[&3i32]),
+                (update, &[&99i32]),
+                (read, &[]),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(wire.turns(), ["PBEBEHBEHBEHBESQ"]);
+        assert_eq!((ids(&new), new.rows_affected()), (vec![3, 4], 2));
+        assert_eq!((ids(&moved), moved.rows_affected()), (vec![], 1));
+        assert_eq!(none.rows_affected(), 0);
+        assert_eq!((ids(&all), all.rows_affected()), (vec![1, 2, 4, 13], 4));
+        assert_eq!(count(&other, "tx_with").await, 4);
+
+        // After a statement; and nothing to run is a commit.
+        for with in [true, false] {
+            let tx = client.transaction().await.unwrap();
+            tx.execute(update, &[&1i32]).await.unwrap();
+            wire.turns();
+            if with {
+                let statements: [(&str, &[&dyn ToSql]); 2] =
+                    [(update, &[&2i32]), (insert, &[&5i32, &6i32])];
+                tx.commit_with(statements).await.unwrap();
+                assert_eq!(wire.turns(), ["BESBESQ"]);
+            } else {
+                let [] = tx.commit_with([]).await.unwrap();
+                assert_eq!(wire.turns(), ["Q"]);
+            }
+        }
+        let tx = client.transaction().await.unwrap();
+        let [] = tx.commit_with([]).await.unwrap();
+        let rows = other.query(read, &[]).await.unwrap();
+        let now: Vec<i32> = rows.iter().map(|r| r.get(0).unwrap()).collect();
+        assert_eq!(now, [4, 5, 6, 11, 12, 13]);
+
+        // More than go in one request with BEGIN, and without a cache.
+        let tx = client.transaction().await.unwrap();
+        tx.commit_with([(update, &[&0i32 as &dyn ToSql] as &[_]); 100])
+            .await
+            .unwrap();
+        let config = s.local().statement_cache_capacity(0);
+        let mut uncached = Client::connect(&config).await.unwrap();
+        let tx = uncached.transaction().await.unwrap();
+        let [new, _, all] = tx
+            .commit_with([(insert, &[&7i32, &8i32]), (update, &[&7i32]), (read, &[])])
+            .await
+            .unwrap();
+        assert_eq!(ids(&new), [7, 8]);
+        assert_eq!(ids(&all), [4, 5, 6, 8, 11, 12, 13, 17]);
+        assert_usable(&mut uncached, &other, "tx_with").await;
+        assert_usable(&mut client, &other, "tx_with").await;
+    });
+}
+
+/// Whatever fails, nothing of the transaction stays, and the error is that of
+/// the first statement that failed.
+#[test]
+fn commit_with_keeps_nothing_when_one_fails() {
+    run(|s| async move {
+        let (mut client, wire, other) = setup(s, "tx_with_fails").await;
+        let index = "ALTER TABLE tx_with_fails ADD UNIQUE (id) DEFERRABLE INITIALLY IMMEDIATE";
+        other.batch_execute(index).await.unwrap();
+        let insert = "INSERT INTO tx_with_fails VALUES ($1)";
+        other.execute(insert, &[&1i32]).await.unwrap();
+        let defer = "SET CONSTRAINTS ALL DEFERRED";
+        let divide = "SELECT 1 / $1::int";
+        type Params<'a> = &'a [&'a dyn ToSql];
+        let bad: [(&str, Params<'_>); 2] = [(insert, &[&1i32]), (divide, &[&0i32])];
+        let codes = ["23505", "22012"];
+        // The first time round nothing is prepared.
+        for known in [false, true] {
+            for begun in [false, true] {
+                for (sql, params) in bad {
+                    for at in 0..3 {
+                        let mut statements: [(&str, Params<'_>); 3] =
+                            [(insert, &[&5i32]), (insert, &[&6i32]), (insert, &[&7i32])];
+                        statements[at] = (sql, params);
+                        let code = codes[usize::from(sql == divide)];
+                        // What comes after the first to fail is not blamed.
+                        if at == 0 {
+                            statements[2] = bad[usize::from(sql != divide)];
+                        }
+                        let tx = client.transaction().await.unwrap();
+                        if begun {
+                            tx.execute(insert, &[&4i32]).await.unwrap();
+                        }
+                        let e = tx.commit_with(statements).await.unwrap_err();
+                        let case = format!("{known} {begun} {sql} {at}: {e}");
+                        assert_eq!(e.server_code(), Some(code), "{case}");
+                        assert_eq!(count(&other, "tx_with_fails").await, 1, "{case}");
+                    }
+                }
+
+                // One that cannot be sent: too few values, or no such table.
+                for (sql, code) in [(insert, None), ("SELECT * FROM tx_no", Some("42P01"))] {
+                    let tx = client.transaction().await.unwrap();
+                    if begun {
+                        tx.execute(insert, &[&4i32]).await.unwrap();
+                    }
+                    let e = tx
+                        .commit_with([(insert, &[&5i32]), (sql, &[])])
+                        .await
+                        .unwrap_err();
+                    assert_eq!(e.server_code(), code, "{e}");
+                    // And behind one that fails at the server.
+                    let tx = client.transaction().await.unwrap();
+                    let e = tx
+                        .commit_with([(insert, &[&1i32]), (sql, &[])])
+                        .await
+                        .unwrap_err();
+                    assert_eq!(e.server_code(), Some("23505"), "{e}");
+                    assert_eq!(count(&other, "tx_with_fails").await, 1);
+                }
+            }
+        }
+
+        // The COMMIT itself fails.
+        let tx = client.transaction().await.unwrap();
+        let e = tx
+            .commit_with([(defer, &[]), (insert, &[&1i32])])
+            .await
+            .unwrap_err();
+        assert_eq!(e.server_code(), Some("23505"), "{e}");
+
+        // A statement before it failed.
+        let tx = client.transaction().await.unwrap();
+        assert!(tx.execute(divide, &[&0i32]).await.is_err());
+        let e = tx.commit_with([(insert, &[&5i32])]).await.unwrap_err();
+        assert_eq!(e.server_code(), Some("25P02"), "{e}");
+        let tx = client.transaction().await.unwrap();
+        assert!(tx.execute(divide, &[&0i32]).await.is_err());
+        let e = tx.commit_with([]).await.unwrap_err();
+        assert_eq!(e.server_code(), Some("25P02"), "{e}");
+        assert_eq!(count(&other, "tx_with_fails").await, 1);
+
+        // BEGIN failed: nothing runs, also of those that wait for its answer.
+        wire.break_begin.set(true);
+        for n in 0..3 {
+            let tx = client.transaction().await.unwrap();
+            let e = match n {
+                0 => tx.commit_with([]).await.map(drop),
+                1 => tx
+                    .commit_with([(insert, &[&5i32]), (insert, &[&6i32])])
+                    .await
+                    .map(drop),
+                _ => tx
+                    .commit_with([(insert, &[&5i32 as &dyn ToSql] as &[_]); 100])
+                    .await
+                    .map(drop),
+            };
+            let e = e.unwrap_err();
+            assert!(e.to_string().contains("BEGIN failed"), "{n}: {e}");
+            assert_eq!(count(&other, "tx_with_fails").await, 1, "{n}");
+        }
+        wire.break_begin.set(false);
+        other.batch_execute("TRUNCATE tx_with_fails").await.unwrap();
+        assert_usable(&mut client, &other, "tx_with_fails").await;
+    });
+}
+
+/// Given up before the `COMMIT` is sent, it leaves nothing; after, it may
+/// have committed, all or nothing. The connection goes on either way.
+#[test]
+fn commit_with_given_up_is_all_or_nothing() {
+    run(|s| async move {
+        let (mut client, wire, other) = setup(s, "tx_with_dropped").await;
+        let insert = "INSERT INTO tx_with_dropped VALUES ($1)";
+        client.execute(insert, &[&1i32]).await.unwrap();
+        other
+            .batch_execute("TRUNCATE tx_with_dropped")
+            .await
+            .unwrap();
+        wire.turns();
+
+        // The second waits to be prepared: no COMMIT was sent.
+        for begun in [true, false] {
+            let new = format!("INSERT INTO tx_with_dropped VALUES (2) -- {begun}");
+            let tx = client.transaction().await.unwrap();
+            if begun {
+                tx.query_one("SELECT 1", &[]).await.unwrap();
+            }
+            wire.hold.set(true);
+            let mut commit = Box::pin(tx.commit_with([(insert, &[&1i32]), (&new, &[])]));
+            start(&mut commit).await;
+            until("the first statement", || {
+                wire.turns.borrow().concat().ends_with("BES")
+                    || wire.turns.borrow().concat().ends_with("PDS")
+            })
+            .await;
+            drop(commit);
+            wire.hold.set(false);
+            client.query_one("SELECT 1", &[]).await.unwrap();
+            assert_eq!(count(&other, "tx_with_dropped").await, 0, "{begun}");
+            wire.turns();
+        }
+
+        wire.hold.set(true);
+        let tx = client.transaction().await.unwrap();
+        let mut commit = Box::pin(tx.commit_with([(insert, &[&1i32]), (insert, &[&2i32])]));
+        start(&mut commit).await;
+        wire.sent("PBEBEHBESQ").await;
+        drop(commit);
+        wire.hold.set(false);
+        client.query_one("SELECT 1", &[]).await.unwrap();
+        // Here it was sent, so here it has committed.
+        assert_eq!(count(&other, "tx_with_dropped").await, 2);
+        assert_usable(&mut client, &other, "tx_with_dropped").await;
+
+        // A statement given up before it: no COMMIT is sent.
+        let tx = client.transaction().await.unwrap();
+        start(&mut Box::pin(tx.execute(insert, &[&9i32]))).await;
+        let e = tx
+            .commit_with([(insert, &[&9i32]), (insert, &[&9i32])])
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("given up"), "{e}");
+        client.query_one("SELECT 1", &[]).await.unwrap();
+        assert_eq!(count(&other, "tx_with_dropped").await, 3);
+        assert_usable(&mut client, &other, "tx_with_dropped").await;
     });
 }
 

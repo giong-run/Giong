@@ -159,7 +159,7 @@ pub(crate) mod flags {
     /// A transaction: `BEGIN`, a statement, `COMMIT`. With [`COPY_DROPPED`]:
     /// one whose first two statements and a simple query are sent at once,
     /// given up, and one whose `BEGIN` is answered before its first
-    /// statement, ended by `commit_after`.
+    /// statement, ended by `commit_after`, and one of `commit_with` only.
     pub const TRANSACTION: u8 = 16;
     /// `COPY ... FROM STDIN` of more than its buffer holds, then
     /// `COPY ... TO STDOUT` read to the end (with the `copy` feature).
@@ -374,7 +374,19 @@ async fn transactions(client: &mut Client) -> Result<(), Error> {
     while tx.in_flight() > 0 {
         giong::time::sleep(Duration::from_micros(100)).await;
     }
-    tx.commit_after("UPDATE t SET a = 1", &[]).await.map(|_| ())
+    tx.commit_after("UPDATE t SET a = 1", &[]).await?;
+    let tx = client.transaction().await?;
+    let statements: [(&str, &[&dyn crate::types::ToSql]); 3] = [
+        ("UPDATE t SET a = 1", &[]),
+        // Not prepared yet.
+        ("UPDATE t SET a = 2", &[]),
+        ("UPDATE t SET a = 1", &[]),
+    ];
+    tx.commit_with(statements).await.map(|answers| {
+        for answer in answers {
+            let _ = (answer.rows().len(), answer.rows_affected());
+        }
+    })
 }
 
 /// Copies data in, more than the copy's buffer holds so that it waits for

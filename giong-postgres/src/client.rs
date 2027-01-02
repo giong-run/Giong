@@ -303,32 +303,31 @@ impl Turn<'_> {
     /// One ahead may never be polled again while this one is awaited (the
     /// loser of a `select!` kept for later, say). All it can wait for is an
     /// answer of the server: once none is owed any more, and it was given
-    /// the chance to run, this one goes first.
+    /// the chance to run, this one goes first. That chance is each one's
+    /// own: when the one ahead has left, the next is at the front and has to
+    /// be given it anew.
     async fn comes(&self) {
-        let mut offered = false;
+        let mut offered = None;
         poll_fn(|cx| {
-            let first = {
+            let front = {
                 let mut line = self.conn.line.borrow_mut();
                 match line.iter().position(|(n, _)| *n == self.number) {
                     Some(at @ 1..) => {
                         line[at].1 = Some(giong::companion::kept_waker(cx.waker()));
-                        false
+                        line[0].0
                     }
-                    _ => true,
+                    _ => return Poll::Ready(()),
                 }
             };
-            if first {
-                return Poll::Ready(());
-            }
             if !self.conn.state.borrow().queue.is_empty() {
-                offered = false;
+                offered = None;
                 self.conn.wake_when_idle(cx.waker());
                 return Poll::Pending;
             }
-            if offered {
+            if offered == Some(front) {
                 return Poll::Ready(());
             }
-            offered = true;
+            offered = Some(front);
             cx.waker().wake_by_ref();
             Poll::Pending
         })
@@ -2917,14 +2916,7 @@ impl Transaction<'_> {
             .client
             .conn
             .enqueue(Kind::Simple, |out| protocol::query(out, "COMMIT"))?;
-        match (Wait { slot }).await? {
-            Response::Done(Some(tag)) if tag.rollback => Err(Error::with_sqlstate(
-                "25P02",
-                "the transaction was rolled back instead of committed, because a statement in \
-                 it failed earlier",
-            )),
-            _ => Ok(()),
-        }
+        committed((Wait { slot }).await?)
     }
 
     /// Runs one last statement and commits, sending the statement and the
@@ -2934,7 +2926,9 @@ impl Transaction<'_> {
     ///
     /// If the statement fails, the transaction is rolled back and its error
     /// is returned. Use it to write a record that must commit with the rest
-    /// of the transaction, such as an outbox row or a journal entry.
+    /// of the transaction, such as an outbox row or a journal entry. For
+    /// several statements, or the rows of one, use
+    /// [`commit_with`](Self::commit_with).
     ///
     /// Not cancel safe: if the future is dropped, the transaction may have
     /// been committed or rolled back, and the caller does not learn which.
@@ -2952,14 +2946,106 @@ impl Transaction<'_> {
             Response::Rows(_, tag) => tag.map_or(0, |t| t.rows),
             _ => unreachable!("an execute slot ends with rows"),
         };
-        match done? {
-            Response::Done(Some(tag)) if tag.rollback => Err(Error::with_sqlstate(
-                "25P02",
-                "the transaction was rolled back instead of committed, because a statement in \
-                 it failed earlier",
-            )),
-            _ => Ok(rows),
+        committed(done?)?;
+        Ok(rows)
+    }
+
+    /// Runs `statements` in the order written and commits, sending them and
+    /// the `COMMIT` together: one round trip for all. With no statement
+    /// before it, the whole transaction takes one round trip. The locks the
+    /// statements take are held that much shorter, which is what lets more
+    /// transactions through a busy row.
+    ///
+    /// ```no_run
+    /// # async fn f(client: &mut giong_postgres::Client) -> Result<(), giong_postgres::Error> {
+    /// # let (id, status) = (1i64, "done");
+    /// let tx = client.transaction().await?;
+    /// let before = tx
+    ///     .query_one("SELECT status FROM issues WHERE id = $1 FOR UPDATE", &[&id])
+    ///     .await?;
+    /// let old: &str = before.get("status")?;
+    /// let [updated, entry] = tx
+    ///     .commit_with([
+    ///         ("UPDATE issues SET status = $2 WHERE id = $1", &[&id, &status]),
+    ///         (
+    ///             "INSERT INTO activity (issue, was, is_now) VALUES ($1, $2, $3) RETURNING id",
+    ///             &[&id, &old, &status],
+    ///         ),
+    ///     ])
+    ///     .await?;
+    /// assert_eq!(updated.rows_affected(), 1);
+    /// let entry: i64 = entry.rows()[0].get("id")?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// If one fails, the transaction is rolled back and the error of the
+    /// first that failed is returned. By the time the answers are here it is
+    /// committed: run a statement whose answer decides whether to commit (an
+    /// `UPDATE` that may find no row, say) before this call.
+    ///
+    /// A statement the connection runs for the first time is prepared when
+    /// those before it have been sent, which takes a round trip for each such
+    /// statement (every time if the statement cache is off). To send several
+    /// statements together without committing, use `futures::join!`.
+    ///
+    /// Not cancel safe: if the future is dropped, the transaction may have
+    /// been committed or rolled back, and the caller does not learn which.
+    pub async fn commit_with<const N: usize>(
+        mut self,
+        statements: [(&str, &[&dyn ToSql]); N],
+    ) -> Result<[Answer; N], Error> {
+        let _wait = giong::observe::wait(giong::observe::Wait::Query, "postgres");
+        let mut slots = Vec::with_capacity(N);
+        let mut failed = None;
+        for (sql, params) in statements {
+            match self.client.send(sql, params, false).await {
+                Ok(slot) => slots.push(slot),
+                // Dropping `self` rolls back what was sent.
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
         }
+        let commit = if failed.is_some() {
+            None
+        } else if N == 0 {
+            self.commit().await?;
+            return Ok(std::array::from_fn(|_| unreachable!("no statements")));
+        } else {
+            // The last statement was sent just now, which fails in a
+            // transaction that cannot be committed.
+            self.end();
+            let conn = &self.client.conn;
+            Some(conn.enqueue(Kind::Simple, |out| protocol::query(out, "COMMIT"))?)
+        };
+        // One sent before the one that could not be may have failed too, and
+        // then comes first.
+        let mut answers = Vec::with_capacity(N);
+        let mut first = None;
+        for slot in slots {
+            match (Wait { slot }).await {
+                Ok(Response::Rows(set, tag)) => answers.push(Answer {
+                    rows: set.into_rows(),
+                    affected: tag.map_or(0, |t| t.rows),
+                }),
+                Ok(_) => unreachable!("an execute slot ends with rows"),
+                Err(e) => first = first.or(Some(e)),
+            }
+        }
+        let done = match commit {
+            Some(slot) => Some((Wait { slot }).await),
+            None => None,
+        };
+        if let Some(e) = first.or(failed) {
+            return Err(e);
+        }
+        if let Some(done) = done {
+            committed(done?)?;
+        }
+        let answers = <[Answer; N]>::try_from(answers);
+        Ok(answers.unwrap_or_else(|_| unreachable!("an answer for each statement")))
     }
 
     /// Rolls the transaction back and waits for the server to confirm.
@@ -2975,6 +3061,39 @@ impl Transaction<'_> {
     fn end(&mut self) {
         self.done = true;
         self.client.conn.tx.set(Tx::None);
+    }
+}
+
+/// Whether the answer to a `COMMIT` says that it committed: in a transaction
+/// where a statement failed, the server rolls back and reports no error.
+fn committed(answer: Response) -> Result<(), Error> {
+    match answer {
+        Response::Done(Some(tag)) if tag.rollback => Err(Error::with_sqlstate(
+            "25P02",
+            "the transaction was rolled back instead of committed, because a statement in it \
+             failed earlier",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// What a statement of [`Transaction::commit_with`] answered.
+#[derive(Debug)]
+pub struct Answer {
+    rows: Vec<Row>,
+    affected: u64,
+}
+
+impl Answer {
+    /// The rows it returned: those of a `SELECT` or a `RETURNING`.
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    /// The number of rows it inserted, updated or deleted (or returned, for a
+    /// `SELECT`).
+    pub fn rows_affected(&self) -> u64 {
+        self.affected
     }
 }
 
