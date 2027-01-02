@@ -258,9 +258,16 @@ A server or client can also hold an ML-DSA certificate of its own. `Certificates
 
 A Merkle Tree Certificate (MTC, draft-ietf-plants-merkle-tree-certs-09) replaces the chain of signatures by one signature of the authority over many certificates and a proof that this one is among them: the post-quantum certificate Chrome takes on the public web. It is a file like any other to `Certificates::from_pem` and `add_pem`, with an ML-DSA key. Most clients refuse it, and some of them (Python, Node and Go, with OpenSSL 3.5 or Go 1.27) offer ML-DSA signatures all the same, so a server needs an ordinary certificate for the same name beside it and has to tell the clients apart:
 
-```rust
-let certs = Certificates::from_pem(&ecdsa_pem, &ecdsa_key)?;
-certs.add_pem(&merkle_tree_pem, &mldsa_key)?; // the order does not matter
+```rust,no_run
+use giong_tls::{Certificates, TlsAcceptor};
+use std::fs::read;
+
+fn acceptor() -> std::io::Result<TlsAcceptor> {
+    let certs = Certificates::from_pem(&read("ecdsa.pem")?, &read("ecdsa.key")?)?;
+    // The order does not matter.
+    certs.add_pem(&read("merkle-tree.pem")?, &read("ml-dsa.key")?)?;
+    TlsAcceptor::with_certificates(&certs)
+}
 ```
 
 giong-tls sends the MTC to a client that offers TLS 1.3, names the certificate's authority (or a landmark of its log) in the extension `trust_anchors` (draft-ietf-tls-trust-anchor-ids-08) and checks signatures of the certificate's key; every other client gets the ordinary one. It reads the authority from the certificate's issuer, and from the `CERTIFICATE PROPERTIES` an authority may put in the PEM file. Checked with Chrome 161, which names the authorities it trusts, and with Python, curl and Go, in both orders. A server with one certificate presents it to everyone, as before.
